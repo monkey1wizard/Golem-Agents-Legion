@@ -31,4 +31,10 @@ For a machine-checkable mechanism, add tests that fail on each real historical s
 
 When recurrence is proven, add the mechanism and its tests during the authorized work. Record the incident sources, the mechanism location, and its level in the `Recurring Mistakes` section of the mistake register. If only judgment can address the mistake, write `judgment` and the reason in the Correction field. Wrap-up and finalize retain their existing registration and deduplication flows.
 
-After writing the mistake register, create a version-1 JSON input for the correction using the register's structured fields. Run `gal usage correction --input <json-path>`. If registration fails, report the failure without changing the original operation result.
+After writing the mistake register, create a version-1 JSON input for the correction using the register's structured fields. List only canonical IDs confirmed by saved evidence in `incident_ids`.
+
+- For a linked failure lineage, use the `attempt_id` of the first failed attempt.
+- If a failed AUDIT attempt starts a new incident because a finding in a failed gate has `origin` set to `fix-regression`, use that attempt's `attempt_id`.
+- For an interrupted operation, use its `operation_id`.
+
+If you cannot confirm a canonical ID, set `incident_ids` to `[]`. Run `gal usage correction --input <json-path>`. If registration fails, report the failure without changing the original operation result.

@@ -132,7 +132,7 @@ steward 在規劃與落地兩個階段執行截然不同的操作，兩者嚴格
 
 **建立或刷新提示檔**：`/plan-to-prompt` 先解析來源的實際路徑，讀取一次位元組，以同一份內容確認 `- Human approval: [approved]`、適用的架構處置，以及含有 `<!-- ENG_REVIEW: CLEAR -->` 的獨立工程審查，並計算初始 SHA-256 摘要。實作合約必須完整。依規劃深度與 Protected Paths 規則，結構性、多檔案或受保護的變更必須有適用的架構 APPROVE 和 `<!-- ARCH_REVIEW: CLEAR -->`。只有明確符合資格的局部變更，才能採用附理由的 `[not-required]` 處置。免審不符合資格或適用性不明時，必須停止。
 
-每次建立或刷新都在同一工作樹使用一個繫結的 GAL 執行檔，對同一來源依序執行 `planning-check` 和 `refining-check`。兩項檢查各以 `--receipt` 指定不同且先前不存在的路徑，路徑位於 `.dev/pipeline/<plan-scope-key>/` 下本次專用的證據目錄。每項檢查都必須以 0 結束、產生預期的收據類型和 `overall: pass`，並以同一執行檔通過 `doctor --verify-receipt <receipt> --expect-scope standalone`。第一項失敗時即停止。先前通過的收據本身無法確認來源版本。
+每次建立或刷新都在同一工作樹使用一個繫結的 GAL 執行檔，對同一來源依序執行 `planning-check` 和 `refining-check`。兩項檢查各以 `--receipt` 指定不同且先前不存在的路徑，路徑位於 `.dev/pipeline/<plan-scope-key>/` 下本次專用的證據目錄。每項檢查都必須以 0 結束、產生預期的收據類型和 `overall: pass`，並以同一執行檔通過 `doctor --verify-receipt <receipt> --expect-scope standalone`。第一項失敗時即停止。先前通過的收據本身無法確認來源版本。每個閘門都會拒絕位於追蹤中 `.dev/plans/` 目錄內的 `--receipt` 路徑，以結束碼 64 結束，且不寫入收據。在 Windows 上，每個閘門也會拒絕 `C:dir\x.md` 這類磁碟相對路徑。
 
 第一項檢查前、兩項檢查之間、第二項檢查後，以及寫入提示檔或狀態前，實際路徑與摘要都必須符合初始值。相鄰比對之間沒有其他工作時，可以共用一次比對。來源變更時必須停止，重試時從核准讀取重新開始。任何失敗都保留原有提示檔、執行歷史與狀態，並回報失敗項目和證據位置。後續提示檔檢查及現有格式修復規則仍然適用。
 
@@ -158,7 +158,11 @@ steward 在規劃與落地兩個階段執行截然不同的操作，兩者嚴格
 
 所有正式 plan-task 使用處都採用同一種 task bullet 文法：可縮排的連字號項目，包含 `[ ]` 或 `[x]`、`T-` 與兩個 ASCII 數字。ID 可用成對的 `**` 包住。ID 或結尾 `**` 後只能接行尾或非 ASCII 單字字元。`T-NN — title`、`T-NN: title`、`T-NN title` 與 `**T-NN** title` 都有效，其中 `NN` 代表兩個數字。1 位或 3 位數字、大寫 checkbox `X`、不成對粗體，以及接續 ASCII 英文字母、數字或底線都無效。看似 task 但格式錯誤的 bullet 會被診斷，不會併入前一個 task 內容。勾選狀態與必要章節政策仍由各使用處分別處理。一般 synthetic task assembly 維持既有行為。
 
-Rust 任務的 acceptance 依任務明列的 Files 清單檢查。使用 `cargo metadata --no-deps --format-version 1` 找出列出的 `.rs` 路徑所屬 Cargo package。檢查 Acceptance 中的字面 `cargo test` command，可接受可信任的選用 `rtk` 前綴。每個 package 必須由 `-p` / `--package` 或 `--workspace` 選取，且不得同時被排除。若列出的檔案含 `#[cfg(test)]` module，需有未篩選的 package test 或 `--all-targets`。只有在直接識別且受 selector 涵蓋的 target root 上，`--lib` 或 `--bins` 才算符合。拒絕 filter、`--no-run`、`--doc`、僅限整合測試的 `--test`、執行參數 `--ignored` 或 `--skip` 等略過測試的選項。未知 wrapper、alias 與 shell 展開不構成範圍證明。檢查可讀取 metadata 和檔案，但絕不執行 acceptance command。沒有 Rust source path 的任務通過此範圍檢查。
+Rust 任務的 acceptance 依任務明列的 Files 清單檢查。使用 `cargo metadata --no-deps --format-version 1` 找出列出的 `.rs` 路徑所屬 Cargo package。只有同一任務的 `Acceptance` 欄位能授權 `cargo test` 命令。`Change`、`Criteria`、Verification Map 與其他任務都不授予命令權限。GAL 依文件順序讀取每個完整的反引號命令與每個只含命令的獨立行。可信任的 `rtk` 前綴只用於顯示，GAL 會直接啟動 Cargo。解析器在啟動任何命令之前先驗證整組命令，因此一個無效命令會使整組都被拒絕。它依來源順序保留完整 argv，只移除與先前 argv 完全相同的重複項。
+
+宣告採用有限文法。必須恰好有一個範圍，即 `--workspace` 或 `--all`，或一個以上的 `-p NAME`、`--package NAME` 或 `--package=NAME`。workspace 範圍與 package 範圍不可混用。接受這些旗標：`--locked`、`--offline`、`--frozen`、`--no-fail-fast`、`--release`、`--all-features`、`--no-default-features`、`--all-targets`、`--lib`、`--bins`、`--tests`、`--examples`、`--benches` 與 `--doc`。這些旗標需要值：`--bin`、`--test`、`--example`、`--bench`、`--features`、`-F`、`--target`、`--profile` 與 `--exclude`，其中 `--exclude` 必須搭配 `--workspace`。允許一個位置參數的測試 filter。在 `--` 之後只允許 `--exact`、`--ignored`、`--include-ignored`、`--nocapture`、`--show-output`、`--skip NAME` 與 `--test-threads=1`。目標名稱由 ASCII 字母、數字、底線或連字號組成，且不得以連字號開頭。`--doc` 不可與其他目標選擇器合用。會被拒絕的形式包括 `--no-run` 之類的未知旗標、缺少值、缺少或混用範圍、引號、`&&` 之類的 shell 語法、未結束的反引號，以及其他 libtest 引數。拒絕訊息為 `unsupported argument <word>`、`select exactly one workspace or package scope` 或 `unsupported libtest argument <word>`。管道 TEST 入口會在前面加上 `invalid regression declaration:`。
+
+涵蓋檢查需要一個選取每個列出 package 且未排除它的命令，以及一個擁有每個列出 source 檔案的已選 target。列出的 `#[cfg(test)]` source 還需要已選的單元測試 target，例如預設 target、`--all-targets`、`--lib` 或 `--bins`。`--doc` 執行絕不涵蓋單元測試。測試 filter 不會縮小這項擁有權檢查，因此該檢查只顯示命令能觸及 source，並不證明 filter 選到正確的案例。未知 wrapper、alias 與 shell 展開不構成範圍證明。檢查可讀取 metadata 和檔案，但絕不執行 acceptance command。沒有 Rust source path 的任務通過此範圍檢查。
 
 只有新鮮且繫結的 gate 收據中，每個失敗或未執行項目都標記為附有目錄內修復的 `format`，才能修復。`format` 是指對相同內容做不改變意義的呈現調整後，現有 validator 便會通過。只要有任何 `owner` 項目，就拒絕修復整份收據。內容缺漏或不明、證據過期或未繫結、作業失敗、不確定性及未支援的缺陷都交由 owner 處理。呼叫 helper 前，必須確認 target 已追蹤、已提交、工作樹乾淨且沒有 staged entries。若不符合，先不要呼叫 helper，停止且不消耗一輪。請 owner 提交 target，重跑原 gate，並只使用新鮮且符合條件的收據。helper 也會拒絕期間遭變更的 target。候選修復必須保留 task 與 requirement 的意義和順序、核准、審查標記、測試列、檔案清單、證據、status、verdict 及未知內容。不一致時須在發布前拒絕候選內容。允許的文件修復後，重跑原 gate 並要求新鮮且驗證通過的收據。
 
@@ -169,6 +173,52 @@ Rust 任務的 acceptance 依任務明列的 Files 清單檢查。使用 `cargo 
 復原停止時，請回報失敗的 check、receipt 路徑、收據列摘要或 `gal format-repair: <reason>` 的精確輸出、已確認事項，以及一個明確的下一步。保留失敗收據與 executor 輸出，並回報殘留路徑。不可宣稱舊收據通過、復原 executor 輸出、刪除無關檔案或撤銷成功的修復 commit。各停止類型的明確下一步由[有限格式復原契約](../../../plugins/gal-core/conventions/token-budget.md#stop-and-next-action)規定。
 
 本節是操作者流程摘要。task grounding 的詳細契約以 [task-quality](../../../plugins/gal-core/conventions/task-quality.md) 為準。共通 task bullet 文法由 [`task_spec`](../../../crates/pipeline/src/task_spec.rs) 強制執行，本摘要列出接受與拒絕的形式。文件與 payload 修復以有限格式復原契約為準。linked worktree 復原由 [`format_repair::recover_primary_tip`](../../../crates/cli/src/commands/format_repair.rs) 實作。[self-bootstrap](../../../plugins/gal-core/conventions/self-bootstrap.md) 涵蓋執行檔繫結與收據驗證，不涵蓋 linked worktree 復原。
+
+### 任務檔案集合與 criterion freeze
+
+任務的檔案集合與 criterion freeze 只來自任務的 **Files** 欄位。`parse_plan_task_files`（位於 [`task_spec`](../../../crates/pipeline/src/task_spec.rs)）會讀取所選任務的該欄位。內文中的路徑、任務標題、**Change**、**Acceptance**、fenced code，或 `reference/file.rs:22` 這類行號參照，都會被排除。重複路徑會不分大小寫移除，並保留首次出現的順序。
+
+接受的 Files 形式如下：
+
+- 任務項目下的 `**Files**:` 巢狀項目，其下每一列以反引號路徑開頭，例如 ``- `src/main.rs` ``。
+- 單一 `**Files**:` 行，內含以逗號分隔的反引號路徑，例如 `` `one.rs`, `two.rs` ``。
+- 反引號路徑內的大括號替代寫法，例如 `src/{one,two}.rs`。
+- 具已知副檔名的反引號根目錄檔名，例如 `README.md`。
+- 路徑後接冒號、全形冒號 `：` 或破折號 `—`。分隔符號之後的文字為說明，不會被解析。
+
+拒絕的 Files 形式如下：
+
+- 缺少 `**Files**` 欄位，或欄位內沒有路徑宣告。
+- 重複的 `**Files**` 欄位，或同一任務的重複任務項目。
+- `**Files**` 行在結尾粗體標記後沒有緊接冒號。
+- 宣告不以反引號路徑開頭、反引號未結束，或路徑沒有目錄分隔符號且沒有已知副檔名，例如 `not-a-path`。
+- 路徑後接頓號 `、`、全形括號 `（`，或其他不屬於接受分隔符號的文字。
+- 路徑只出現在 fenced code block 內。
+- 任務區塊內以 `T-NN` 開頭的巢狀項目，或其他格式錯誤的任務項目。
+
+Files 欄位缺漏或格式錯誤時，criterion freeze 失敗。特定形式的拒絕會指出任務、從 1 開始計算的計畫行號與形式。這些形式為 `ideographic comma list`、`fullwidth parenthetical note`、`unsupported declaration form`、`nested bullet beginning with T-NN` 與 `malformed task bullet`。缺漏、重複與其他一般性拒絕只指出任務。
+
+對提示檔或來源計畫，下列使用者透過同一個解析器讀取同一組檔案。任何一個都不會改用計畫其他位置提到的路徑。
+
+| 使用者 | 這組檔案的用途 | Files 欄位缺漏或格式錯誤時 |
+| --- | --- | --- |
+| `gal prompt-check` | `--assemble-dry-run` 組裝每個任務的規格。提示檔或來源計畫有 `Criteria` 欄時，`criterion-source-parity` 比對 criterion 對應任務的 Files 集合。 | 讀取這組檔案的檢查失敗。兩個條件都不成立時，`gal prompt-check` 不讀取該欄位。 |
+| `gal boundary-check` | 任務允許清單。`--boundary-kind state-recording` 使用固定允許清單，不讀取該欄位。 | `NotRun`，關卡因此受阻 |
+| `gal refining-check` | `declared-vs-touched` 與 `acceptance-scope` | `declared-vs-touched` 失敗。任務尚未勾選時，`acceptance-scope` 也失敗。 |
+| `gal pipeline-preflight` 的 criterion freeze | 提示檔有 `Criteria` 欄時，criterion 對應任務的 manifest 檔案集合 | 拒絕凍結。`criterion-source-parity` 那一列已回報該 Files 錯誤時，不再新增 `criterion-membership-freeze` 列。 |
+| 文件路由 | 宣告的文件路徑 | 不走文件路由，改用程式路由。 |
+| 工作代理程式派送與 fix authority | 任務規格與受影響檔案允許清單 | 任務規格組裝失敗。 |
+| 管道驅動程式 | criterion 成品路徑與 task-quality 檢查點收據 | 拒絕該成品路徑集合或收據。 |
+| 最終提交漂移檢查 | Task Final Commit 之後必須保持不變的路徑。在 TEST 或 AUDIT 派送且 HEAD 與該提交不同時讀取。 | 檢查回報漂移。HEAD 等於該提交時，不讀取該欄位。 |
+| `gal pipeline-converge-check` | 重新計算的任務規格摘要值，只適用於 v2 嘗試紀錄 | 摘要值比對不符。v1 紀錄略過這項比對。 |
+| 實作復原 | 復原允許清單，以及 v2 嘗試紀錄的重新計算規格摘要值 | 拒絕復原。 |
+| criterion 報告擷取 | criterion 結果的成品集合 | 拒絕登錄。需要這組檔案的既有結果不計為通過（`Unverified`）。 |
+
+文件路由比解析器更嚴格。它另外要求 Files 欄位沒有說明文字、重複路徑或大括號，而且每個路徑都位於 `config.paths` 之內。否則改用程式路由。
+
+受防護進入點的觀察紀錄屬於遙測資料，不拒絕任何事。欄位無法解析時，紀錄中的 `allowed_files` 是空陣列，原因寫在 `allowed_files_error`。
+
+raw spec 不是計畫。它在 `gal boundary-check` 與一般任務組裝中保留通用的路徑擷取方式。
 
 ### 管道：啟動、停止、繼續
 
@@ -197,7 +247,9 @@ GAL 預設使用 `legacy_interactive` 延續設定檔。此設定檔保留 Claud
 
 ORCHESTRATOR 保留任務品質審查、範圍擴張判斷、收斂判斷與目標回推驗證。任務開始前，任務品質檢查點必須通過。驗證後的進度投影前，邊界與收斂檢查必須通過。最後一個任務收斂後，ORCHESTRATOR 完成 `goal_backward` 檢查點。對於 ORCHESTRATOR 檢查點（驅動程式以 `await_orchestrator` 動作回報），請提交繫結該檢查點、協調器修訂、提示或規格雜湊及提交的收據。接著執行目前關卡返回的單一具型別繼續動作。後續叫用會重新開啟持久協調器。
 
-在受防護模式下，失敗的測試或稽核回合會寫入重試交接，並透過實作修正模式重試。`--submit-checkpoint-receipt` 會消費 `task_quality` 與 `boundary_widening` 檢查點。`pipeline-handback-check` 會消費 `goal_backward` 檢查點。
+在受防護模式下，測試或稽核回合的語意失敗會寫入重試交接，並透過實作修正模式重試。`--submit-checkpoint-receipt` 會消費 `task_quality` 與 `boundary_widening` 檢查點。`pipeline-handback-check` 會消費 `goal_backward` 檢查點。
+
+派送前拒絕消耗一次重試次數。格式失敗與執行器失敗留在原角色內，不消耗重試次數。格式失敗最多重發兩次，之後停在 `format-repair:<phase>`。格式修復的輪數預算用盡時，該階段停在 `format-repair-exhausted:<phase>`。測試或 fix 派送的執行器失敗最多重新派送兩次，之後停在 `executor-failure:<phase>`。測試回合中無法解析的路由立即停在 `executor-failure:test`。
 
 在 `legacy_interactive` 的無介面執行器派送中，符合條件的提交前任務邊界失敗會啟動修復輪，每次任務嘗試最多一輪。適用條件包括實作派送以 `completed` 結束、已記錄乾淨的基準、沒有 OPEN 的 `IMPLEMENT` 重試交接，而且不適用 Boundary Widening Protocol 例外。執行器會透過實作修正模式，把列出的允許清單外路徑還原為 `HEAD`，刪除列出的未追蹤路徑。只有在任務需要時才保留列出的路徑，並在收據說明原因。允許清單內的檔案必須保持不變。反向檢查 `boundary-repair-touched-scope` 會拒絕修改這些檔案的修復輪，記錄事件、保留輸出並以錯誤結束。邊界重查通過時，管道會將交接標記為已解決，並繼續任務。其餘結果依 `gal-pipeline` 契約的交還規則處理。
 
@@ -231,11 +283,79 @@ ORCHESTRATOR 保留任務品質審查、範圍擴張判斷、收斂判斷與目�
 
 若判定為 `continue`，回交動作為 `/gal pipeline <prompt> from T-NN [stop-at T-MM]`。`stop-at` 目標在待處理期間仍保留於動作中。檢查器只接受此封閉工作流程語法及指定的復原動作。終端判定使用 `continue_action: none`。`gal.exe pipeline <prompt> from T-NN` 不是有效的 CLI 叫用方式。
 
-重試回合需要更新授權及具體程式碼修改。測試或稽核失敗後，管道會記錄未解決的重試交接筆記，並以 `--fix` 重新派送實作工作者。若後續嘗試重複相同的目標、交接筆記、檔案允許清單與合約，重試會在執行前被拒絕。若執行器正常結束卻未修改允許清單內的檔案，該回合會以 `fix-round-no-change` 失敗，因為只更新提示紀錄或收據不算實質變更。
+重試回合需要更新授權及具體程式碼修改。測試或稽核發生語意失敗後，管道會記錄未解決的重試交接筆記，並以 `--fix` 重新派送實作工作者。若後續嘗試重複相同的目標、交接筆記、檔案允許清單與合約，重試會在執行前被拒絕。若執行器正常結束卻未修改允許清單內的檔案，該回合會以 `fix-round-no-change` 失敗，因為只更新提示紀錄或收據不算實質變更。
 
-管道會在未解決的阻擋項目需要人類決策、任務達到三次失敗的重試上限、儲存庫分支分歧、範圍邊界受質疑或目標差距檢查失敗時停止。在受防護模式中，這些結果會以具型別回交或終端狀態返回。只有收據通過後，目標驗證才會返回 `goal-verified`。`human-required`、`retry-ceiling`、`stop-at` 與終端驗證失敗會停止管道，且不攜帶可執行的繼續動作。每個 `human-required` 停止都會寫入一個回交區塊，除了 `Next human step` 之外，還包含 `What to check`、`Expected result` 與 `Pass/fail rule`，讓擁有者只看該區塊就能判定通過或失敗。自動駕駛管道不受互動式工作時段 Hard Stop 限制。執行時限會產生中斷筆記與僅供復原的繼續標記，不會產生未獲證明的核准或授權最終回應。
+管道會在未解決的阻擋項目需要人類決策、任務達到三次失敗的重試上限、儲存庫分支分歧、範圍邊界受質疑或目標差距檢查失敗時停止。在受防護模式中，這些結果會以具型別回交或終端狀態返回。只有收據通過後，目標驗證才會返回 `goal-verified`。`human-required`、`retry-ceiling`、`stop-at`、`design-defect`、`format-repair`、`gal-defect` 與終端驗證失敗會停止管道，且不攜帶可執行的繼續動作。`format-repair` 決策不授權主動送出最終回應。每個 `human-required` 停止都會寫入一個回交區塊，除了 `Next human step` 之外，還包含 `What to check`、`Expected result` 與 `Pass/fail rule`，讓擁有者只看該區塊就能判定通過或失敗。自動駕駛管道不受互動式工作時段 Hard Stop 限制。執行時限會產生中斷筆記與僅供復原的繼續標記，不會產生未獲證明的核准或授權最終回應。
 
 舊版中斷發生時，請解決根本原因並重新執行相同的 `/gal pipeline` 指令。受防護程序中斷時，請使用已授權的具型別動作。該動作會重新開啟同一份提示與同一個協調器。只有啟用摘要與嘗試識別相符時，GAL 才會繼續。未知擁有者或衝突識別需要人類處理，且絕不授權自動接管、終止行程或重新派送。若重播偵測拒絕先前嘗試，請以不同的補救細節更新交接筆記。已完成的任務會保留，後續執行會自動略過。
+
+#### 中斷作業的受控復原
+
+受防護的執行可明確復原兩種中斷的作業。一種是在 TEST 之前執行的 Cargo 回歸，另一種是 IMPLEMENT 的 `--fix` 回合。一般重新送出相同命令仍會停止。復原使用一組必須同時出現的選項：`--recover-attempt <attempt-id>` 與 `--recovery-evidence <path>`。每個選項都需要非空值，且只能出現一次。這組選項只適用於回歸的 `--phase test`，或修復回合的 `--phase implement --fix`。GAL 會拒絕單獨出現的選項、其他階段、`--close`、`--abandon`、路由覆寫 `--executor`、`--model` 與 `--effort`，以及與其他動作混用。這組選項也需要該計畫有 `codex_stop_v1` 協調器。`legacy_interactive` 執行沒有協調器，因此會在該處被拒絕。
+
+證據檔是請求，絕不是證明。它的路徑必須恰為 `.dev/pipeline/<plan-scope>/<task-id>/recovery/<attempt-id>.json`。它是封閉的 `investigation_v1` JSON 物件，包含 `schema_version` 為 1、`record_kind`、`predecessor_attempt_id`、`expected_revision`、`operation_key`、`binding_digest`、非空的 `reason`，以及非空的 `refs` 清單。每個 ref 都有 `kind`，值為 `claim`、`started`、`result`、`terminal`、`stdout` 或 `stderr`，並有 repo 相對的 `path` 與該檔案的 `sha256`。路徑必須等於由 runtime 推導出的位置 `.dev/pipeline/<plan-scope>/<task-id>/operations/<operation-key>/<attempt-id>/<file>`。未知欄位會被拒絕。檔案不含結果、清理或供應商事實。其 `reason` 文字不授予環境豁免，也不授予自動重試。
+
+GAL 不採信檔案中的主張。它在整個計畫的作業 custody 之下，自行讀取原始紀錄，並檢查每個雜湊、繫結、擁有者、驅動器信封與原始譜系。只有下列條件全部成立時，復原才符合資格：
+
+- 原始作業從未啟動，或原始 runtime 在拒絕啟動證據並確認其 Windows job 或 Unix process group 已清空後，終止了一次回歸。只有回歸可使用第二種情況。修復回合需要在供應商呼叫之前記錄的 `not_started` 結果。
+- 繫結與前一次嘗試完全相符，包括標準 worktree 與 prompt、run、任務、階段、完整 commit、完整 argv 或 fix 權威雜湊、基準、prompt 雜湊與執行繫結。
+- 協調器仍在請求所指的修訂，驅動器信封仍為開啟，且沒有存活的擁有者持有該 claim。
+- 原始譜系沒有後繼嘗試，也沒有重試上限、手動停止、設計停止、未消費的檢查點或待處理的 host custody。
+
+下列情況維持停止。GAL 不變更也不刪除任何內容，也不為它們啟動供應商或 TESTER：
+
+- 已完成但結束碼非零或沒有結束碼的 Cargo 執行。它仍然是失敗。
+- 存活的擁有者、等待錯誤、父行程死亡、單純的死亡觀察、清理不明，或不足的舊版紀錄。
+- 已啟動的 fix，包括任何越過供應商邊界或 host OPEN 的 fix。host close 不需要 `--fix`，也不會再次消耗指紋或譜系。
+- 正常結束並已關閉信封的執行，或原始 claim 之後已變更的 prompt。
+- 缺漏、損毀或繫結錯誤的紀錄。拒絕訊息會指出缺少的事實，例如 `recovery result.json unavailable` 或 `recovery terminal outcome is not trusted`。
+
+所有條件成立時，GAL 會在 `.dev/pipeline/<plan-scope>/<task-id>/operations/<operation-key>/lineages/<original-lineage-id>/successor.json` 以 `create_new` 為原始譜系建立恰好一個後繼嘗試。它只退役相符的驅動器信封，為相同任務與階段設定繼續，並將協調器修訂加一。接著它執行該作業一次，並輸出 `recovery successor created`。重試次數、停止原因、最後驗證的證據、檢查點與前一次嘗試的檔案都保持原本的位元組。同一譜系的第二次請求，無論透過原始或後繼嘗試 ID，都會以 `recovery successor already exists` 失敗。任何拒絕都不會改變協調器位元組，也不啟動任何東西。
+
+下表的五項作業涵蓋五個缺口。不支援的組合維持既有的拒絕。
+
+| 作業 | 入口 | 支援 |
+| --- | --- | --- |
+| TEST 之前依序完成回歸 | `gal pipeline <prompt> --task T-NN --phase test` | `legacy_interactive` 與 `codex_stop_v1`，routed 與 host-subagent。入口的測試結果來自 `gal test-run --mode task`。每個案例單元與命令單元的上限是包含設定與清理在內的 300 秒。見下方的測試引擎。 |
+| 從未啟動之 fix 的後繼嘗試 | `--phase implement --fix` 搭配該組選項 | 僅限 `codex_stop_v1`。routed 與 host-subagent 遵循相同規則，host OPEN 永遠不能證明未啟動。fix 不依賴 acceptance 模式。 |
+| 中斷回歸的復原 | `--phase test` 搭配該組選項 | 僅限 `codex_stop_v1` 與舊版 acceptance。versioned acceptance 會在任何 custody、後繼嘗試或協調器寫入之前，以 `scope-gap: versioned recovery requires bounded successor binding` 失敗。 |
+| 已宣告任務與範圍的 handback | `gal pipeline-handback-check <prompt>` | 所有設定檔與派送模式。請見下方的必要證據規則。 |
+| Verification Map 解析 | `gal prompt-check`、`gal refining-check` | 所有設定檔與派送模式。請見「驗證與審查契約」中的 Map 規則。 |
+
+下列兩個範例從空白 fixture 開始。負向範例不需要任何設定。被測命令不寫入任何內容，也不啟動任何東西。
+
+```text
+mkdir fixture && cd fixture
+mkdir -p .dev/plans
+printf '# Plan\n' > .dev/plans/example.prompt.md
+gal pipeline .dev/plans/example.prompt.md --task <task-id> --phase test --recover-attempt fixture
+```
+
+命令以非零結束，stderr 包含 `--recover-attempt and --recovery-evidence must be paired`。只給 `--recovery-evidence fixture` 會得到相同的拒絕。`.dev/pipeline/example/<task-id>/` 之下不會出現 `test.log`。
+
+正向範例需要一個前次嘗試，其 runtime 紀錄顯示該 fix 從未到達供應商。公開測試 `guarded_fix_recovery_consumes_one_successor_only_for_a_never_started_fix` 在暫存 Git 儲存庫中建立這個 fixture。它先執行一次失敗的受防護 fix，再把該嘗試的 `result.json` 與 `terminal.json` 改寫為 `not_started` 結果，因為沒有公開入口能在供應商之前停止 fix。操作者絕不編輯紀錄。從 `.dev/pipeline/continuity/<task-id>/operations/` 讀出 `<attempt-id>` 與 `<operation-key>`，寫入請求檔：
+
+```json
+{"schema_version":1,"record_kind":"investigation_v1","predecessor_attempt_id":"<attempt-id>","expected_revision":<coordinator revision>,"operation_key":"<operation-key>","binding_digest":"<operation-key>","reason":"the fix did not reach the provider","refs":[{"kind":"claim","path":".dev/pipeline/continuity/<task-id>/operations/<operation-key>/<attempt-id>/claim.json","sha256":"<sha256 of claim.json>"},{"kind":"result","path":".dev/pipeline/continuity/<task-id>/operations/<operation-key>/<attempt-id>/result.json","sha256":"<sha256 of result.json>"},{"kind":"terminal","path":".dev/pipeline/continuity/<task-id>/operations/<operation-key>/<attempt-id>/terminal.json","sha256":"<sha256 of terminal.json>"}]}
+```
+
+將它存為 `.dev/pipeline/continuity/<task-id>/recovery/<attempt-id>.json`，然後執行這組選項：
+
+```text
+gal pipeline --require-codex-stop-v1 .dev/plans/continuity.prompt.md --phase implement --fix --recover-attempt <attempt-id> --recovery-evidence .dev/pipeline/continuity/<task-id>/recovery/<attempt-id>.json
+```
+
+命令以 0 結束並輸出 `recovery successor created`。會出現新的嘗試目錄與 `lineages/<attempt-id>/successor.json`，供應商啟動一次，前次嘗試的檔案保持原本的位元組。重複執行該命令會以非零結束，並顯示 `recovery successor already exists`。若是回歸，使用不含 `--fix` 的 `--phase test`。對已啟動的前次嘗試執行同一命令，會以 `recovery terminal outcome is not trusted` 被拒絕。
+
+#### 必要的派送證據
+
+Handback 只判斷已宣告的範圍。這些範圍是執行提示檔中已勾選與未勾選的 `T-NN` 任務、`finalize-review` 生命週期範圍，以及每個持有必要證據的範圍。計畫範圍下未宣告的目錄屬於輔助輸出，例如 `goal-verification` 或單純的 `test.log`。它不形成任務，也不能憑空產生任務。只有當它含有正式派送日誌、GAL 日誌標頭或 host 嘗試目錄時才會失敗，原因碼為 `unexpected-dispatch-scope`。已宣告任務的真實日誌仍走嚴格掃描器，因此格式錯誤的日誌仍會失敗。屬於連結或離開 worktree 的範圍路徑會以 `unreadable-log-directory` 失敗。
+
+管道執行會在任何後端呼叫或 host OPEN 之前，發布必要的 v2 證據。紀錄存放在 Git common-directory 的證據儲存區。每個供應商嘗試都有 `source_version` 為 2 的 `attempt-expected` 紀錄與一筆 `route-disposition` 紀錄。兩者加入同一條鏈，每條鏈對應一組標準 worktree、prompt、run、範圍與階段。第一個序號為 1，每筆紀錄都連結前一筆。發布失敗、衝突、未知前驅或重播的發布都表示不啟動。close、abandon 與 reconcile 不新增義務。中斷的嘗試保留其義務，需要重新授權的新嘗試。
+
+Handback 依序號選出每個範圍與階段最新的必要嘗試，並要求它有唯一相符的日誌與 disposition。最新日誌缺漏，或必要範圍缺漏，都會失敗，絕不退回較舊的成功紀錄。必要嘗試沒有相符日誌時，原因碼為 `required-attempt-missing`。必要證據無法讀取、格式錯誤、分岔、有缺口，或繫結與已接受證據的參照不符時，原因碼為 `evidence-chain-invalid`。有 pin 時，若最新嘗試只由舊版 v1 expected 紀錄宣告，原因碼為 `legacy-expected-only`，因為它不帶必要義務。真正的 no-routing 派送會記錄非模型的 text disposition，且不產生 expected 紀錄。文件檢查點會記錄一筆非必要的 disposition，並連結其已接受的證據。兩者都不能滿足或隱藏較早的必要義務，且各自需要自己的證明，不是模型日誌。單靠 disposition 不能證明成功。直接派送與 invoke 維持其 v1 證據。文件選擇、finalize 審查的版本繫結、Protected Paths 與終端重查維持原樣。
+
+沒有 pin 的手動 finalize 使用固定的證據身分。它是 `plan-evidence-` 加上標準 Git common directory、worktree 與 prompt 路徑的 SHA-256 所組成的 run。HEAD、prompt 內容、嘗試與時間都不屬於它，因此身分在新 commit 之後仍然存在。這條路徑不建立 pin、受防護或 host 權限，也不建立 usage 作業。有 pin 的 run 會先在該固定命名空間發布不可變的 `pipeline-run-binding` 紀錄，再於 pin 的 run 之下發布其 expected 紀錄。讀取者只驗證繫結，絕不建立繫結。證據無法讀取或格式錯誤，或在已有繫結、協調器或 host custody 時缺少 pin，都會停止，不會退回手動身分。已有繫結鏈或必要證據時，`gal pipeline-preflight` 仍會拒絕切換 `run_id`，訊息為 `pin-switch-refused: <reason> (existing run <id>)`。同一個 `run_id` 內允許切換 host 或 dispatch mode，並會在固定的 plan 命名空間中，將被取代的 pin 發布為不可變的 `pipeline-pin-history` 紀錄，其紀錄 ID 以 `pinhist-` 開頭。紀錄包含 `run_id`、`host`、`dispatch_mode`、含起點的 `effective_from_unix` 和不含終點的 `effective_until_unix`。第一個時間區間從 0 開始。檢查器依每次嘗試的 `timestamp_start` 當時生效的 pin 判定該次嘗試。若 run 在本契約建立前已切換，owner 可使用帶有 `--record-prior-pin` 和 `--effective-until` 的 `gal pipeline-preflight` 執行一次性復原。此操作使用保留的 receipt，要求相同的 `run_id`，並儲存該 receipt 的 SHA-256。絕不編輯嘗試日誌來變更已記錄的 host。繫結不授予切換、重設或解鎖權限。
 
 ### 單次通用呼叫
 
@@ -259,7 +379,7 @@ executor 的 stdout 是任務結果。stderr 承載診斷資訊與終端 JSON �
 
 **稽核**：AUDITOR 審查 `Task Base Commit..Task Final Commit` 區間，將具備實證的判定記錄於 `## Review Results` 區段。
 
-**收斂**：ORCHESTRATOR 評估各角色的持久回傳與收據。發現不符時重新派送該角色。測試或稽核失敗時，以 `--fix` 重新派送實作角色，並將修復後的提交記錄為新的 `Task Final Commit`。
+**收斂**：ORCHESTRATOR 評估各角色的持久回傳與收據。發現不符時重新派送該角色。測試或稽核回報語意失敗時，以 `--fix` 重新派送實作角色，並將修復後的提交記錄為新的 `Task Final Commit`。
 
 各個角色彼此獨立。任何被派送的角色皆不會收到其他角色的回傳、交接筆記、收據或 diff 差異。
 
@@ -267,17 +387,22 @@ executor 的 stdout 是任務結果。stderr 承載診斷資訊與終端 JSON �
 
 快速修正路徑不需要計畫檔，也不經過落地流程，用來修復失敗的小型專案檢查。合約是 [`gal-quickfix`](../../../plugins/gal-core/commands/gal-quickfix/SKILL.template.md)，叫用方式為 `$gal-quickfix`。
 
-當 `.dev/project.md` 中有一個以上的專案檢查指令失敗，且修復符合限制值時，請選擇這條路徑，而不是 `/planning`。限制值是 `quickfix` 鍵下的 `maxFiles`、`maxLines` 與 `maxAttempts`，說明見[設定](configuration.zh-Hant.md#快速修正路徑-quickfix)。修復不得涉及任何 Protected Path 或相依套件檔案，而且不得有進行中的 `/gal pipeline`。修復需要設計決策或超出限制值時，請使用 `/planning`。
+當 `.dev/project.md` 中有一個以上的專案檢查指令失敗，且修復符合限制值時，請選擇這條路徑，而不是 `/planning`。限制值是 `quickfix` 鍵下的 `maxFiles`、`maxLines` 與 `maxAttempts`，說明見[設定](configuration.zh-Hant.md#快速修正路徑-quickfix)。修復不得修改相依套件檔案。若修復涉及 Protected Path，專案檢查通過後仍須由架構師審查。不得有進行中的 `/gal pipeline`。修復需要設計決策或超出限制值時，請使用 `/planning`。
 
 這條路徑可在 Claude Code（`--host claude`）與 Codex（`--host codex`）上執行。步驟如下：
 
-1. 重現失敗。
+1. 以 `gal quickfix-check --receipt <path>` 重現失敗，確認至少一項專案檢查失敗。若沒有任何檢查失敗，回報後停止。
 2. 以 `gal quickfix-run --open --host <claude|codex>` 開啟一次嘗試。
-3. 依輸出的模型啟動一個宿主子代理程式 (host subagent)。只有子代理程式會編輯檔案。
+3. 依輸出的模型啟動一個宿主子代理程式 (host subagent) 執行修復。
 4. 以 `gal quickfix-run --close <attempt> --session <host>:<id>` 關閉嘗試。關閉步驟會比較兩份工作樹快照來計算變更，並在實際工作樹上執行關卡，而不是在副本上執行。
-5. 向擁有者回報結果。
-6. 擁有者確認後，執行 `gal quickfix-run --commit <attempt>`。
-7. 擁有者再次確認後，執行 `gal quickfix-run --merge <attempt>`。
+5. 若關閉時回傳 `QUICKFIX: arch-review-required`，請在同一宿主上以 `ARCH_MODEL` 另行啟動一個架構師子代理程式，並在提示詞中附上 `<attempt>` 識別碼。請它用工具讀取 `ARCH_SPEC`，不得修改 `.dev/` 之外的檔案，並將審查結果和一行 `Verdict: APPROVE`、`Verdict: REVISE` 或 `Verdict: REJECT` 寫入 `.dev/pipeline/quickfix/<attempt>/arch-review.receipt.md`。接著使用架構師的工作階段參照執行 `gal quickfix-run --arch-review <attempt> --session <host>:<id>`。若關閉時已回傳 `completed`，則跳過這一步。
+6. 向擁有者回報結果。若審查回傳 `arch-review-fail`，不得提交。請回報審查結果，由擁有者決定要還原變更或改走 `/planning`。
+7. 嘗試狀態為 `completed` 且擁有者確認後，執行 `gal quickfix-run --commit <attempt>`。提交前會複查關閉收據，以及必要的架構師收據。
+8. 擁有者再次確認後，執行 `gal quickfix-run --merge <attempt>`。
+
+重現檢查依照與 finalize 相同的規則選擇測試，範圍是 `refs/gal/last-good` 到 HEAD 的差異，加上 HEAD 到工作目錄的未提交變更。`refs/gal/last-good` 不存在或不是 HEAD 的祖先時，檢查執行所有單元，收據說明原因。檢查在內部把測試指令交給測試引擎，每個測試單元限時 300 秒，並回報完整的問題清單。非測試指令照原樣執行。`cargo fmt --check` 與寫作檢查這類不編譯的指令各限時 300 秒，`cargo clippy` 這類編譯指令不受此限制。修復後的重新驗證只執行先前的失敗項目，以及修復差異影響的測試。
+
+等待架構師審查期間，不能再次執行 `--open`。若缺少工作階段紀錄或審查結論，狀態仍為 `arch-review-required`，可在資料齊備後重試。審查也可能回傳 `arch-review-not-required`、`session-invalid`、`model-tier-mismatch`、`head-moved` 或 `snapshot-changed`。各狀態的處理方式請見命令合約。
 
 快速修正提交會落在 `quickfix/<attempt>` 分支上。提交只包含嘗試期間變更的檔案，絕不包含 `.dev/` 底下的任何內容。不是由這次嘗試造成的工作樹變更會留在原處，提交與關閉的輸出會以 `OUTSIDE:` 行列出它們。合併方式是對原分支執行一般的 `git merge`。
 
@@ -298,9 +423,25 @@ executor 的 stdout 是任務結果。stderr 承載診斷資訊與終端 JSON �
 - 擁有者對所顯示的列明確表示確認，會記錄為 `accepted`。明確指名這些列的豁免，會記錄為 `waived`，並且不會被回報為實測通過。單純的 finalize 要求或續行指示，兩者都不算。
 - 在合併之前，或在計畫已位於主線分支時於拆除與刪除之前，finalize 會重新檢查已接受的目標。已接受的準則或目標若有實質變更，受影響的列需要重新接受。無關的中繼資料或文件變更不會使接受失效。
 
+**測試範圍與回合**：完整模式不執行任何宣告的全套件 `cargo test` 指令，非測試的權威指令照原樣執行。第 1 回合依分支差異、變更套件在 workspace 內的使用者，以及各任務的 Acceptance 指令選擇測試。任務層級的證據查詢在 HEAD tree 上通過時，重複使用該任務的 TEST 結果。選出的單元由測試引擎執行。單一單元失敗不會停止其他單元，同一回合內也不重跑。以相同證據身分通過過的單元只引用結果，不再啟動。每個測試單元限時 300 秒，超過限制的單元記為 `timeout` 失敗。`cargo fmt --check` 與寫作檢查這類不編譯的非測試指令也受相同限制。建置失敗、沒有具名案例的失敗或無法取得的選擇結果，記為摘要以 `BLOCKER` 開頭的 `fail` 或 `not-run` 列。一次執行同時回報所有失敗，附上單元、引擎問題類型與輸出路徑，之後列出收據路徑與下一步。一次執行有多個失敗時，由單一 `finalize-failure-list` 列收錄全部失敗。修復者取得完整清單，在第 2 回合之前一次修完所有列出的失敗。
+
+每個回合都記錄在回合帳本，一份計畫最多三個回合。帳本、各回合的選擇與停止條件說明於[從落地關卡失敗中復原](#從落地關卡失敗中復原)。全套件絕不作為失敗後的重試手段。
+
+finalize 差異變更 `Cargo.lock`、`rust-toolchain`、`rust-toolchain.toml`、根目錄 `Cargo.toml`、`.cargo/config` 或 `.cargo/config.toml`，或擁有者為該次執行設定 `GAL_FINALIZE_FULL_SUITE=1` 時，第 1 回合執行全套件。子目錄中的 `Cargo.toml` 不會觸發。該次執行使用同一個測試引擎，單一單元失敗不會停止其他單元。第 2 與第 3 回合絕不因觸發條件改跑全套件。
+
 **獨立審查**：由上而下的審查會交給由 `AUDITOR` 路由選定的全新執行器執行。路由與失敗規則請見 [Finalize Review Route](../../configuration.md#finalize-review-route)。
 
-- 審查者會收到來源計畫的目標、需求、成功準則與測試計畫，以及權威指令。分支差異與工作樹由審查者自行讀取。審查規格不含提示歷史、收據或判定。
+完整模式的 `finalize-check` 與 `finalize-review` 共用命令選擇規則。只有工作樹乾淨、可信設定未變、完整差異與兩側歷程均只涉及文件，且每個任務都有有效的繫結證據時，才執行文件檢查。其他變更或無法證明的情況會執行原有專案命令。選擇結果記錄宣告的整合分支、固定的共同基準、完整 HEAD、其 tree、計畫契約摘要及依序執行的命令，不記錄整合分支的最新提交。計畫以 `## Status` 中的 `Integration Branch: <name>` 行宣告該分支，沒有這一行時使用 `main`。關卡通過後，finalize 把整合分支合併進功能分支，並執行 `gal finalize-check <prompt> --integration-merge <gate-head>`。沒有新內容進入時，該步驟沿用關卡結果。否則執行合併差異影響的檢查，以及整合分支端的歷程檢查。該步驟的測試計入關卡的[測試回合](#從落地關卡失敗中復原)。所選命令由關卡執行。審查者不執行任何命令，改為讀取關卡的受限原始證據檢視 (restricted raw evidence view)。若回傳 `reason=no-routing`，`FINALIZE_REVIEW_INPUT` 會輸出帶固定範圍的審查規格，供本機審查使用。
+
+完整模式的關卡把該檢視寫到 `.dev/pipeline/<plan-slug>/finalize-review/evidence-view.md`。檢視包含帶有 HEAD、tree 與共同基準的選擇繫結、非測試命令、依帳本回合列出的引擎階段與測試單元，以及固定範圍的差異。檢視不含任何判定。引擎階段列出每次執行記錄的建置、`cargo metadata`、sysroot 與 `--ignored` 案例列舉行程輸出。重複使用建置的執行不記錄自己的建置輸出。在較早回合通過且未再執行的單元，附上該回合與其 HEAD。引用的單元列出原受測提交、原建置 ID 與輸出雜湊。
+
+- 差異預算是 2,097,152 B。差異只排除 `.dev/state.md` 與 `.dev/plans/` 底下的 `.md` 檔。檢視逐一列出每個排除路徑、位元組數與原因，繫結以 `excluded_workflow_state` 記錄這些資料。排除後的差異超過預算時，檢視不放入差異，改列每個路徑的位元組數。審查者此時用 Git 讀取固定範圍的差異，關卡不因此停止。
+- 原始輸出預算是 4,194,304 B。以 exit 0 結束的建置或 metadata 行程、通過的命令與通過的案例單元只顯示名稱、結果、位元組數與已驗證的摘要，不計入預算。引用的單元保留輸出。失敗的建置行程、metadata 行程、命令與單元保留完整輸出。每個回合的列舉與 sysroot 行程保留完整輸出。最後一個回合執行的沒有具名案例的單元也保留完整輸出。保留的輸出計入預算。超過預算時，關卡回報 `BLOCKER finalize-review-evidence-over-budget`，列出每個命令、階段行程與單元的位元組數，且不寫出檢視。
+- 輸出與記錄的摘要不符時，檢視產生失敗。審查派送會拒絕不存在的檢視、審查規格產生後被改動的檢視，以及繫結與目前選擇不同的檢視，並要求重新執行 `gal finalize-check`。
+
+文件需求的 L1 必須引用目前差異，以及從關卡的受限原始證據檢視讀到的每項所選文件命令輸出。行為需求仍須使用宣告的測試類型。審查修正、索引更新或整合分支移動後，重新執行完整模式的 `finalize-check`，並更新受影響的審查結論。落地前確認最新選擇與審查繫結一致，並合併實際審查的提交。專案索引或投影變更原則上執行完整驗證。只有能證明變更來自該次 doc-sync、完全符合產生器輸出，且僅更新 `## Verified Facts` 時，才可例外。外部位元組、行為資料及設定必須相同。連續兩次產生相同結果本身不足以證明此例外。
+
+- 審查者會收到來源計畫的目標、需求、成功準則與測試計畫，以及關卡受限原始證據檢視的路徑與 SHA-256。分支差異與工作樹由審查者自行讀取。審查規格不含提示歷史、收據或判定。該證據檢視是禁止輸入的唯一例外。審查者在審查開始與結束時檢查 HEAD、其 tree 與共同基準，繫結不符時不得核准。
 - 成功需要一份全新的非空收據、以 `completed` 結束的嘗試紀錄，以及供應端的工作階段證據。審查會記錄為一個受管理的 `### Finalize Review <date>` 區塊，並標記 `Review Independence: full`。
 - `AUDITOR` 路由不存在時，允許在行程內審查，並標記為 `Review Independence: DEGRADED_SAME_RUNTIME`。明確選用宿主子代理程式且能力檢查通過時，允許宿主審查例外，並標記為 `Review Independence: DEGRADED_HOST_SUBAGENT`。設定或路由格式錯誤、執行器無法使用、啟動失敗、逾時、證據不完整或結果無效，都會讓 finalize 停止，且不會退回其他做法。
 - 審查者不會提交、合併、貼標籤或刪除計畫檔案。文件同步、Git 操作與生命週期權限仍由協調器掌握。
@@ -315,7 +456,11 @@ executor 的 stdout 是任務結果。stderr 承載診斷資訊與終端 JSON �
 
 **刪除前的證據保存**：
 
-當 preflight receipt 含有 `run_id:` 行時，finalize 會保護兩個刪除邊界：
+GAL 本身只在管道真正終止時結束 pipeline operation，`gal usage end` 也可以結束它。格式修復等 checkpoint 或重試讓它保持開放。Finalize operation 在第一個封存邊界之前結束。未結束的 finalize operation 會阻擋封存，即使它沒有記錄擁有者程序。
+
+`pipeline-clean` 封存只封閉自己的 plan scope，因此同一 checkout 中其他計畫的工作可以繼續。這些工作中仍未結束且未指明計畫的 operation，例如 planning operation，可能阻擋已封存計畫的驗證或封存。`worktree-remove` 封存會封閉整個 worktree。
+
+當 preflight receipt 含有 `run_id:` 行時，finalize 會保護兩個刪除邊界。完成 worktree 封存後，即使 main 沒有 `run_id:` 行，main 仍以該 worktree proof 進行封存：
 
 1. 移除 worktree 前，執行 `gal finalize-check <plan-or-prompt> --archive --run <run-id> --source-worktree <absolute-path> --boundary worktree-remove`，保留 `archive_proof_id` 與 `source_set_id`。Orchestrator 即將移除 worktree 時，執行 `gal finalize-check --verify-archive --archive-proof <worktree-proof-id> --run <run-id> --source-worktree <absolute-path> --source-set <source-set-id> --boundary worktree-remove`。
 2. Main 的 hygiene-only receipt 與 closeout 資料備妥後，執行 `gal finalize-check <main-plan-or-prompt> --archive --run <run-id> --source-worktree <main-absolute-path> --boundary pipeline-clean`。若已有 worktree proof，加入 `--prior-proof <worktree-proof-id>`。直接在 main 上執行的流程省略此旗標，但仍須建立 main proof。刪除計畫前，執行 `gal finalize-check --verify-archive --archive-proof <main-proof-id> --run <run-id> --source-worktree <main-absolute-path> --source-set <source-set-id> --boundary pipeline-clean`。既有關卡允許刪除計畫後，執行 `gal pipeline-clean <plan-or-prompt> --run <run-id> --archive-proof <main-proof-id>`。
@@ -324,11 +469,13 @@ Collector 依 run、scope 與已登錄來源推導來源集合，封存計畫、
 
 封存或驗證失敗時，停止刪除並保留來源。Cleanup 在同一鎖定區段內驗證剩餘來源集合與摘要、寫入程序已停止、run 身分，以及已移除計畫與 prompt 的封存內容，然後才刪除。未封存檔案、來源變更、仍在執行的寫入程序，或以 worktree proof 清理 main，都會導致拒絕。Common directory 的 closeout operation 在完成或拒絕時結束，並輸出 `terminal_operation_id:`。Proof、驗證記錄與清理結果保留於 Git common directory 的 `gal/archive/v1/`。清理後仍可從 common directory 讀取證據與用量記錄。
 
-若沒有 `run_id:` 行，finalize 不執行封存命令，並以兩個參數呼叫 `gal pipeline-clean <plan-or-prompt>`。未繫結 run 的 scope 維持原有清理行為，額外輸出 `archive: none (no-bound-run)`，且不建立 closeout operation。已繫結或無法判定關聯的 scope 回傳 `refused`，並列出必要的封存命令。Finalize 只將拒絕結果寫入報告，由擁有者手動清理。僅提供一個 proof 旗標時，回傳 Usage。
+若沒有 `run_id:` 行，也沒有 worktree proof，finalize 不執行封存命令，並以兩個參數呼叫 `gal pipeline-clean <plan-or-prompt>`。未繫結 run 的 scope 維持原有清理行為，額外輸出 `archive: none (no-bound-run)`，且不建立 closeout operation。已繫結或無法判定關聯的 scope 回傳 `refused`，並列出必要的封存命令。若 Git common directory 保有同一 scope 的 worktree 封存或 closure，或該儲存區無法讀取，兩個參數的形式同樣拒絕。Finalize 只將拒絕結果寫入報告，由擁有者手動清理。僅提供一個 proof 旗標時，回傳 Usage。
 
 復原時，從 common directory 的 closeout 記錄讀取 proof 身分、驗證參數與實際清理結果。來源遭寫入或重新開放後，必須重新封存並通過驗證，才可刪除。Common directory 無法寫入時，系統會輸出診斷並保留原始來源。若所有儲存位置同時失效，則無法保證記錄可持久保存。
 
 更新 mistake register 後，以 `gal usage correction --input <json-path>` 登錄修正。Version-1 輸入繫結 incident ID、修正機制、規則版本與生效時間、驗證證據參照，以及 register 摘要。未知的規則版本或生效時間不能證明再次發生。系統不收集規則適用機會，因此再次發生的分母維持 `unavailable`。登錄寫入失敗不會改變原操作結果。
+
+在 `main` 上，先提交來源計畫與提示檔的精確刪除，以及可重建的狀態列移除，再呼叫有封存繫結的 `pipeline-clean`，最後才推進 `refs/gal/last-good`。清理成功時，既有 close record 會記錄封存 ID、計畫範圍及關閉提交範圍。任務驗證與 finalize 共用該範圍的驗證。舊封存、無關變更或無法證明的範圍仍須完整驗證，且不改變清理結果。
 
 **落地狀態寫回**：finalize 會在 `.dev/state.md` 的 `## Recent Close-outs` 表中 upsert 一列，欄位為 `Date`、`Plan`、`Landing`、`Result`。`Landing` 為 durable-layer 提交雜湊。此表最多保留兩列，且最新在前。`### Finalize Review <date>` 表格中記錄的各項非阻擋發現，會插入 `.dev/state.md` 的 `## Follow-ups` 區段，新項目排在前面並保留最新五筆。如此一來，即使計畫檔案已被刪除，這些發現仍可持續留存。最後更新本機 `refs/gal/last-good` 復原參照。版本釋出標籤與 `vMAJOR.MINOR.PATCH[-PRERELEASE]` 觸發條件維持不變。
 
@@ -348,7 +495,7 @@ Collector 依 run、scope 與已登錄來源推導來源集合，封存計畫、
 
 ### 管道決策與優先順序
 
-Handback 決策有六種：`continue`、`goal-verified`、`human-required`、`retry-ceiling`、`stop-at` 和 `design-defect`。分類前必須先驗證證據。既有的安全、Protected Path、高嚴重度或重大問題，以及邊界範圍停止條件優先。通過這些檢查後，才判定 `design-defect`，其優先順序高於既有的 `retry-ceiling`、`stop-at` 與其餘分類。終止決策會帶有 `continue_action: none`，且不授權派送或 finalize。
+Handback 決策有八種：`continue`、`goal-verified`、`human-required`、`retry-ceiling`、`stop-at`、`design-defect`、`format-repair` 和 `gal-defect`。分類前必須先驗證證據。既有的安全、Protected Path、高嚴重度或重大問題，以及邊界範圍停止條件優先。通過這些檢查後，才判定 `design-defect`，其優先順序高於既有的 `retry-ceiling`、`stop-at` 與其餘分類。終止決策會帶有 `continue_action: none`，且不授權派送或 finalize。`format-repair:<phase>` 停止產生 `format-repair`。`format-repair-exhausted:<phase>` 或 `executor-failure:<phase>` 停止產生 `gal-defect`。這兩個決策只覆蓋未授權的 `continue`。
 
 ### Verification Impact 與 Verification Map
 
@@ -356,17 +503,75 @@ Handback 決策有六種：`continue`、`goal-verified`、`human-required`、`re
 
 Verification Map 有六欄：Task、Layer、Proof Command、Expected、Producer、Evidence。每項任務的每個必要層級至少要有一筆有效列。每列必須使用已知的任務 ID 和層級、填妥所有儲存格與命令，且不得重複任務與層級組合。Preflight 和 prompt check 只把 Proof Command 當作文字，絕不執行。
 
+Map 儲存格中的直線符號，只有在前面有奇數個連續反斜線時才屬於該儲存格，例如 `\|`。偶數個，包括零個，則結束該儲存格。GAL 只移除每個儲存格外側的邊界直線符號與外側空白，並保留其他所有位元組，因此反斜線會留在儲存格內。儲存格不會被取消跳脫、合併，空儲存格也不會被略過。多出一個未跳脫的直線符號會多一欄，該列就違反六欄規則。同一份宣告供 `gal prompt-check`、文件路由與 refining 基準共用。其他 Markdown 表格維持原本的解析。JSON 的 `Criteria` 儲存格以 `|` 表示直線符號。
+
 ### 任務驗證與復原
 
-實作者執行聚焦檢查及任何必要的 `cargo build --workspace --tests`。在 TEST 入口，協調器於派送前依每個任務最終 SHA 與命令執行或重用一次完整 package 回歸。紀錄包含命令、SHA、輸出、結束碼與耗時。回歸失敗或紀錄未完成時，先調查再繼續。TEST 與 AUDIT 收據列出每個已執行命令的耗時和單位，其他角色負責的命令標為 `NotRun`。耗時僅供診斷。
+實作者只對每個變更的 crate 執行 `cargo check -p <changed-crate> --tests`，把完整回歸記為 `NotRun`，交由 ORCHESTRATOR 處理。TESTER 只執行 `gal test-run --mode task` 為目前任務選出的範圍。整個 crate 的 Acceptance 指令不是有效的選擇。無法解析的呼叫端範圍記為 scope-gap，絕不擴大選擇。每個可排程單元限時 300 秒，不含共用編譯。共用的 Cargo 輸入每個 commit 在每個平台只編譯一次，每次執行回報一份完整的問題清單。在 TEST 入口，GAL 於派送前從 `gal test-run --mode task` 取得該任務的測試結果。執行紀錄位於 `.dev/pipeline/<plan-slug>/test-runs/` 底下。紀錄顯示失敗或未完成時，先調查再繼續。執行回報問題時，GAL 不派送任何 TESTER。只有經 selector 確認的文件任務才會略過這些回歸與 TESTER，Markdown 副檔名本身絕不授予此豁免。TEST 與 AUDIT 收據列出每個已執行命令的耗時和單位，其他角色負責的命令標為 `NotRun`。耗時僅供診斷。
 
 獨立 TESTER 將 probe 寫在 `.dev/pipeline/<plan-slug>/<task>/red-proof/`，位於兩個隔離 checkout 之外。測試透過宣告的公開入口或既有公開 API 驗證可觀察行為。可使用 base 已有的公開輸入與輸出欄位，但不得使用私有結構或本任務新增欄位。兩個 checkout 共用一個 target 目錄。寫入者停止後，無論 TEST 成敗，GAL 都移除該目錄下已註冊的 worktree，保留 probe 和收據。寫入者狀態或清理未確認時，記錄路徑、原因及復原動作，確認安全清理前不得通過。一般 `no-routing` 不建立 checkout。
 
 首次 routed TEST 以 `timeout-midrun` 或 `workdir-changed` 結束時，只有 `legacy_interactive` 可自動改派一次 host-subagent TEST。先確認寫入者停止，必要時修復變更，再確認 workdir 乾淨、任務與 HEAD 相符，且可驗證固定 host 的身分及能力。host OPEN 前先解決未結的修復 handoff，並保留原固定設定。進入 AUDIT 前，host TEST 必須有明確 PASS 收據、完整證據及成功清理。記錄 `Verification Independence: DEGRADED_HOST_SUBAGENT`。派送失敗或證據不足時交回 owner，不再進行第二次 host TEST。已完成的斷言失敗走一般修復流程。guarded `codex_stop_v1` 使用 Human Handback，絕不自動降級。closeout 驗證先前 routed 結果及已完成 host 證據屬於相同 run、host 和最終 SHA。`degraded_phase: task=<id> phase=test reason=<state>` 顯示原始失敗。
 
-在 TEST 入口，只有已記錄的 commit 是 HEAD 的祖先、任務 Files 清單非空，且任何變更或重新命名路徑的兩側皆不符合清單時，才接受最終 SHA 漂移。入口更新最終 SHA 並新增一筆 Deviation。其他漂移會被拒絕。AUDIT 拒絕漂移並指示先執行 TEST。
+在 TEST 入口，只有已記錄的 commit 是 HEAD 的祖先、任務 Files 清單非空，且任何變更或重新命名路徑的兩側皆不符合清單時，才接受最終 SHA 漂移。入口更新最終 SHA 並新增一筆 Deviation。其他漂移會被拒絕。
+
+AUDIT 入口對最終 SHA 漂移套用相同的祖先與 Files 條件。接著 GAL 在 HEAD tree 上執行任務層級的證據查詢。查詢通過時，AUDIT 更新最終 SHA 並新增一筆 Deviation。查詢未通過時，AUDIT 拒絕並指示先執行 TEST。訊息會列出查詢原因。原因為 `unit-miss` 時，訊息列出每個未命中的單元與其原因。發生漂移時，輸入涵蓋未確立的單元一律以 `coverage-unestablished` 計為未命中，即使 tree 完全相同也一樣。在只變更計畫檔的 commit 之後，TEST 時沒有的 `GAL_` 變數會讓單元以 `environment-changed` 未命中。已有驗證紀錄的文件任務發生漂移時，AUDIT 不執行查詢就拒絕。帶有 Acceptance Contract 的任務在目前的最終 commit 上查詢通過時，bounded selection 指標可以保留受測 commit。run 改變時，仍會以 binding 不符拒絕。AUDITOR 不執行測試指令。測試結果引用 TESTER 證據，並在 `Timing` 欄位把測試記為 `NotRun`。
+
+當 `test-run.current.json` 所指的紀錄存在、帶有目前的合約摘要且沒有問題、至少有一個證據單元，並且每個證據單元都在查詢的 tree 上命中共用證據索引時，任務層級的證據查詢才通過。listing 單元不是證據單元。紀錄路徑必須解析到儲存庫根目錄之下的檔案。查詢只接受 `passed` 與 `skipped` 單元，skipped 單元以 skipped 狀態引用。否則查詢依下列順序回報第一個成立的原因：`no-run-record`、`record-outdated`、`contract-changed`、`issues-present`、`no-evidence-units`、`unit-miss`。`record-outdated` 涵蓋沒有合約摘要的紀錄、有 `task_contract_digest` 卻沒有任務的紀錄，以及沒有身分欄位的單元。`unit-miss` 會附上單元鍵與單元原因。converge 查詢各任務自身最終 commit 的 tree，所以後續的相依變更不會讓先前的任務失敗。AUDIT 漂移與 finalize 查詢 HEAD tree。
+
+目標驗證重複使用同一 HEAD 的 TESTER 證據。它不執行測試或建置，缺少該證據時回報缺口。
+
+下列規則適用於沒有文件驗證紀錄的任務。guarded TEST 回報 `Verdict: PASS` 但查詢未通過時，GAL 寫入 `Verdict: NotRun` 與查詢原因。查詢未通過時，即使提示檔含有 `Verdict: PASS`，converge 仍判定 `phase-test` 列失敗。沒有漂移時，host AUDIT 入口同樣要等查詢通過才放行。沒有合約摘要的紀錄會回報 `record-outdated`，例如本變更之前寫入的紀錄。請以 `task` 模式重新執行 TEST 來取代它。
+
+查詢在 HEAD tree 上通過時，finalize 重用任務結果。紀錄不需要指向目前的 HEAD。查詢未通過時，finalize 重新執行任務的 `Acceptance` 命令，收據列出原因與每個未命中的單元。
 
 預設 1200 秒限制適用於 routed TEST 派送，不包括先前回歸或端到端總時間。owner 以指定工作量規模執行真實 executor 驗收。只有單次 routed TEST 在 1200 秒內完成，且收據有效、獨立 probe 有效、清理成功並且未降級，才算通過。另行記錄派送前回歸與端到端耗時。
+
+### 測試引擎
+
+`gal test-run` 選取、建置並執行測試。沒有問題的執行以 0 結束，有問題的執行以 1 結束。命令會印出 `TEST_RUN: <path>` 指向它的紀錄。超過 heartbeat 間隔的階段會印出 `TEST_RUN_HEARTBEAT: <stage> <elapsed seconds>` 行。執行在等待其他持有者的容量預算之前，會向 stderr 印出 `TEST_RUN_WAIT: capacity budget`。
+
+紀錄 `run.json` 保存各階段及其時間與 `wait_ms`、單元和問題。每個單元都有 `stdout.log` 與 `stderr.log` 檔案。帶 `--prompt` 的執行寫入 `.dev/pipeline/<plan-slug>/test-runs/` 底下。未帶 `--prompt` 的執行寫入 `.dev/pipeline/test-runs/` 底下。
+
+紀錄也可以包含 `notes` 與 `selection_base`。註記有種類、路徑與 detail，且不會改變結束碼。種類是 `no-tests` 或 `cfg-unknown`，沒有註記的紀錄不含 `notes` 欄位。`selection_base` 是選取所用 diff 起點的完整 commit id，選取沒有解析出基底的紀錄不含 `selection_base` 欄位。
+
+命令有三種模式。
+
+- `--mode task --prompt <prompt> --task <task>` 選取 `Acceptance` 與 `Baseline` 中宣告的 `cargo test` 命令。對不是 `scope-gap` 問題的已變更函式，它也選取該函式原始檔所在模組的測試，以及其直接呼叫端所在模組的測試。GAL 以文字掃描 diff 與原始檔來找出已變更函式、呼叫端與測試，不使用編譯器的呼叫圖，所以可能漏掉某些變更、呼叫端或測試。crate 根檔案沒有模組篩選條件，所以在 crate 根檔案中，GAL 以精確名稱選取測試函式，而不是選取模組。使用 `--workspace` 的 `Acceptance` 命令是 `scope-gap` 問題，且不會執行。指名某個 package 但沒有目標選擇器也沒有篩選條件的 `Acceptance` 命令同樣是 `scope-gap` 問題，且不會執行。`Acceptance` 命令中的 `--doc` 或 `--bench` 部分是 `unsupported-harness` 問題，且不產生單元。
+- `--mode affected --base <rev> --head <rev>` 依兩個版本之間的 diff 進行選取，`--prompt` 為選用。`Cargo.lock` 變更之類的完整套件觸發條件會選取完整套件。
+- `--mode failures --previous <run.json> --base <rev> --head <rev>` 選取需要再執行一次的先前單元，以及修正 diff 所影響的測試。不是列出單元的先前單元，在先前紀錄沒有它的結果，或另一個選取項目有相同 id 時，會整個再執行一次。帶有 unit id 的先前問題，除了 `scope-gap` 與 `unclassified-path` 問題之外，會讓該單元再執行，或只再執行該問題的 symbol 所指名的案例。要再執行的測試單元或單元中的某個案例已不存在於 head 時，它會成為 `scope-gap` 問題，而不是單元。GAL 不複製先前的問題，本次執行的問題也不會移除要再執行的單元。無效的紀錄是 `scope-gap` 問題。head 與 `--base` 不同、`schema_version` 不同、prompt 不同，或位於其他 scope 的 `test-runs` 目錄中的紀錄都是無效的。選取清單中沒有先前結果或問題所指名的 id 時，GAL 每次移除一個結尾的數字後綴，直到某個選取項目相符。例如，`unit-007-175` 會解析為 `unit-007`。不是列出單元 id 的 id 仍不符合任何項目時，若它屬於既不是 `passed` 也不是 `skipped` 的結果，或屬於 `scope-gap` 與 `unclassified-path` 以外的問題，就是 `scope-gap` 問題。先前選取清單的每個單元都有結果時，像 `list-000` 這樣的列出單元失敗，是要求改用 task 模式重跑的 `scope-gap` 問題。沒有 unit id 的先前問題所帶的路徑會加入本次執行的已變更路徑，而修正 diff 沒有變更的這類路徑會得到 `no-tests` 註記，且不產生單元。先前的 `scope-gap` 或 `unclassified-path` 問題既沒有 unit id 也沒有可用路徑時，本次執行改從先前紀錄的 `selection_base` 計算 diff，該欄位不存在時改用其 `base`。`--base` 較舊時，執行仍使用 `--base`。
+
+在 task 與 failures 模式中，選取結果沒有以單元或問題完整涵蓋的已變更項目，會得到 detail 以 `ledger:` 開頭並指名該項目的 `no-tests` 註記。GAL 接著不為該項目選取範圍更大的單元。在 affected 模式中，GAL 則會擴大這類項目的選取。擁有者是函式庫時，擴大後的單元涵蓋擁有套件與其反向相依套件。擁有者是二進位檔時，單元涵蓋該二進位 target 與同套件的每個整合測試 target。在這個模式中，沒有任何 Cargo target 擁有的路徑會得到 detail 以 `ledger:` 開頭的 `scope-gap` 問題。擁有者都不受 Cargo 測試的路徑會得到 `no-tests` 註記。
+
+在 task 模式中，位於 GAL 證明在此平台停用的 `cfg` 屬性之下的變更，會得到指名該平台的 `no-tests` 註記，且該項目不產生單元。位於 GAL 無法在此平台證明的 `cfg` 運算式之下的變更，例如 `feature` 或 `debug_assertions` 條件，會依一般規則處理，並加上指名該運算式的 `cfg-unknown` 註記。含有 `test` 原子的 `cfg` 運算式依一般規則處理，且不加上註記。在每種模式中，仍存在於 head 的已變更 Rust 原始檔，其基底或 head 版本不是有效的 UTF-8 時，會得到 detail 以 `unreadable:` 開頭的 `scope-gap` 問題。
+
+當選取程序把 `docs/` 底下檔案這類已變更的檔案歸類為文件、該檔案符合 `documentation.paths`，而且可信的文件設定可用時，文件命令會作為單元加入選取結果。diff 選出 Cargo 測試或觸發完整套件時也一樣。變更 `tools/writing/` 底下檔案的 diff 不會得到文件單元。對含有文件路徑的 diff，與合併基底不同的文件設定是 `scope-gap` 問題，且不加入文件單元。
+
+帶有 Cargo 測試單元的 task 執行依序經過 entry、precheck、selection、build、list 與 units 階段。precheck 回報問題時，執行在建置前停止，但下一段的 build script 情況除外，且一次執行可以回報多個 precheck 問題。precheck 回報問題後，selection 階段仍會執行。在 task 模式，當 HEAD 與 `Task Final Commit` 不同，或工作樹有多出的未提交檔案時，precheck 回報 `scope-gap` 問題。
+
+執行有 `unclassified-path` 問題，且工作區中有套件帶有 build script 時，即使沒有選取任何單元，執行也會建置 head，讓建置能為該路徑找到擁有者。在 affected 模式中，precheck 回報的未分類路徑不會停止這次建置，但其他 precheck 問題仍可能停止它。head 建置為這類路徑找到 build script 擁有者時，affected 模式會選取擁有套件及其反向相依套件的測試。task 與 failures 模式則為該路徑加上 `no-tests` 註記。任何宣告的 build script 輸入都沒有涵蓋的路徑，會保留其 `unclassified-path` 問題。head 建置紀錄沒有某個帶有 build script 的套件的輸入宣告，或執行沒有 head 建置紀錄時，每個 `unclassified-path` 問題都會變成指名缺少宣告之套件的 `scope-gap` 問題。
+
+當槽位仍以相同的建置鍵保存某份建置時，執行會重用它，所以同一個 commit 的先後或並行執行可以共用一份建置。建置鍵涵蓋編譯輸入樹、目標三元組、工具鏈身分、測試 profile 與影響編譯的環境變數。不同的目標三元組會得到不同的鍵。編譯輸入樹不含 `.dev/state.md`、`.dev/plans`、`.dev/research`、`.dev/mistake-register.md` 與 `.dev/verify`。大小或修改時間與建置紀錄不同，且 SHA-256 也不同的測試二進位檔會引發重建。
+
+在 affected 與 failures 模式中，執行會比較工作副本的編譯輸入樹與 `--head` 所指 commit 的編譯輸入樹。兩者不同時，執行會回報一個 detail 以 `uncommitted:` 開頭並指名兩棵樹的 `scope-gap` 問題。建置與單元仍會執行。只變更編譯輸入樹所排除路徑的變更，例如 `.dev/state.md`，不會產生這種問題。
+
+執行依槽位編號順序鎖定建置槽位，並在取得槽位鎖之後取得容量預算。執行可能要等待另一個執行，階段會把等待時間記錄在 `wait_ms`。
+
+工具鏈身分在建置期間改變時，執行回報 `build-failed`，且不寫建置紀錄。身分在測試案例執行期間改變時，執行把案例單元與命令單元的結果標為 `invalidated` 並回報 `build-failed`，之後以改變後身分進行的執行會得到新的建置鍵。
+
+每個案例單元與命令單元的上限是包含設定與清理在內的 300 秒。超過上限的單元是 `timeout` 問題，GAL 無法確認的清理是 `cleanup-failed` 問題。一次執行把不同單元的問題收集在同一份問題清單中，一個失敗的案例不會讓其他單元停止。
+
+執行回報問題時，管道的 TEST 入口失敗，印出 `TEST_RUN:` 路徑與問題，且不派送任何 TESTER。head 與 `Task Final Commit` 相同的執行結束後，入口寫入 `test-run.current.json`，執行回報問題時也會寫入。執行有建置槽位時，入口也寫入 `test-slot.current.json`，沒有建置槽位時則刪除該檔案。指標所指的紀錄沒有問題時，TESTER spec 帶有 `Executed Acceptance Selection` 區塊，內含 `TEST_RUN:` 路徑與摘要。單獨執行的 `gal test-run` 兩個檔案都不寫。GAL 會拒絕 head 與 `Task Final Commit` 不同的紀錄。
+
+對 retry 而言，只有當 `test-run.current.json` 指向同一任務在另一個 commit 的紀錄時，TEST 入口才以 failures 模式執行。該紀錄也必須沒有 `scope-gap` 問題、`unclassified-path` 問題，以及不帶 unit id 的問題。該紀錄作為 `--previous`，其 head 作為 `--base`，`Task Final Commit` 作為 `--head`。執行也會選取任務宣告的 `Acceptance` 命令。先前紀錄沒有失敗單元且修正只變更計畫檔時，retry 只執行這些命令。其他情況下，TEST 入口以 task 模式執行。retry 紀錄也包含前一筆紀錄中單元鍵沒有再次執行的每個單元，以及它的證據、狀態與選擇項目。這類單元使用 `carried-<n>` id 與 `carried_from` 路徑，執行不為它寫入索引項，也不建立輸出目錄。前一筆紀錄無法讀取或合約摘要不同時，不帶入任何單元，紀錄回報一個沒有單元 id 的 `retry-carry-unavailable` 問題。
+
+引擎啟動單元之前，會先在 git common directory 下的共用證據索引 `gal/test-evidence/v1` 查找該單元。儲存庫的所有 worktree 共用這份索引。引擎針對單元鍵相同的每個索引項，讀取該項所記錄輸入的目前值，並重新計算身分。只有該項輸入的種類與路徑和該單元的輸入相同、重算結果等於該項的身分、該項是目前掃描規則版本下的通過結果，且索引項摘要相符時，該項才能供該單元引用。skipped 結果使用獨立的索引項檔案 `<identity>.skipped.json`。只有任務層級查詢會引用它，而且只能以 skipped 狀態引用。原始執行的輸出仍存在時，輸出雜湊也必須相符。引用成功的單元不啟動任何行程。它的執行紀錄帶有 `citation`，內含原受測 commit、原執行紀錄路徑、建置 ID 與執行檔雜湊，以及適用的 commit 與判定依據。
+
+沒有任何索引項可供引用的單元會記錄一個原因：`no-identity`、`no-record`、`record-corrupt`、`output-mismatch`、`toolchain-changed`、`environment-changed`、`coverage-unestablished`、`input-set-changed` 或 `input-changed`。`input-set-changed` 表示環境變數以外的輸入在種類或路徑上不同。環境變數不同時，原因是 `environment-changed`。修正原始碼之後，引擎執行取得新身分的單元，其他已通過的單元由索引供應。
+
+針對任務的執行把提示檔的不可變合約摘要寫入 `contract_digest`，並把該任務的摘要寫入 `task_contract_digest`。`task_contract_digest` 只涵蓋該任務的區塊與提示檔的共用段落，所以修改其他任務的區塊不會改變它。紀錄有 `task_contract_digest` 時，任務層級查詢針對紀錄所指的任務比較它，否則比較 `contract_digest`。勾選任務、加上 commit 註記、更新 `## Status`，以及寫入任務的 Test Results 或 Review Results 小節，都不改變摘要。變更需求、TP Criteria、Files、Depends 或驗收模式會改變摘要。當 `test-run.current.json` 所指紀錄的合約摘要與選擇相同，且其中每個單元都命中時，`task` 模式的執行可以略過建置。略過建置的執行沒有 build 階段，也不啟動任何行程。它的紀錄中 `build_skipped` 為 `true`、`build_id` 為 null，每筆引用保留原建置 ID。合約變更之後，執行先建置，再逐一查詢單元。
+
+`--evidence-only` 只接受 `task` 模式，其他模式以 64 結束。`task` 模式只在搭配 `--evidence-only` 時接受 `--head`。沒有 `--head` 時，執行查詢該任務的 Task Final Commit，也就是已勾選任務列的 commit 註記，否則是 `## Status` 下的 `Task Final Commit`。兩者都沒有指出 commit 時，執行以 1 結束，不會退回 HEAD。這種執行只查詢紀錄中的單元，不建置也不啟動。查詢通過時以 0 結束。否則以 1 結束，並帶有一個 `scope-gap` 問題，其 detail 以查詢原因開頭。
 
 ### Red-proof 與存放庫驗證
 
@@ -427,6 +632,31 @@ Verification Map 有六欄：Task、Layer、Proof Command、Expected、Producer�
 legacy 執行以 `--close` 與 `--session` 關閉嘗試。guarded 執行則透過既有 GAL 管道提示檔的 `--require-codex-stop-v1` JSON 動作入口關閉，使用 `kind: resume_host_subagent` 以及驅動程式在持久化 checkpoint 發布後送出的確切綁定。
 
 一般宿主子代理程式的 `OPEN` 若在發布 manifest 前失敗，請先取得擁有者核准，並確認原子代理程式已停止且無法寫入 receipt。標準任務與階段的 receipt 不存在，且租約所有權證據相符時，才可用 `--abandon` 釋放留下的租約。這項復原請省略 `--receipt`，即使自訂值指向標準路徑也一樣。GAL 會先檢查每個路徑元件，包括相對路徑中的元件，遇到符號連結或 Windows junction 就拒絕釋放租約。GAL 會保留提示檔、備份、派送規格與其他證據。若只釋放了部分租約，重試前須再次取得擁有者核准，並確認原子代理程式仍然停止。已發布 manifest 的嘗試沿用既有的復原流程。
+
+已發布的一般宿主嘗試若遺失提示檔寫入租約、receipt 租約或兩者，請使用 `--abandon --recover-missing-leases`。沒有這個旗標時，`--abandon` 要求非終止嘗試的兩個租約都存在。這個旗標只改變租約的存在要求，不會放寬上述的擁有者核准與寫入者已停止的確認。
+
+只有在下列前置條件全部成立時，才可使用這個旗標：
+
+- 該嘗試是一般宿主子代理程式嘗試。GAL 會拒絕使用 guarded 協調器 profile 的嘗試，也會在該任務存在協調器狀態時拒絕復原。
+- 要求的工作目錄、任務、階段與宿主，與 manifest 身分相符，且提示檔是 manifest 記載的計畫範圍提示檔。
+- 該嘗試的 manifest 存在。沒有 manifest 時，請改用上述未發布的復原流程。
+- 嘗試記錄仍為 `started`。標準 receipt 與記錄的 receipt 都不存在，同一任務沒有其他未解決的嘗試，且提示檔仍與嘗試快照相符。
+
+GAL 會在變更任何租約或產物之前，拒絕下列組合：
+
+| 組合 | 結果 |
+| --- | --- |
+| 與 `--close`、`--session`、`--dispatch` 或 tier 選項併用 | 拒絕 |
+| 與單次路由選項併用 | 拒絕 |
+| 與 `--fix` 併用 | 拒絕 |
+| 使用原始 spec 而非計畫範圍提示檔 | 拒絕 |
+| 該嘗試沒有既有的 manifest | 拒絕 |
+| 協調器擁有的嘗試，或已存在協調器狀態 | 拒絕 |
+| 與 `--receipt` 併用 | 拒絕 |
+| 與 `--phase finalize-review` 併用 | 拒絕 |
+| 沒有 `--abandon` | 拒絕 |
+
+`--close` 因可修正的原因失敗時，例如 session 參照遭拒，嘗試會維持 `started`，兩個租約都會保留。請修正原因後重新執行 `--close`，或以 `--abandon` 復原。只有在確實遺失租約時，才使用 `--recover-missing-leases`。復原成功後，舊嘗試會成為 `abandoned`。復原順序是先關閉或放棄，之後才再次 `OPEN`。在舊嘗試仍持有租約或缺少租約時，不要執行 `OPEN`。
 
 嘗試 ID 只使用小寫字母、數字與底線，例如 `host_<pid>_<nanos>`。原因是協調器會把它當成 Codex `spawn_agent` 的 `task_name` 傳入，而該欄位不接受其他字元。session 參照指向宿主工具回傳的子代理程式。在 Claude Code 中寫成 `claude:<agent-id>`。在 Codex 中寫成 `codex:<agent-path>`，也就是 `spawn_agent` 回傳的路徑，例如 `/root/<task_name>`，或寫成 `codex:<rollout-id>`。關閉步驟會尋找在同一個工作目錄下、`session_meta` 記載該 agent path 或 rollout ID 的 Codex rollout。Codex 子代理程式收到的任務是一則寄給自己 agent path 的 `agent_message`，關閉步驟會接受這則訊息作為嘗試綁定。關閉步驟會把 rollout ID 記為 `session_id`。session 驗證失敗時，關閉步驟會印出具型別的原因，例如 `working directory mismatch` 或 `attempt id absent from user message`，並讓嘗試維持 `started`。
 
@@ -723,6 +953,22 @@ gal usage assess --run run-a --snapshot snap-a --input assessment.json
 
 衛生專用收據驗證八項：`project-source-doc-existence`、`state-bound`、`project-md-bound`、`durable-layer-commit`、`finalize-review-shape`、`contract-roster-parity`、`doc-link-resolution` 與 `working-tree-clean`。沒有根目錄 `plugins/gal-core/` 時共六項，省略 `contract-roster-parity` 與 `doc-link-resolution`。此收據確認工作樹乾淨，且 `### Finalize Review <date>` 表格結構正確。`project-source-doc-existence`、`state-bound` 與 `project-md-bound` 的有限索引衛生發現屬於 `advisory`，不會阻擋收據。GAL 在適用關卡前正規化並修復 `.dev/project.md` 與 `.dev/state.md`，再重跑同一項檢查一次。若發現仍存在，GAL 會依執行中的計畫 slug，在 `.dev/state.md` 新增或更新一筆 `Hygiene debt:` 列，並在交接與落地報告中列出；複檢成功後移除此列。`fail`、`not-run` 與缺少佐證仍會阻擋。規則詳見[單一權威規範](../../../plugins/gal-core/conventions/token-budget.md#dev-findings-hygiene-and-integrity)。
 
+每次對非空選擇測試新 HEAD 的關卡執行，就是一個測試回合。回合帳本是 Git common directory 下的 `gal/finalize-rounds/<plan-scope-key>.json`，範圍模式與全套件模式共用。重新啟動、`gal pipeline-clean`、刪除 `.dev/pipeline/` 或移除 worktree 都不會重設回合計數。中斷的執行不留紀錄。新 HEAD 的選擇為空時不新增回合。
+
+- 第 1 回合依[落地](#落地哪些內容併入主線哪些被刪除)所述選擇測試。
+- 第 2 與第 3 回合只選上一回合的失敗項目，加上修復差異影響的測試。這兩個回合絕不改跑全套件，`GAL_FINALIZE_FULL_SUITE` 沒有作用。引擎無法判定變更的 trait method 影響哪些測試時，該回合執行候選測試，收據與帳本記錄原因。影響範圍涵蓋所有單元時，兩者都寫明原因。
+- 先前失敗的案例被修復刪除時，該回合失敗。先前沒有測試單元的問題，只要引擎仍回報就維持失敗。
+- 在同一 HEAD 上，工具鏈身分與全套件要求都相同時，關卡重播記錄的測試結果，不啟動任何測試單元，也不新增回合。非測試命令照常再執行。
+- 在同一 HEAD 上，工具鏈身分改變時，原地重跑最後一個回合。最後一個回合是第 1 回合且當時未要求全套件時，設定 `GAL_FINALIZE_FULL_SUITE=1` 也會原地重跑該回合。此變數的其他變化不會重跑任何回合。重跑未選到的先前失敗仍留在該回合。
+- 最後一個回合是在關卡 HEAD 執行時，整合分支合併步驟原地更新該回合並記錄合併後的 HEAD。關卡沒有記錄回合且合併選擇非空時，該步驟在相同上限下開新回合。以相同的關卡 HEAD 與合併後 HEAD 重複執行合併步驟時，重播其結果。
+
+下列兩個 blocker 在任何測試單元啟動前停止執行，finalize 停下等待人工介入：
+
+- `BLOCKER finalize-rounds-ledger-invalid`：帳本無法讀取或解析，或最後一個回合的 HEAD 不是目前 HEAD 的祖先，例如 amend 之後。關卡不會從第 1 回合重新開始。合併整合分支後，先前的 HEAD 仍是祖先。
+- `BLOCKER finalize-rounds-exhausted`：帳本已有三個回合且需要第四回合，原因是第 3 回合仍有失敗，或新 HEAD 的選擇非空。全部通過的回合也計入。第 3 回合有失敗且仍在同一 HEAD 時，除非工具鏈身分改變，關卡回報此 blocker 而不重播。訊息列出剩餘失敗或註明沒有剩餘失敗，並附上帳本路徑。
+
+人工介入指擁有者刪除訊息中指名的帳本檔，下一次執行從第 1 回合開始。代理程式不得刪除回合帳本。
+
 關卡失敗須依層級分流處理：
 
 - 權威指令失敗、工具故障或工作樹不乾淨時，須另開立補救計畫處理，切勿於落地流程中順帶修改。
@@ -815,13 +1061,13 @@ implement 派送會在 attempt log 記錄 `workdir_dirty_at_dispatch`。workdir 
 
 | 子指令 | 階段 | 職責 |
 | --- | --- | --- |
-| `gal planning-check` | 規劃 | 規劃階段的結構收據。其中的 `diagram-orientation` 檢查會拒絕 `## Diagrams` 底下方向為 `LR`、`RL` 或 `BT` 的 Mermaid 流程圖 |
+| `gal planning-check` | 規劃 | 驗證初始計畫的結構需求。其中的 `diagram-orientation` 檢查會拒絕 `## Diagrams` 底下方向為 `LR`、`RL` 或 `BT` 的 Mermaid 流程圖。`diagram-format` 檢查會拒絕 Mermaid 以外的圖表，除非只有一個有效的 `<!-- diagram-format: text; owner: "<owner verbatim>" -->` 標記，且其中逐字引用了擁有者在聊天中明確要求非 Mermaid 圖表的內容 |
 | `gal refining-check` | 細化 | 來源計畫的結構收據 |
 | `gal prompt-check` | 產生提示 | 提示檔結構檢查，`--assemble-dry-run` 另外驗證任務規格能否組裝 |
 | `gal pipeline-preflight` | 管道入口 | 入口關卡。第一次實作編輯前必須回傳 `pass`。`--terminal-reverify` 用於終端復原 |
-| `gal boundary-check` | 每個任務提交前 | 比對實際變更的檔案與任務的允許清單。允許清單以 `## Tasks` 中該任務項目以反引號標示的路徑為起點，讀取範圍到下一個任務項目或 `###` 標題為止。如果被點名的路徑是 `## Files to Create or Modify` 某一列的主要路徑，該列上所有以反引號標示的路徑都會納入。若該項目沒有路徑，則改用 `## Files to Create or Modify` 下的全部路徑 |
+| `gal boundary-check` | 每個任務提交前 | 比對實際變更的檔案與任務的允許清單。對提示檔或來源計畫，允許清單只來自任務的 **Files** 欄位，詳見[任務檔案集合與 criterion freeze](#任務檔案集合與-criterion-freeze)，欄位缺漏或格式錯誤時結果為 `NotRun`。對 raw spec，會先移除受信任的證明命令，再以 `## Tasks` 中該任務項目以反引號標示的路徑為起點，讀取範圍到下一個任務項目或 `###` 標題為止。如果被點名的路徑是 `## Files to Create or Modify` 某一列的主要路徑，該列上所有以反引號標示的路徑都會納入。若該項目沒有路徑，則改用 `## Files to Create or Modify` 下的全部路徑。執行中計畫的提示檔、來源計畫與 `.dev/state.md` 一律豁免。`--boundary-kind state-recording` 使用固定允許清單，不讀取 **Files**。 |
 | `gal pipeline-converge-check` | 每個任務收斂 | 執行三項一致性檢查：三個面的核取方塊一致並都標記該任務完成、任務記錄的提交註記可解析為真實提交、`Current Task:` 不再指向該任務。接著將每個必要階段（`implement`、`test`、`audit`）依最新派送記錄分類為 `dispatch-offload`、`recovered-in-conversation` 或 `in-conversation`。未終止的嘗試或格式錯誤的記錄會以失敗封閉（fail-closed）處理。 |
-| `gal pipeline-handback-check` | 管道結束 | 在每個任務收斂後，回傳下一個延續決定：`continue`、`goal-verified`、`human-required`、`retry-ceiling` 或 `stop-at`。它會使用 `goal_backward` 檢查點收據。終止決定會回傳 `continue_action: none`。 |
+| `gal pipeline-handback-check` | 管道結束 | 在每個任務收斂後，回傳下一個延續決定：`continue`、`goal-verified`、`human-required`、`retry-ceiling`、`stop-at`、`design-defect`、`format-repair` 或 `gal-defect`。它會使用 `goal_backward` 檢查點收據。終止決定會回傳 `continue_action: none`。 |
 | `gal pipeline-log append` | 全程 | 對管道迴圈日誌附加一筆結構化紀錄，參數為 `--task`、`--phase`、`--role`、`--kind`、`--level`、`--msg` 與 `--log-ptr` |
 | `gal pipeline-clean` | 落地 | 移除 `.dev/pipeline/<plan-slug>/` |
 | `gal state-merge` | 落地 | 以計畫為鍵逐列合併 `.dev/state.md` 的表格 |
@@ -902,7 +1148,7 @@ git config filter.gal-config.smudge "gal smudge"
 
 ### `text-flowcharts`
 
-[`text-flowcharts`](../../../plugins/gal-core/skills/text-flowcharts/SKILL.md) 技能將分支邏輯、管道與多步驟流程呈現為等寬文字決策樹圖表。在 Claude Code 中以 `/text-flowcharts` 叫用。當說明涉及逐筆紀錄控制流程，或要求繪製 flowchart、流程圖或邏輯圖時，該技能亦會自動啟動。
+[`text-flowcharts`](../../../plugins/gal-core/skills/text-flowcharts/SKILL.md) 技能將分支邏輯、管道與多步驟流程呈現為等寬文字決策樹圖表。在 Claude Code 中以 `/text-flowcharts` 叫用。計畫圖表預設使用 Mermaid `flowchart TD`，只有擁有者明確要求文字流程圖時才使用此技能。
 
 每張圖表引導單一紀錄由上方入口出發，依序通過其滿足的條件並抵達分級終端結果，使讀者能藉由代入單一項目觀察其流向。圖表符號集刻意保持精簡：方框容納處理步驟，括號標示決策條件，末端節點則標註終端狀態標記。
 

@@ -6,10 +6,10 @@ use common::test_gal_exe;
 
 struct Outcome {
     exit_ok: bool,
-    shape_row: String,
+    row: String,
 }
 
-fn run_planning_check(plan: &str) -> Outcome {
+fn run_planning_check(plan: &str, row_name: &str) -> Outcome {
     let temp = TempDir::new().unwrap();
     let plan_path = temp.path().join("plan.md");
     let receipt_path = temp.path().join("receipt.md");
@@ -30,39 +30,94 @@ fn run_planning_check(plan: &str) -> Outcome {
             String::from_utf8_lossy(&output.stderr)
         )
     });
-    let shape_row = receipt
+    let row = receipt
         .lines()
-        .find(|line| line.starts_with("| source-plan-shape |"))
-        .unwrap_or_else(|| panic!("missing source-plan-shape row:\n{receipt}"))
+        .find(|line| line.starts_with(&format!("| {row_name} |")))
+        .unwrap_or_else(|| panic!("missing {row_name} row:\n{receipt}"))
         .to_string();
     Outcome {
         exit_ok: output.status.success(),
-        shape_row,
+        row,
     }
 }
 
 fn assert_rejected(plan: &str, reason: &str, line: &str) {
-    let outcome = run_planning_check(plan);
+    let outcome = run_planning_check(plan, "source-plan-shape");
     assert!(!outcome.exit_ok, "plan was accepted:\n{plan}");
     assert!(
-        outcome
-            .shape_row
-            .starts_with("| source-plan-shape | fail |"),
+        outcome.row.starts_with("| source-plan-shape | fail |"),
         "{}",
-        outcome.shape_row
+        outcome.row
     );
-    assert!(outcome.shape_row.contains(reason), "{}", outcome.shape_row);
-    assert!(outcome.shape_row.contains(line), "{}", outcome.shape_row);
+    assert!(outcome.row.contains(reason), "{}", outcome.row);
+    assert!(outcome.row.contains(line), "{}", outcome.row);
 }
 
 fn assert_shape_passes(plan: &str) {
-    let outcome = run_planning_check(plan);
+    let outcome = run_planning_check(plan, "source-plan-shape");
     assert!(
-        outcome
-            .shape_row
-            .starts_with("| source-plan-shape | pass |"),
+        outcome.row.starts_with("| source-plan-shape | pass |"),
         "{}",
-        outcome.shape_row
+        outcome.row
+    );
+}
+
+#[test]
+fn diagram_format_receipt_row_reports_failure_and_owner_exception() {
+    let rejected = run_planning_check("## Diagrams\n```text\nbox\n```\n", "diagram-format");
+    assert!(
+        rejected.row.starts_with("| diagram-format | fail |"),
+        "{}",
+        rejected.row
+    );
+    assert!(rejected.row.contains("line 2"), "{}", rejected.row);
+
+    let accepted = run_planning_check(
+        "## Diagrams\n```text\nbox\n```\n<!-- diagram-format: text; owner: \"Owner requested this diagram\" -->\n",
+        "diagram-format",
+    );
+    assert!(
+        accepted.row.starts_with("| diagram-format | pass |"),
+        "{}",
+        accepted.row
+    );
+    assert!(
+        accepted.row.contains("owner exception: text"),
+        "{}",
+        accepted.row
+    );
+    assert!(
+        accepted.row.contains("Owner requested this diagram"),
+        "{}",
+        accepted.row
+    );
+}
+
+#[test]
+fn diagram_format_receipt_row_respects_comment_boundaries() {
+    let hidden_fence = run_planning_check(
+        "## Diagrams\n<!-- ```text -->\nplain prose\n",
+        "diagram-format",
+    );
+    assert!(
+        hidden_fence.row.starts_with("| diagram-format | pass |"),
+        "{}",
+        hidden_fence.row
+    );
+
+    let visible_glyph = run_planning_check(
+        "## Diagrams\n┌ <!-- open\ncontinued comment\n-->\n",
+        "diagram-format",
+    );
+    assert!(
+        visible_glyph.row.starts_with("| diagram-format | fail |"),
+        "{}",
+        visible_glyph.row
+    );
+    assert!(
+        visible_glyph.row.contains("line 2"),
+        "{}",
+        visible_glyph.row
     );
 }
 

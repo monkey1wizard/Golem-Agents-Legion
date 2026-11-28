@@ -4,8 +4,9 @@ use pipeline::coordinator::ExecutionBinding;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tempfile::{tempdir, TempDir};
+use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
 mod common;
 use common::test_gal_exe;
 
@@ -24,7 +25,8 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 fn repo() -> TempDir {
-    let temp = tempdir().expect("fixture tempdir");
+    let temp = TempDir::new_in(gal_foundation::paths::user_home().unwrap())
+        .expect("fixture outside the source checkout");
     git(temp.path(), &["init", "-q", "-b", "main"]);
     git(
         temp.path(),
@@ -352,7 +354,7 @@ fn effective_routed_attempt_ignores_superseded_mode_and_requires_valid_witness()
     std::fs::write(
         task_dir.join(format!("000005-000001-000001-{task}-implement.log")),
         format!(
-            "GAL-DISPATCH-LOG v1\nevidence_contract: v1\nexecutor: another-executor\ntask_id: {task}\nphase: implement\ntimestamp_start: 2026-10-15T00:00:05Z\nterminal_state: completed\nattempt_id: attempt-5\nsession_id: session-5\nactual_model: fixture-model\nactual_effort: high\ntier: standard\ntier_source: standard\nmodel_tier_applied: yes\n---STDOUT---\n"
+            "GAL-DISPATCH-LOG v1\nevidence_contract: v1\nexecutor: host-subagent\nhost: claude\ntask_id: {task}\nphase: implement\ntimestamp_start: 2026-10-15T00:00:05Z\nterminal_state: completed\nattempt_id: attempt-5\nsession_id: session-5\nactual_model: fixture-model\nactual_effort: high\ntier: standard\ntier_source: standard\nmodel_tier_applied: yes\n---STDOUT---\n"
         ),
     )
     .unwrap();
@@ -434,14 +436,19 @@ fn invalid_routed_evidence_keeps_all_checked_goal_on_handback_path() {
 #[test]
 fn legacy_boundary_and_converge_receipts_bind_standalone_runtime() {
     let fixture = repo();
+    common::evidence_fixture_package(fixture.path());
     let head = initial_commit(fixture.path());
     let task = task(1);
     let (_, prompt_path) = write_prompt(
         fixture.path(),
         "legacy-runtime-identity",
         &format!(
-            "{}\n## Files to Create or Modify\n- `src/lib.rs`\n",
-            prompt(&checked(&task, &head), "—", "")
+            "{}\n## Files to Create or Modify\n- `src/lib.rs`\n\n## Test Results\n\n### [{task}] 2026-11-14\n\nVerdict: PASS\nEvidence: interactive verification completed.\n",
+            prompt(
+                &format!("{}\n  - **Files**: `src/lib.rs`", checked(&task, &head)),
+                "—",
+                ""
+            )
         ),
     );
     git(
@@ -450,7 +457,10 @@ fn legacy_boundary_and_converge_receipts_bind_standalone_runtime() {
     );
     std::fs::write(
         fixture.path().join(".dev/plans/legacy-runtime-identity.md"),
-        format!("# fixture\n\n## Tasks\n{}\n", checked(&task, &head)),
+        format!(
+            "# fixture\n\n## Tasks\n{}\n  - **Files**: `src/lib.rs`\n",
+            checked(&task, &head)
+        ),
     )
     .unwrap();
     git(
@@ -459,6 +469,10 @@ fn legacy_boundary_and_converge_receipts_bind_standalone_runtime() {
     );
     git(fixture.path(), &["commit", "-q", "-m", "fixture prompt"]);
     for command in ["boundary-check", "pipeline-converge-check"] {
+        if command == "pipeline-converge-check" {
+            let task_dir = fixture.path().join(".dev/pipeline/legacy-runtime-identity");
+            handback_fixture_engine_record(&task_dir.join(&task), &prompt_path);
+        }
         let receipt = fixture.path().join(format!("{command}.receipt.md"));
         let output = Command::new(test_gal_exe())
             .current_dir(fixture.path())
@@ -500,6 +514,51 @@ fn goal(prompt: &Path, text: &str, head: &str, checked_tasks: &str, sha: &str) -
         "prompt_path: {}\nprompt_sha256: {sha}\nhead: {head}\nverdict: VERIFIED\nchecked_tasks: {checked_tasks}\nmust_have_1: cargo test passed\ncommand: cargo test\n{text}",
         prompt.display()
     )
+}
+
+#[test]
+fn documentation_handback_rejects_missing_failed_and_foreign_evidence() {
+    let fixture = repo();
+    let head = initial_commit(fixture.path());
+    let task = task(1);
+    let text = prompt(&checked(&task, &head), "—", "");
+    let (_, prompt_path) = write_prompt(fixture.path(), "documentation-evidence", &text);
+    let scope = fixture.path().join(".dev/pipeline/documentation-evidence");
+    std::fs::create_dir_all(scope.join(&task)).unwrap();
+    let canonical = std::fs::canonicalize(&prompt_path).unwrap();
+    std::fs::write(
+        scope.join("goal-verification.receipt.md"),
+        goal(&canonical, "", &head, &task, &sha256(&prompt_path)),
+    )
+    .unwrap();
+    std::fs::write(
+        scope.join("documentation-action.json"),
+        serde_json::to_vec(&serde_json::json!({"selection":{"task_id":task}})).unwrap(),
+    )
+    .unwrap();
+    let receipt = fixture.path().join("handback.md");
+    for evidence in [
+        None,
+        Some("malformed"),
+        Some("{\"run_id\":\"foreign\",\"event_id\":\"foreign\"}"),
+    ] {
+        if let Some(evidence) = evidence {
+            std::fs::write(
+                scope.join(&task).join("documentation-accepted.json"),
+                evidence,
+            )
+            .unwrap();
+        }
+        let (_, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+        assert!(output.contains("goal_binding: pass"), "{output}");
+        assert!(output.contains(&format!("head: {head}")), "{output}");
+        assert!(output.contains("decision: continue"), "{output}");
+        assert!(
+            output.contains("voluntary_response_authorized: false"),
+            "{output}"
+        );
+        assert!(!output.contains("decision: goal-verified"), "{output}");
+    }
 }
 
 fn sha256(path: &Path) -> String {
@@ -1796,7 +1855,7 @@ fn write_pin(scope: &Path, host: &str, mode: &str) {
 #[test]
 fn routed_test_degrades_are_bound_to_each_task_and_adjacent_attempt() {
     let fixture = repo();
-    let (prompt_path, scope) = bound_goal_fixture(&fixture, "test-degrade", "");
+    let (prompt_path, scope) = bound_goal_fixture_with_tasks(&fixture, "test-degrade", "", 2);
     write_pin(&scope, "codex", "routed");
     let home = fixture.path().join("home");
     let config = home.join(".gal/config");
@@ -1918,12 +1977,21 @@ fn issue_line(task: &str, phase: &str, reason: &str) -> String {
 /// A fully checked plan with a bound goal receipt, so only dispatch evidence
 /// can keep it from `goal-verified`. Returns the prompt path and plan scope.
 fn bound_goal_fixture(fixture: &TempDir, name: &str, extra: &str) -> (PathBuf, PathBuf) {
+    bound_goal_fixture_with_tasks(fixture, name, extra, 1)
+}
+
+/// Same fixture with the first `count` tasks declared and checked.
+fn bound_goal_fixture_with_tasks(
+    fixture: &TempDir,
+    name: &str,
+    extra: &str,
+    count: u32,
+) -> (PathBuf, PathBuf) {
     let head = initial_commit(fixture.path());
-    let (_, prompt_path) = write_prompt(
-        fixture.path(),
-        name,
-        &prompt(&checked(&task(1), &head), "—", extra),
-    );
+    let declared: Vec<String> = (1..=count).map(task).collect();
+    let lines: Vec<String> = declared.iter().map(|id| checked(id, &head)).collect();
+    let (_, prompt_path) =
+        write_prompt(fixture.path(), name, &prompt(&lines.join("\n"), "—", extra));
     let scope = fixture.path().join(".dev/pipeline").join(name);
     std::fs::create_dir_all(&scope).unwrap();
     let canonical_prompt = std::fs::canonicalize(&prompt_path).unwrap();
@@ -1933,12 +2001,131 @@ fn bound_goal_fixture(fixture: &TempDir, name: &str, extra: &str) -> (PathBuf, P
             &canonical_prompt,
             "",
             &head,
-            &task(1),
+            &declared.join(","),
             &sha256(&prompt_path),
         ),
     )
     .unwrap();
     (prompt_path, scope)
+}
+
+fn pin_history_cli_fixture() -> (TempDir, PathBuf, PathBuf) {
+    let fixture = repo();
+    let (prompt_path, scope) = bound_goal_fixture_with_tasks(
+        &fixture,
+        "history-goal",
+        "Verification Independence: DEGRADED_HOST_SUBAGENT",
+        2,
+    );
+    write_pin(&scope, "claude", "host-subagent");
+    let retained = fixture.path().join("prior-pin.md");
+    for (host, mode, until) in [
+        ("codex", "host-subagent", "1000000000"),
+        ("none", "routed", "1700000000"),
+    ] {
+        std::fs::write(
+            &retained,
+            format!("host: {host}\ndispatch_mode: {mode}\nrun_id: fixture-run\n"),
+        )
+        .unwrap();
+        let output = Command::new(test_gal_exe())
+            .current_dir(fixture.path())
+            .args(["pipeline-preflight"])
+            .arg(&prompt_path)
+            .arg("--record-prior-pin")
+            .arg(&retained)
+            .args(["--effective-until", until])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for (number, host, start) in [
+        (1, "codex", "epoch+999999999s"),
+        (2, "claude", "epoch+1700000000s"),
+    ] {
+        let id = task(number);
+        let dir = scope.join(&id);
+        write_attempt(&dir, &id, 1, "host-subagent", host, "completed");
+        let path = dir.join(format!("000001-000001-000001-{id}-implement.log"));
+        let contents = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("2026-10-15T00:00:01Z", start);
+        std::fs::write(path, contents).unwrap();
+    }
+    (fixture, prompt_path, scope)
+}
+
+fn pin_history_cli_record_files(path: &Path, records: &mut Vec<PathBuf>) {
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pin_history_cli_record_files(&path, records);
+            } else if path.file_name().is_some_and(|name| {
+                name.to_string_lossy().starts_with("pinhist-")
+                    && name.to_string_lossy().ends_with(".record.json")
+            }) {
+                records.push(path);
+            }
+        }
+    }
+}
+
+#[test]
+fn pin_history_cli_switched_run_verifies() {
+    let (fixture, prompt_path, _) = pin_history_cli_fixture();
+    let (_, receipt) = run(
+        fixture.path(),
+        &prompt_path,
+        &fixture.path().join("result.md"),
+        &[],
+    );
+    assert!(receipt.contains("decision: goal-verified"), "{receipt}");
+}
+
+#[test]
+fn pin_history_cli_unusable_history_blocks_goal() {
+    for damage in ["flip", "truncate", "delete-first"] {
+        let (fixture, prompt_path, _) = pin_history_cli_fixture();
+        let mut records = Vec::new();
+        pin_history_cli_record_files(&fixture.path().join(".git/gal/evidence/v1"), &mut records);
+        assert_eq!(records.len(), 2);
+        let first = records
+            .iter()
+            .find(|path| {
+                std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains("\"effective_from_unix\":0")
+            })
+            .unwrap();
+        match damage {
+            "flip" => {
+                let mut bytes = std::fs::read(first).unwrap();
+                bytes[0] ^= 1;
+                std::fs::write(first, bytes).unwrap();
+            }
+            "truncate" => std::fs::write(first, []).unwrap(),
+            _ => std::fs::remove_file(first).unwrap(),
+        }
+        let (_, receipt) = run(
+            fixture.path(),
+            &prompt_path,
+            &fixture.path().join("result.md"),
+            &[],
+        );
+        assert!(
+            receipt.contains("evidence-chain-invalid"),
+            "{damage}: {receipt}"
+        );
+        assert!(
+            !receipt.contains("decision: goal-verified"),
+            "{damage}: {receipt}"
+        );
+    }
 }
 
 #[test]
@@ -2461,10 +2648,112 @@ fn routed_pin_with_host_accepts_only_a_matching_independent_host_attempt() {
 }
 
 #[test]
+fn mixed_dispatch_modes_verify_bound_goal() {
+    for mode in ["routed", "host-subagent"] {
+        let fixture = repo();
+        let task = task(1);
+        let (prompt_path, scope) = bound_goal_fixture(&fixture, "mixed-modes", HOST_MARKER);
+        write_pin(&scope, "codex", mode);
+        let dir = scope.join(&task);
+        write_attempt(&dir, &task, 1, "codex", "", "completed");
+        write_phase_attempt(&dir, &task, "test", 1, "codex", "", "completed");
+        write_phase_attempt(
+            &dir,
+            &task,
+            "test",
+            2,
+            "host-subagent",
+            "codex",
+            "completed",
+        );
+        let receipt = fixture.path().join("mixed-modes-result.md");
+        let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+        assert_goal_verified(&output, code, mode);
+        assert!(issue_lines(&output).is_empty(), "{mode}: {output}");
+    }
+}
+
+#[test]
+fn legacy_routed_evidence_keeps_failure_guards_under_host_pin() {
+    for (name, executor, host, terminal, extra, reason) in [
+        (
+            "digest",
+            "codex",
+            "",
+            "completed",
+            "route_digest: sha256:bad\n",
+            "executor-mismatch",
+        ),
+        (
+            "host",
+            "codex",
+            "codex",
+            "completed",
+            "",
+            "executor-mismatch",
+        ),
+        ("incomplete", "codex", "", "started", "", "not-completed"),
+        (
+            "witness",
+            "codex",
+            "",
+            "no-writeback",
+            "",
+            "no-writeback-without-witness",
+        ),
+    ] {
+        let fixture = repo();
+        let task = task(1);
+        let (prompt_path, scope) = bound_goal_fixture(&fixture, "legacy-invalid", HOST_MARKER);
+        write_pin(&scope, "codex", "host-subagent");
+        let dir = scope.join(&task);
+        write_attempt(&dir, &task, 1, executor, host, terminal);
+        let path = dir.join(format!("000001-000001-000001-{task}-implement.log"));
+        let log = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            log.replacen("executor:", &format!("{extra}executor:"), 1),
+        )
+        .unwrap();
+        let receipt = fixture.path().join("legacy-invalid-result.md");
+        let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+        assert_eq!(code, 1, "{name}: {output}");
+        assert!(
+            !output.contains("decision: goal-verified"),
+            "{name}: {output}"
+        );
+        assert!(
+            issue_lines(&output).contains(&issue_line(&task, "implement", reason).as_str()),
+            "{name}: {output}"
+        );
+    }
+}
+
+#[test]
+fn unmarked_superseded_host_attempt_still_needs_the_marker_beside_a_valid_routed_attempt() {
+    let task = task(1);
+    let fixture = repo();
+    let (prompt_path, scope) = bound_goal_fixture(&fixture, "superseded-host-unmarked", "");
+    write_pin(&scope, "codex", "routed");
+    let dir = scope.join(&task);
+    write_attempt(&dir, &task, 1, "host-subagent", "codex", "completed");
+    write_attempt(&dir, &task, 2, "codex", "", "completed");
+    let receipt = fixture.path().join("superseded-host-unmarked-result.md");
+    let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+    assert_eq!(code, 1, "{output}");
+    assert!(!output.contains("decision: goal-verified"), "{output}");
+    assert_eq!(
+        issue_lines(&output),
+        vec![issue_line(&task, "implement", "mode-mismatch")],
+        "{output}"
+    );
+}
+
+#[test]
 fn issue_lines_keep_full_task_phase_reason_order_across_tasks() {
     let fixture = repo();
     let (t1, t2) = (task(1), task(2));
-    let (prompt_path, scope) = bound_goal_fixture(&fixture, "issue-order", "");
+    let (prompt_path, scope) = bound_goal_fixture_with_tasks(&fixture, "issue-order", "", 2);
     write_pin(&scope, "codex", "routed");
     let first = scope.join(&t1);
     // A routed executor carrying a host header contradicts the routed pin and
@@ -2684,15 +2973,761 @@ fn pre_pin_routed_evidence_passes_beside_post_pin_host_evidence() {
 }
 
 #[test]
-fn post_pin_routed_attempt_still_fails_executor_mismatch() {
+fn post_pin_routed_attempt_is_accepted() {
     let (fixture, prompt_path, scope) =
         pin_fixture("post-pin-routed", &format!("- [ ] {} implement", task(1)));
     write_attempt_log(&scope, &task(1), "codex", false, "1794391700");
     let receipt = fixture.path().join("post-pin-routed.md");
     let (_, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
-    assert!(output.contains("host_dispatch_evidence: fail"), "{output}");
-    assert!(output.contains(&format!(
-        "host_dispatch_evidence_issue: task={} phase=implement reason=executor-mismatch",
-        task(1)
-    )));
+    assert!(!output.contains("host_dispatch_evidence: fail"), "{output}");
+    assert!(
+        !output.contains("host_dispatch_evidence_issue:"),
+        "{output}"
+    );
+}
+
+#[test]
+fn auxiliary_output_directories_form_no_dispatch_task() {
+    let fixture = repo();
+    let (prompt_path, scope) = bound_goal_fixture(&fixture, "auxiliary-dirs", "");
+    for (dir, file) in [("goal-verification", "run.log"), ("test", "test.log")] {
+        std::fs::create_dir_all(scope.join(dir)).unwrap();
+        std::fs::write(
+            scope.join(dir).join(file),
+            "plain output with no dispatch header",
+        )
+        .unwrap();
+    }
+    let receipt = fixture.path().join("auxiliary-dirs-result.md");
+    let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+    assert_eq!(
+        code, 0,
+        "auxiliary output must not change the judgment: {output}"
+    );
+    assert!(output.contains("decision: goal-verified"), "{output}");
+    assert!(!output.contains("host_dispatch_evidence"), "{output}");
+
+    // A real dispatch scope that no task declares still fails.
+    let stray = task(9);
+    let stray_dir = scope.join(&stray);
+    std::fs::create_dir_all(&stray_dir).unwrap();
+    std::fs::write(
+        stray_dir.join(format!("000001-000001-000001-{stray}-implement.log")),
+        "not a real log at all",
+    )
+    .unwrap();
+    let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+    assert_eq!(code, 1, "{output}");
+    assert!(!output.contains("decision: goal-verified"), "{output}");
+    assert_eq!(
+        issue_lines(&output),
+        vec![issue_line(&stray, "unknown", "unexpected-dispatch-scope")],
+        "{output}"
+    );
+}
+
+#[test]
+fn declared_task_with_a_malformed_dispatch_log_still_fails_beside_auxiliary_output() {
+    let fixture = repo();
+    let (prompt_path, scope) = bound_goal_fixture(&fixture, "auxiliary-malformed", "");
+    std::fs::create_dir_all(scope.join("goal-verification")).unwrap();
+    std::fs::write(scope.join("goal-verification").join("run.log"), "plain").unwrap();
+    let task = task(1);
+    let dir = scope.join(&task);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("000001-000001-000001-{task}-test.log")),
+        "not a real log at all",
+    )
+    .unwrap();
+    let receipt = fixture.path().join("auxiliary-malformed-result.md");
+    let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+    assert_eq!(code, 1, "{output}");
+    assert_eq!(
+        issue_lines(&output),
+        vec![issue_line(&task, "test", "malformed-log")],
+        "{output}"
+    );
+}
+
+const PRODUCER_PLAN: &str = "producer-plan";
+
+fn fake_review_executor_dir() -> &'static Path {
+    static DIR: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let tmp = TempDir::new().expect("executor dir");
+        let source = tmp.path().join("fake_review_executor.rs");
+        std::fs::write(
+            &source,
+            r##"
+use std::io::{Read, Write};
+fn main() {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    if let Ok(path) = std::env::var("MOCK_RECEIPT_WRITE_PATH") {
+        let body = std::env::var("MOCK_RECEIPT_BODY").unwrap_or_default();
+        if !body.is_empty() {
+            let _ = std::fs::write(path, body);
+        }
+    }
+    if let Ok(path) = std::env::var("MOCK_TOUCH") {
+        let _ = std::fs::write(path, "changed");
+    }
+    println!("{{\"conversation_id\":\"5b0f7c1e-3a64-4c1b-9d52-0e8a1f6b7c24\",\"status\":\"SUCCESS\"}}");
+    let _ = std::io::stdout().flush();
+    if let Ok(code) = std::env::var("MOCK_EXIT") {
+        std::process::exit(code.parse().unwrap_or(1));
+    }
+}
+"##,
+        )
+        .unwrap();
+        let exe = if cfg!(windows) { "agy.exe" } else { "agy" };
+        let status = Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(tmp.path().join(exe))
+            .status()
+            .expect("compile the fake executor");
+        assert!(status.success());
+        tmp
+    })
+    .path()
+}
+
+fn review_receipt_body() -> String {
+    let row = |id: &str| {
+        format!("| {id} | PASS — reviewed against the diff | PASS — file exists | PASS — wired | PASS — {{\"new-trust-boundaries\":{{\"result\":\"pass\",\"reason\":\"reviewed\",\"evidence\":[\".dev/plans/{PRODUCER_PLAN}.prompt.md:1\"]}},\"guard-preservation\":{{\"result\":\"pass\",\"reason\":\"preserved\",\"evidence\":[\".dev/plans/{PRODUCER_PLAN}.prompt.md:1\"]}}}} |\n")
+    };
+    format!(
+        "### Finalize Review 2026-10-08\n\n| Requirement | L1 | L2 | L3 | L4 |\n| --- | --- | --- | --- | --- |\n{}{}Findings: none\n\nReview Independence: full\n",
+        row("R1"),
+        row("R2")
+    )
+}
+
+/// A repository where the real `gal pipeline --phase finalize-review` command is the
+/// producer of the required evidence, with a fake reviewer standing in for the route.
+struct RoutedProducer {
+    fixture: TempDir,
+    home: PathBuf,
+    prompt: PathBuf,
+    scope: PathBuf,
+}
+
+impl RoutedProducer {
+    fn new() -> Self {
+        let fixture = repo();
+        let root = fixture.path().to_path_buf();
+        let head0 = initial_commit(&root);
+        let task = task(1);
+        let command_dir = root.join("plugins/gal-core/commands/gal-finalize");
+        std::fs::create_dir_all(&command_dir).unwrap();
+        std::fs::create_dir_all(root.join("plugins/gal-core/skills")).unwrap();
+        std::fs::create_dir_all(root.join("plugins/gal-core/agents")).unwrap();
+        std::fs::write(
+            command_dir.join("SKILL.template.md"),
+            format!(
+                "Orchestrator text.\n\n{}\n\nREVIEWER-FRAGMENT\n\n**Permitted inputs.** The plan Goal.\n\n{}\n\nRepair text.\n",
+                pipeline::task_spec::FINALIZE_REVIEW_CONTRACT_START,
+                pipeline::task_spec::FINALIZE_REVIEW_CONTRACT_END
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".dev/plans")).unwrap();
+        std::fs::write(
+            root.join(".dev/project.md"),
+            "# Project\n\n<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"cargo test --workspace\"]}\n```\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(format!(".dev/plans/{PRODUCER_PLAN}.md")),
+            "# Plan: Demo\n\n## Approval\n\nAPPROVED\n\n## Goal\n\nLand the demo.\n\n## Requirements\n\n- [ ] R1 — first requirement\n- [ ] R2 — second requirement\n\n## Success Criteria\n\n- It lands.\n\n## Test Plan\n\n| ID | Type |\n| --- | --- |\n| PROBE-A | unit |\n\n## Review Results\n\nSOURCE-REVIEW\n",
+        )
+        .unwrap();
+        let prompt_text = format!(
+            "# Plan Prompt: Demo\n\n## Goal\n\nGOAL\n\n## Requirements\n\n- [ ] R1 — first requirement\n- [ ] R2 — second requirement\n\n## Status\n\nWorkflow: DONE\nCurrent Task: —\n\n## Tasks\n\n{}\n\n## Test Results\n\nRESULT\n\n## Review Results\n\n### Architecture Review\n\nARCH\n",
+            checked(&task, &head0)
+        );
+        let prompt = root.join(format!(".dev/plans/{PRODUCER_PLAN}.prompt.md"));
+        std::fs::write(&prompt, prompt_text).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "producer fixture"]);
+        let head = git(&root, &["rev-parse", "HEAD"]);
+        let scope = root.join(".dev/pipeline").join(PRODUCER_PLAN);
+        std::fs::create_dir_all(&scope).unwrap();
+        let canonical = std::fs::canonicalize(&prompt).unwrap();
+        std::fs::write(
+            scope.join("goal-verification.receipt.md"),
+            goal(&canonical, "", &head, &task, &sha256(&prompt)),
+        )
+        .unwrap();
+        let home = root.join("producer-home");
+        std::fs::create_dir_all(home.join(".gal/config")).unwrap();
+        std::fs::write(
+            home.join(".gal/config/config.json"),
+            r#"{"executorRouting":{"executors":{"agy":"gemini-2.5-pro"},"pipeline":{"AUDITOR":{"executor":"agy"}}}}"#,
+        )
+        .unwrap();
+        let producer = Self {
+            fixture,
+            home,
+            prompt,
+            scope,
+        };
+        producer.handback_fixture_write_view();
+        producer
+    }
+
+    /// The gate writes the evidence view that the review reads. This fixture has no selectable
+    /// tests, so the gate itself does not pass.
+    fn handback_fixture_write_view(&self) {
+        let output = Command::new(test_gal_exe())
+            .current_dir(self.fixture.path())
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .arg("finalize-check")
+            .arg(&self.prompt)
+            .arg("--receipt")
+            .arg(self.home.join("gate.receipt.md"))
+            .output()
+            .expect("spawn gal");
+        assert!(
+            self.review_dir().join("evidence-view.md").is_file(),
+            "the gate writes the view: {output:?}"
+        );
+    }
+
+    fn review_dir(&self) -> PathBuf {
+        self.scope.join(FINALIZE_REVIEW_SCOPE)
+    }
+
+    /// Runs the real producer once. A failing run leaves the reviewer without a receipt.
+    fn produce(&self, succeed: bool) -> i32 {
+        let mut paths = vec![fake_review_executor_dir().to_path_buf()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let mut command = Command::new(test_gal_exe());
+        command
+            .current_dir(self.fixture.path())
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("GEMINI_API_KEY", "mock-key")
+            .env(
+                "MOCK_RECEIPT_WRITE_PATH",
+                self.review_dir().join("finalize-review.receipt.md"),
+            )
+            .env(
+                "MOCK_RECEIPT_BODY",
+                if succeed {
+                    review_receipt_body()
+                } else {
+                    String::new()
+                },
+            )
+            .args(["pipeline"])
+            .arg(&self.prompt)
+            .args(["--phase", "finalize-review", "--workdir"])
+            .arg(self.fixture.path());
+        if !succeed {
+            command.env("MOCK_EXIT", "1").env(
+                "MOCK_TOUCH",
+                self.fixture.path().join("reviewer-touched.txt"),
+            );
+        }
+        let output = command.output().expect("spawn gal");
+        output.status.code().expect("exit code")
+    }
+
+    fn handback(&self) -> (i32, String) {
+        let receipt = self.fixture.path().join("producer-handback.md");
+        let _ = std::fs::remove_file(&receipt);
+        let head = git(self.fixture.path(), &["rev-parse", "HEAD"]);
+        let canonical = std::fs::canonicalize(&self.prompt).unwrap();
+        std::fs::write(
+            self.scope.join("goal-verification.receipt.md"),
+            goal(&canonical, "", &head, &task(1), &sha256(&self.prompt)),
+        )
+        .unwrap();
+        run_with_home(self.fixture.path(), &self.prompt, &receipt, &[], &self.home)
+    }
+
+    fn logs(&self) -> Vec<PathBuf> {
+        let mut logs: Vec<PathBuf> = std::fs::read_dir(self.review_dir())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "log"))
+            .collect();
+        logs.sort();
+        logs
+    }
+
+    fn record_files(&self, prefix: &str) -> Vec<PathBuf> {
+        fn walk(dir: &Path, prefix: &str, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, prefix, found);
+                } else if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(prefix) && name.ends_with(".record.json"))
+                {
+                    found.push(path);
+                }
+            }
+        }
+        let common = git(self.fixture.path(), &["rev-parse", "--git-common-dir"]);
+        let common = self.fixture.path().join(common);
+        let mut found = Vec::new();
+        walk(&common.join("gal/evidence/v1"), prefix, &mut found);
+        found.sort();
+        found
+    }
+}
+
+#[test]
+fn real_routed_producer_publishes_success_then_failure_and_deletions_stay_visible() {
+    let producer = RoutedProducer::new();
+    let review = FINALIZE_REVIEW_SCOPE;
+    assert_eq!(producer.produce(true), 0, "the first review succeeds");
+    let (code, output) = producer.handback();
+    assert_goal_verified(&output, code, "after the first successful attempt");
+
+    assert_ne!(producer.produce(false), 0, "the second review fails");
+    assert_eq!(producer.logs().len(), 2, "one log per real attempt");
+    // A reviewer process that was killed leaves its log without a terminal state.
+    let failed = producer.logs().pop().unwrap();
+    let text = std::fs::read_to_string(&failed).unwrap();
+    assert!(
+        text.contains("terminal_state:  disconnected-partial"),
+        "{text}"
+    );
+    std::fs::write(
+        &failed,
+        text.replace(
+            "terminal_state:  disconnected-partial",
+            "terminal_state:  started",
+        ),
+    )
+    .unwrap();
+    let (code, output) = producer.handback();
+    assert_eq!(code, 1, "{output}");
+    assert!(!output.contains("decision: goal-verified"), "{output}");
+    assert!(
+        issue_lines(&output).contains(&issue_line(review, review, "not-completed").as_str()),
+        "the newest failed required attempt stays visible: {output}"
+    );
+
+    let newest = producer.logs().pop().unwrap();
+    let saved = std::fs::read(&newest).unwrap();
+    std::fs::remove_file(&newest).unwrap();
+    let (code, output) = producer.handback();
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        issue_lines(&output)
+            .contains(&issue_line(review, review, "required-attempt-missing").as_str()),
+        "removing the newest log must not fall back to the older success: {output}"
+    );
+    std::fs::write(&newest, &saved).unwrap();
+
+    std::fs::remove_dir_all(producer.review_dir()).unwrap();
+    let (code, output) = producer.handback();
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        issue_lines(&output)
+            .contains(&issue_line(review, review, "required-attempt-missing").as_str()),
+        "removing the whole lifecycle scope must not hide the obligation: {output}"
+    );
+}
+
+#[test]
+fn real_routed_producer_records_refuse_corrupt_linked_and_duplicate_evidence() {
+    let producer = RoutedProducer::new();
+    let review = FINALIZE_REVIEW_SCOPE;
+    assert_eq!(producer.produce(true), 0);
+    let (code, output) = producer.handback();
+    assert_goal_verified(&output, code, "before any tampering");
+
+    let expected = producer.record_files("expected-");
+    assert_eq!(expected.len(), 1, "{expected:?}");
+    let original = std::fs::read(&expected[0]).unwrap();
+    std::fs::write(&expected[0], b"corrupt").unwrap();
+    let (code, output) = producer.handback();
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        issue_lines(&output)
+            .contains(&issue_line("unknown", "unknown", "evidence-chain-invalid").as_str()),
+        "{output}"
+    );
+
+    std::fs::remove_file(&expected[0]).unwrap();
+    let dispositions = producer.record_files("route-");
+    assert_eq!(dispositions.len(), 1);
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&dispositions[0], &expected[0]);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&dispositions[0], &expected[0]);
+    if linked.is_ok() {
+        let (code, output) = producer.handback();
+        assert_eq!(code, 1, "{output}");
+        assert!(
+            issue_lines(&output)
+                .contains(&issue_line("unknown", "unknown", "evidence-chain-invalid").as_str()),
+            "a linked record is refused: {output}"
+        );
+        std::fs::remove_file(&expected[0]).unwrap();
+    }
+    std::fs::write(&expected[0], &original).unwrap();
+    let (code, output) = producer.handback();
+    assert_goal_verified(&output, code, "after the record is restored");
+
+    let log = producer.logs().pop().unwrap();
+    let copy = log.with_file_name(format!("000002-000001-000001-{review}-{review}.log"));
+    std::fs::copy(&log, &copy).unwrap();
+    let (code, output) = producer.handback();
+    assert_eq!(code, 1, "{output}");
+    assert!(
+        issue_lines(&output).contains(&issue_line(review, review, "malformed-log").as_str()),
+        "two logs for one required attempt are refused: {output}"
+    );
+}
+
+fn handback_fixture_engine_record(task_dir: &Path, prompt: &Path) {
+    common::evidence_fixture_engine_pointer(task_dir, prompt);
+}
+
+/// A guarded coordinator for `task(1)` that stopped with `Blocked { reason }`.
+fn stop_vocabulary_coordinator(repo: &Path, scope: &str, reason: &str, host_attempt: bool) {
+    use pipeline::coordinator::{CheckpointKind, CoordinatorState, NextAction, SemanticCheckpoint};
+    let mut state = CoordinatorState::new_legacy(scope, "prompt-hash", task(1), "test");
+    state.guarded_entry(execution_binding(repo, scope)).unwrap();
+    state.activate_codex_stop_v1("activation".into()).unwrap();
+    if host_attempt {
+        state.claim_attempt("host-attempt".into()).unwrap();
+        let binding = state.execution_binding.as_ref().unwrap().digest().unwrap();
+        state.checkpoint = Some(SemanticCheckpoint {
+            checkpoint_id: "host-checkpoint".into(),
+            revision: state.revision,
+            task_id: task(1),
+            phase: "test".into(),
+            prompt_sha256: "prompt-hash".into(),
+            execution_binding_sha256: binding,
+            commit: None,
+            kind: CheckpointKind::HostSubagent,
+            consumed_receipt_id: None,
+        });
+    }
+    state.next_action = NextAction::Blocked {
+        reason: reason.into(),
+    };
+    let dir = repo.join(".dev/pipeline").join(scope);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("coordinator.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+}
+
+fn stop_vocabulary_line<'a>(receipt: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}: ");
+    receipt
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+}
+
+#[test]
+fn stop_vocabulary_format_repair_is_a_live_row() {
+    let fixture = repo();
+    let _head = initial_commit(fixture.path());
+    let t1 = task(1);
+    let (_, prompt_path) = write_prompt(
+        fixture.path(),
+        "stop-format",
+        &prompt(&format!("- [ ] {t1} — open"), &t1, ""),
+    );
+    stop_vocabulary_coordinator(fixture.path(), "stop-format", "format-repair:test", false);
+    let receipt = fixture.path().join("format-repair.md");
+    let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(
+        stop_vocabulary_line(&output, "decision"),
+        Some("format-repair"),
+        "{output}"
+    );
+    assert_eq!(stop_vocabulary_line(&output, "reason"), Some("none"));
+    assert_eq!(
+        stop_vocabulary_line(&output, "voluntary_response_authorized"),
+        Some("false")
+    );
+    assert_eq!(
+        stop_vocabulary_line(&output, "continue_action"),
+        Some("none")
+    );
+    assert_eq!(stop_vocabulary_line(&output, "archive_dir"), Some("none"));
+    assert_eq!(stop_vocabulary_line(&output, "safety_state"), None);
+
+    let archive = fixture
+        .path()
+        .join(".dev/pipeline/stop-format")
+        .join(&t1)
+        .join("format-resend/test/attempt-1");
+    std::fs::create_dir_all(&archive).unwrap();
+    let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        stop_vocabulary_line(&output, "archive_dir")
+            .is_some_and(|dir| dir.ends_with("format-resend/test/attempt-1")),
+        "{output}"
+    );
+}
+
+#[test]
+fn stop_vocabulary_exhausted_and_executor_failure_are_gal_defect() {
+    let t1 = task(1);
+    for (reason, expected, archive) in [
+        (
+            "format-repair-exhausted:test",
+            "format-repair-exhausted",
+            "format-resend/test/attempt-1",
+        ),
+        (
+            "executor-failure:audit",
+            "executor-failure",
+            "executor-redispatch/audit/attempt-1",
+        ),
+    ] {
+        let fixture = repo();
+        let _head = initial_commit(fixture.path());
+        let (_, prompt_path) = write_prompt(
+            fixture.path(),
+            "stop-defect",
+            &prompt(&format!("- [ ] {t1} — open"), &t1, ""),
+        );
+        stop_vocabulary_coordinator(fixture.path(), "stop-defect", reason, false);
+        std::fs::create_dir_all(
+            fixture
+                .path()
+                .join(".dev/pipeline/stop-defect")
+                .join(&t1)
+                .join(archive),
+        )
+        .unwrap();
+        let receipt = fixture.path().join("gal-defect.md");
+        let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+        assert_eq!(code, 0, "{output}");
+        assert_eq!(
+            stop_vocabulary_line(&output, "decision"),
+            Some("gal-defect"),
+            "{output}"
+        );
+        assert_eq!(stop_vocabulary_line(&output, "reason"), Some(expected));
+        assert_eq!(
+            stop_vocabulary_line(&output, "voluntary_response_authorized"),
+            Some("true")
+        );
+        assert!(
+            stop_vocabulary_line(&output, "archive_dir").is_some_and(|dir| dir.ends_with(archive)),
+            "{output}"
+        );
+        assert_eq!(
+            stop_vocabulary_line(&output, "safety_state"),
+            Some("unknown")
+        );
+    }
+}
+
+#[test]
+fn stop_vocabulary_open_host_attempt_is_reported() {
+    let t1 = task(1);
+    for host_attempt in [true, false] {
+        let fixture = repo();
+        let _head = initial_commit(fixture.path());
+        let (_, prompt_path) = write_prompt(
+            fixture.path(),
+            "stop-host",
+            &prompt(&format!("- [ ] {t1} — open"), &t1, ""),
+        );
+        stop_vocabulary_coordinator(
+            fixture.path(),
+            "stop-host",
+            "executor-failure:test",
+            host_attempt,
+        );
+        let receipt = fixture.path().join("host.md");
+        let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+        assert_eq!(code, 0, "{output}");
+        assert_eq!(
+            stop_vocabulary_line(&output, "decision"),
+            Some("gal-defect"),
+            "{output}"
+        );
+        assert_eq!(
+            stop_vocabulary_line(&output, "host_attempt"),
+            host_attempt.then_some("open"),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn stop_vocabulary_precedence_keeps_stop_at_retry_ceiling_and_human_first() {
+    let t1 = task(1);
+    let fixture = repo();
+    let head = initial_commit(fixture.path());
+    let retry =
+        format!("Test Retry Count: 3\n\n#### Retry Handoff — {t1} / IMPLEMENT\nStatus: OPEN\n");
+    let human = format!(
+        "#### Human Handback — security-protected-path\nStatus: OPEN\nReason: security-protected-path\nTask: {t1}\nPhase: AUDIT\nProducer: AUDITOR\nProducer state: blocked\nNext human step: await the required decision\nWhat to check: the blocked task output\nExpected result: the output matches the task goal\nPass/fail rule: pass when every goal item is met\nGit HEAD: {head}\n"
+    );
+    // The stop-at row needs a converged target: both plan surfaces checked, a
+    // cleared cursor and one completed dispatch attempt per phase.
+    let stop_at_args = ["--stop-at".to_string(), t1.clone()];
+    let task_dir = fixture.path().join(".dev/pipeline/stop-at").join(&t1);
+    for (ordinal, phase) in [(1, "implement"), (2, "test"), (3, "audit")] {
+        write_phase_attempt(&task_dir, &t1, phase, ordinal, "codex", "", "completed");
+    }
+    for (name, current, extra, args, expected) in [
+        ("stop-at", "—", "", &stop_at_args[..], "stop-at"),
+        (
+            "stop-retry",
+            t1.as_str(),
+            retry.as_str(),
+            &[][..],
+            "retry-ceiling",
+        ),
+        ("stop-human", "—", human.as_str(), &[][..], "human-required"),
+    ] {
+        for reason in ["format-repair:test", "executor-failure:test"] {
+            let text = prompt(&checked(&t1, &head), current, extra);
+            let (source_path, prompt_path) = write_prompt(fixture.path(), name, &text);
+            std::fs::write(source_path, &text).unwrap();
+            stop_vocabulary_coordinator(fixture.path(), name, reason, false);
+            let receipt = fixture.path().join(format!("{name}.md"));
+            let (code, output) = run(fixture.path(), &prompt_path, &receipt, args);
+            assert_eq!(code, 0, "{output}");
+            assert_eq!(
+                stop_vocabulary_line(&output, "decision"),
+                Some(expected),
+                "{name} {reason}: {output}"
+            );
+            assert_eq!(stop_vocabulary_line(&output, "archive_dir"), None);
+        }
+    }
+}
+
+#[test]
+fn stop_vocabulary_overrides_only_unauthorized_continue() {
+    let t1 = task(1);
+    let fixture = repo();
+    let head = initial_commit(fixture.path());
+    let text = prompt(&checked(&t1, &head), "—", "");
+    let (_, prompt_path) = write_prompt(fixture.path(), "stop-goal", &text);
+    stop_vocabulary_coordinator(fixture.path(), "stop-goal", "format-repair:test", false);
+    let receipt = fixture.path().join("stop-goal.md");
+    // Without a goal receipt the checked plan asks for goal verification. That
+    // is an unauthorized continue, so the coordinator stop overrides it.
+    let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(
+        stop_vocabulary_line(&output, "decision"),
+        Some("format-repair"),
+        "{output}"
+    );
+
+    let canonical_prompt = std::fs::canonicalize(&prompt_path).unwrap();
+    std::fs::write(
+        fixture
+            .path()
+            .join(".dev/pipeline/stop-goal/goal-verification.receipt.md"),
+        goal(&canonical_prompt, "", &head, &t1, &sha256(&prompt_path)),
+    )
+    .unwrap();
+    let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
+    assert_eq!(code, 0, "{output}");
+    assert_ne!(
+        stop_vocabulary_line(&output, "decision"),
+        Some("format-repair"),
+        "{output}"
+    );
+}
+
+/// Opens a pipeline operation for the fixture run, as preflight records it.
+fn open_legacy_operation(repo: &Path, operation: &str) {
+    let store = pipeline::report::EvidenceStore::open(&repo.join(".git")).unwrap();
+    let entry = format!("entry-{}", operation.strip_prefix("op-").unwrap());
+    for (run_id, event_id) in [
+        (entry, operation.to_owned()),
+        ("fixture-run".to_owned(), format!("pipeline-{operation}")),
+    ] {
+        let content = serde_json::json!({"run_id":"fixture-run"});
+        store
+            .publish(&pipeline::report::EvidenceRecord {
+                schema_version: 1,
+                event_id,
+                operation_id: operation.into(),
+                run_id,
+                plan_generation: None,
+                task_id: None,
+                attempt_id: None,
+                parent_attempt_id: None,
+                phase: "pipeline".into(),
+                source_kind: "operation-begin".into(),
+                source_version: "1".into(),
+                recorded_at_unix_ms: 1,
+                content_hash: pipeline::usage::digest_bytes(&serde_json::to_vec(&content).unwrap()),
+                content,
+            })
+            .unwrap();
+    }
+}
+
+fn legacy_operation_end(repo: &Path, operation: &str) -> Option<serde_json::Value> {
+    let entry = format!("entry-{}", operation.strip_prefix("op-").unwrap());
+    pipeline::report::EvidenceStore::open(&repo.join(".git"))
+        .unwrap()
+        .read(&entry, &format!("{operation}-end"))
+        .ok()
+        .map(|record| record.content)
+}
+
+#[test]
+fn pipeline_terminal_legacy() {
+    let operation = "op-00000000000000a1";
+
+    // A decision that can continue leaves the operation open.
+    let fixture = repo();
+    initial_commit(fixture.path());
+    let (_, prompt_path) = write_prompt(
+        fixture.path(),
+        "legacy-open",
+        &prompt(&format!("- [ ] {} work", task(1)), &task(1), ""),
+    );
+    let scope = fixture.path().join(".dev/pipeline/legacy-open");
+    std::fs::create_dir_all(&scope).unwrap();
+    write_pin(&scope, "codex", "routed");
+    open_legacy_operation(fixture.path(), operation);
+    let receipt = scope.join("pipeline-handback-check.receipt.md");
+    let (_, text) = run(fixture.path(), &prompt_path, &receipt, &[]);
+    assert!(text.contains("decision: continue"), "{text}");
+    assert_eq!(legacy_operation_end(fixture.path(), operation), None);
+
+    // A verified goal ends the original operation exactly once.
+    let fixture = repo();
+    let (prompt_path, scope) = bound_goal_fixture(&fixture, "legacy-goal", "");
+    write_pin(&scope, "codex", "routed");
+    open_legacy_operation(fixture.path(), operation);
+    let receipt = scope.join("pipeline-handback-check.receipt.md");
+    let (code, text) = run(fixture.path(), &prompt_path, &receipt, &[]);
+    assert_goal_verified(&text, code, "legacy goal");
+    let ended = legacy_operation_end(fixture.path(), operation).unwrap();
+    assert_eq!(ended["status"], "completed");
+    assert!(ended["reason"].is_null());
+    let (code, text) = run(fixture.path(), &prompt_path, &receipt, &[]);
+    assert_goal_verified(&text, code, "legacy goal rerun");
+    assert_eq!(legacy_operation_end(fixture.path(), operation), Some(ended));
 }

@@ -25,7 +25,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--receipt" => {
-                receipt = Some(PathBuf::from(it.next().ok_or("--receipt requires a path")?))
+                let value = it.next().ok_or("--receipt requires a path")?;
+                super::dispatch::reject_tracked_receipt_path(
+                    value,
+                    &std::env::current_dir().map_err(|e| e.to_string())?,
+                )?;
+                receipt = Some(PathBuf::from(value))
             }
             s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
             s => {
@@ -269,20 +274,6 @@ fn translation_split_outcome(tasks: &str) -> CheckOutcome {
     }
 }
 
-/// Documentation-shaped path: `.md`/`.txt`, `docs/i18n/**`, or
-/// `docs/structure/*.ndjson`. `Cargo.toml` and any path under `crates/` are
-/// never documentation — both change build or test behavior.
-fn is_documentation_path(path: &str) -> bool {
-    let p = path.trim_start_matches("./").replace('\\', "/");
-    if p == "Cargo.toml" || p.starts_with("crates/") {
-        return false;
-    }
-    p.ends_with(".md")
-        || p.ends_with(".txt")
-        || p.starts_with("docs/i18n/")
-        || (p.starts_with("docs/structure/") && p.ends_with(".ndjson"))
-}
-
 /// A Rust source file under `crates/`.
 fn is_rust_crate_path(path: &str) -> bool {
     let p = path.trim_start_matches("./").replace('\\', "/");
@@ -506,14 +497,13 @@ fn manual_limit_outcome(plan_text: &str) -> CheckOutcome {
     }
 }
 
-/// `declared-vs-touched` lint: compare each task's strictly attributed
-/// declared paths against its covering `## Test Plan` row types (via the
-/// shared `test_plan_table` module). Tasks without paths are skipped.
+/// `declared-vs-touched` lint: compare each task's canonical `**Files**` paths
+/// against its covering `## Test Plan` row types (via the shared
+/// `test_plan_table` module).
 ///
-/// Fails when a task's declared paths are all documentation yet a covering
-/// row is `unit` or `integration`, and when a task declares a path under
-/// `crates/**/*.rs` yet every covering row is `grep`, `manual`, or
-/// `documentation`.
+/// Fails when a task's `**Files**` field is missing, empty or malformed, or
+/// when it declares a path under `crates/**/*.rs` yet every covering row is
+/// `grep`, `manual`, or `documentation`.
 fn declared_vs_touched_outcome(plan_text: &str) -> CheckOutcome {
     let tasks = section_text(plan_text, "## Tasks").unwrap_or_default();
     let (task_id_list, _) = task_ids(&tasks);
@@ -521,10 +511,13 @@ fn declared_vs_touched_outcome(plan_text: &str) -> CheckOutcome {
 
     let mut violations: Vec<String> = Vec::new();
     for task_id in &task_id_list {
-        let declared = pipeline::task_spec::extract_declared_file_paths_strict(plan_text, task_id);
-        if declared.is_empty() {
-            continue;
-        }
+        let declared = match pipeline::task_spec::parse_plan_task_files(plan_text, task_id) {
+            Ok(paths) => paths,
+            Err(error) => {
+                violations.push(format!("{task_id}: {error}"));
+                continue;
+            }
+        };
         let covering_types: Vec<String> = rows
             .iter()
             .filter(|row| {
@@ -535,18 +528,6 @@ fn declared_vs_touched_outcome(plan_text: &str) -> CheckOutcome {
             .map(|row| row.type_cell.to_lowercase())
             .collect();
         if covering_types.is_empty() {
-            continue;
-        }
-
-        let all_documentation = declared.iter().all(|p| is_documentation_path(p));
-        if all_documentation
-            && covering_types
-                .iter()
-                .any(|t| t == "unit" || t == "integration")
-        {
-            violations.push(format!(
-                "{task_id}: documentation-only declared paths covered by a unit/integration row"
-            ));
             continue;
         }
 
@@ -579,12 +560,16 @@ fn declared_vs_touched_outcome(plan_text: &str) -> CheckOutcome {
 
 #[derive(Clone)]
 struct CargoTargetRoot {
+    test: bool,
+    doctest: bool,
+    name: String,
     kind: Vec<String>,
     src_path: PathBuf,
 }
 
 #[derive(Clone)]
 struct CargoPackageRoot {
+    id: String,
     name: String,
     manifest_path: PathBuf,
     targets: Vec<CargoTargetRoot>,
@@ -622,6 +607,12 @@ fn cargo_packages(repo_root: &Path) -> Result<Vec<CargoPackageRoot>, String> {
                 .iter()
                 .map(|target| {
                     Ok(CargoTargetRoot {
+                        test: target["test"].as_bool().unwrap_or(false),
+                        doctest: target["doctest"].as_bool().unwrap_or(false),
+                        name: target["name"]
+                            .as_str()
+                            .ok_or_else(|| format!("target in {name} has no name"))?
+                            .to_owned(),
                         kind: target["kind"]
                             .as_array()
                             .ok_or_else(|| format!("target in {name} has no kind"))?
@@ -637,6 +628,10 @@ fn cargo_packages(repo_root: &Path) -> Result<Vec<CargoPackageRoot>, String> {
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             Ok(CargoPackageRoot {
+                id: package["id"]
+                    .as_str()
+                    .ok_or("package missing canonical id")?
+                    .to_owned(),
                 name: name.to_string(),
                 manifest_path: PathBuf::from(manifest_path),
                 targets,
@@ -663,195 +658,396 @@ fn normalized(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn task_blocks_with_acceptance(tasks: &str) -> Vec<(String, Vec<String>, Vec<String>)> {
-    let mut blocks: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
-    let mut in_acceptance = false;
-    let mut in_files = false;
-    let path_spans = Regex::new(r"`([^`]+)`").unwrap();
-    for line in tasks.lines() {
-        let trimmed = line.trim_start();
-        if let Some(task) = pipeline::task_spec::parse_plan_task_bullet(line) {
-            blocks.push((task.id.to_string(), Vec::new(), Vec::new()));
-            in_acceptance = false;
-            in_files = false;
-            continue;
-        }
-        if let Some((_, acceptance, files)) = blocks.last_mut() {
-            if trimmed.starts_with("- **Files**:") || trimmed.starts_with("Files:") {
-                in_files = true;
-                in_acceptance = false;
-                let value = trimmed
-                    .strip_prefix("- **Files**:")
-                    .or_else(|| trimmed.strip_prefix("Files:"))
-                    .unwrap_or_default();
-                files.extend(
-                    path_spans
-                        .captures_iter(value)
-                        .map(|capture| capture[1].to_string()),
-                );
-                continue;
-            }
-            if trimmed.starts_with("Acceptance:") || trimmed.starts_with("- **Acceptance**:") {
-                in_acceptance = true;
-                in_files = false;
-                acceptance.push(
-                    trimmed
-                        .strip_prefix("- **Acceptance**:")
-                        .or_else(|| trimmed.strip_prefix("Acceptance:"))
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string(),
-                );
-            } else if trimmed.starts_with("- **") || trimmed.starts_with("- **Probe**:") {
-                in_acceptance = false;
-                in_files = false;
-            } else if in_acceptance {
-                acceptance.push(trimmed.to_string());
-            } else if in_files {
-                files.extend(
-                    path_spans
-                        .captures_iter(trimmed)
-                        .map(|capture| capture[1].to_string()),
-                );
-            }
-        }
-    }
-    blocks
-}
+/// A pending task's identity, Acceptance lines, and canonical `**Files**` set
+/// or the parser error that refused it.
+type PendingTask = (String, Vec<String>, Result<Vec<String>, String>);
 
-fn literal_cargo_test_commands(acceptance: &[String]) -> Vec<Vec<String>> {
-    let spans = Regex::new(r"`([^`]+)`").unwrap();
-    acceptance
-        .iter()
-        .flat_map(|line| spans.captures_iter(line))
-        .filter_map(|capture| {
-            let command = capture[1].trim();
-            let mut words = command.split_whitespace();
-            let first = words.next()?;
-            let words: Vec<String> = if first == "rtk" {
-                words.map(str::to_string).collect()
-            } else {
-                std::iter::once(first.to_string())
-                    .chain(words.map(str::to_string))
-                    .collect()
+fn task_blocks_with_acceptance(plan_text: &str) -> Vec<PendingTask> {
+    let tasks = section_text(plan_text, "## Tasks").unwrap_or_default();
+    tasks
+        .lines()
+        .filter_map(pipeline::task_spec::parse_plan_task_bullet)
+        // Scope validation prepares pending tasks. Completed tasks retain
+        // their original declarations and still undergo criterion validation.
+        .filter(|task| !task.checked)
+        .filter_map(|task| {
+            let block = match pipeline::task_spec::extract_plan_task_goal(plan_text, task.id) {
+                Ok(block) => block,
+                // A bullet inside a fenced example is not a task.
+                Err(pipeline::PipelineError::TaskNotFound(_)) => return None,
+                // The Files parser below reports the same defect.
+                Err(_) => String::new(),
             };
-            (words.first().is_some_and(|word| word == "cargo")
-                && words.get(1).is_some_and(|word| word == "test"))
-            .then_some(words)
+            let acceptance = super::cargo_test_commands::task_commands(&block, "Acceptance");
+            let files = pipeline::task_spec::parse_plan_task_files(plan_text, task.id)
+                .map_err(|error| error.to_string());
+            Some((task.id.to_string(), acceptance, files))
         })
-        .chain(acceptance.iter().filter_map(|line| {
-            let command = line.trim();
-            let mut words: Vec<String> = command.split_whitespace().map(str::to_string).collect();
-            if words.first().is_some_and(|word| word == "rtk") {
-                words.remove(0);
-            }
-            (words.first().is_some_and(|word| word == "cargo")
-                && words.get(1).is_some_and(|word| word == "test"))
-            .then_some(words)
-        }))
         .collect()
 }
 
+/// Small lexical reader for ownership, not a Rust parser. Comments and literals
+/// cannot create module edges. Unknown constructs retain no inferred ownership.
+fn source_tokens(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i..].starts_with(b"/*") {
+            i += 2;
+            let mut depth = 1;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if (bytes[i] == b'b' || bytes[i] == b'c')
+            && bytes.get(i + 1) == Some(&b'r')
+            && bytes.get(i + 2).is_some_and(|b| *b == b'#' || *b == b'"')
+        {
+            i += 1;
+        } else if bytes[i] == b'r' && bytes.get(i + 1).is_some_and(|b| *b == b'#' || *b == b'"') {
+            let begin = i;
+            i += 1;
+            while bytes.get(i) == Some(&b'#') {
+                i += 1;
+            }
+            let hashes = i - begin - 1;
+            if bytes.get(i) != Some(&b'"') {
+                return Vec::new();
+            }
+            i += 1;
+            let content = i;
+            let end = format!("\"{}", "#".repeat(hashes));
+            let Some(length) = text[i..].find(&end) else {
+                return Vec::new();
+            };
+            tokens.push(serde_json::to_string(&text[content..i + length]).unwrap_or_default());
+            i += length + end.len();
+        } else if bytes[i] == b'"' {
+            let begin = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if i > bytes.len() {
+                return Vec::new();
+            }
+            tokens.push(text[begin..i].to_owned());
+        } else if bytes[i] == b'\''
+            && (bytes.get(i + 2) == Some(&b'\'') || bytes.get(i + 1) == Some(&b'\\'))
+        {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            let begin = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(text[begin..i].to_owned());
+        } else {
+            if !bytes[i].is_ascii_whitespace() && bytes[i].is_ascii() {
+                tokens.push((bytes[i] as char).to_string());
+            }
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn after_source_item(tokens: &[String], start: usize) -> usize {
+    let mut depth = 0;
+    for (index, token) in tokens.iter().enumerate().skip(start) {
+        if token == "{" {
+            depth += 1;
+        }
+        if token == "}" {
+            depth -= 1;
+            if depth <= 0 {
+                return index + 1;
+            }
+        }
+        if token == ";" && depth == 0 {
+            return index + 1;
+        }
+    }
+    tokens.len()
+}
+
+/// Follow explicit out-of-line and inline module directories from a crate root.
+fn module_sources(entry: &Path, test_cfg: bool, platform_cfg: bool) -> Vec<PathBuf> {
+    let mut pending = vec![(normalized(entry), true)];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some((file, crate_root)) = pending.pop() {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let tokens = source_tokens(&text);
+        let parent = file.parent().unwrap_or(Path::new(""));
+        let base = if crate_root || file.file_stem().is_some_and(|s| s == "mod") {
+            parent.to_path_buf()
+        } else {
+            parent.join(file.file_stem().unwrap_or_default())
+        };
+        let mut directories = vec![base];
+        let mut i = 0;
+        while i < tokens.len() {
+            if tokens[i] == "macro_rules" {
+                i = after_source_item(&tokens, i);
+                continue;
+            }
+            if tokens[i] == "#" && tokens.get(i + 1).is_some_and(|s| s == "[") {
+                let Some(end) = tokens[i + 2..]
+                    .iter()
+                    .position(|s| s == "]")
+                    .map(|n| n + i + 2)
+                else {
+                    break;
+                };
+                let attribute = &tokens[i + 2..end];
+                if attribute
+                    .first()
+                    .is_some_and(|s| s == "cfg" || s == "cfg_attr")
+                {
+                    let known = (test_cfg && attribute == ["cfg", "(", "test", ")"])
+                        || (platform_cfg
+                            && cfg!(windows)
+                            && attribute == ["cfg", "(", "windows", ")"])
+                        || (platform_cfg && cfg!(unix) && attribute == ["cfg", "(", "unix", ")"]);
+                    if !known {
+                        i = after_source_item(&tokens, end + 1);
+                        continue;
+                    }
+                }
+            }
+            if tokens[i] == "mod" && i + 2 < tokens.len() {
+                let name = &tokens[i + 1];
+                let base = directories.last().cloned().unwrap_or_default();
+                if tokens[i + 2] == "{" {
+                    directories.push(base.join(name));
+                    i += 3;
+                    continue;
+                }
+                if tokens[i + 2] == ";" {
+                    let boundary = tokens[..i]
+                        .iter()
+                        .rposition(|s| matches!(s.as_str(), ";" | "{" | "}"))
+                        .map_or(0, |n| n + 1);
+                    let prefix = &tokens[boundary..i];
+                    let explicit = prefix.windows(6).rev().find_map(|w| {
+                        (w[0] == "#" && w[1] == "[" && w[2] == "path" && w[3] == "=" && w[5] == "]")
+                            .then(|| serde_json::from_str::<String>(&w[4]).ok())
+                            .flatten()
+                    });
+                    let candidates = if let Some(path) = explicit {
+                        if directories.len() == 1 {
+                            vec![parent.join(path)]
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        vec![
+                            base.join(format!("{name}.rs")),
+                            base.join(name).join("mod.rs"),
+                        ]
+                    };
+                    for candidate in candidates {
+                        if candidate.is_file() {
+                            pending.push((normalized(&candidate), false));
+                        }
+                    }
+                }
+            } else if tokens[i] == "{" {
+                directories.push(directories.last().cloned().unwrap_or_default());
+            } else if tokens[i] == "}" && directories.len() > 1 {
+                directories.pop();
+            }
+            i += 1;
+        }
+    }
+    seen.into_iter().collect()
+}
+
+fn target_owns_source(
+    target: &CargoTargetRoot,
+    package: &CargoPackageRoot,
+    source: &Path,
+    unit: bool,
+    platform_cfg: bool,
+) -> bool {
+    let source = normalized(source);
+    let sources = module_sources(&target.src_path, true, platform_cfg);
+    if sources.contains(&source) {
+        return true;
+    }
+    if unit
+        || !target
+            .kind
+            .iter()
+            .any(|kind| matches!(kind.as_str(), "test" | "example" | "bench"))
+    {
+        return false;
+    }
+    let tokens: Vec<_> = sources
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .flat_map(|text| source_tokens(&text))
+        .collect();
+    package.targets.iter().any(|dependency| {
+        if !module_sources(&dependency.src_path, false, platform_cfg).contains(&source) {
+            return false;
+        }
+        if dependency.kind.iter().any(|kind| kind == "bin") {
+            let literal = format!("\"CARGO_BIN_EXE_{}\"", dependency.name);
+            tokens
+                .windows(4)
+                .any(|w| w[0] == "env" && w[1] == "!" && w[2] == "(" && w[3] == literal)
+        } else if dependency.kind.iter().any(|kind| kind == "lib") {
+            let name = package.name.replace('-', "_");
+            tokens
+                .windows(3)
+                .any(|w| w[0] == name && w[1] == ":" && w[2] == ":")
+        } else {
+            false
+        }
+    })
+}
+
 fn command_covers_package(
-    command: &[String],
+    command: &super::cargo_test_commands::CargoTestCommand,
     package: &CargoPackageRoot,
     source: &Path,
     require_unit: bool,
 ) -> bool {
-    let mut selected = false;
-    let mut excluded = false;
-    let mut selector = None::<String>;
-    let mut index = 2;
-    let mut runtime = false;
-    let mut filtered = false;
-    let mut all_targets = false;
-    let mut consumes_target_name = false;
-    while index < command.len() {
-        let arg = command[index].as_str();
-        if consumes_target_name {
-            consumes_target_name = false;
-            index += 1;
-            continue;
-        }
-        if runtime {
-            // Any runtime argument can narrow execution, including ignored and skip.
-            filtered = true;
-            break;
-        }
-        match arg {
-            "--" => runtime = true,
-            "-p" | "--package" => {
-                index += 1;
-                if command.get(index).is_some_and(|name| name == &package.name) {
-                    selected = true;
-                }
-            }
-            "--workspace" => selected = true,
-            "--all" => {
-                selected = true;
-                all_targets = true;
-            }
-            "--all-targets" => all_targets = true,
-            "--exclude" => {
-                index += 1;
-                if command.get(index).is_some_and(|name| name == &package.name) {
-                    excluded = true;
-                }
-            }
-            "--lib" => selector = Some("lib".to_string()),
-            "--bins" => selector = Some("bin".to_string()),
-            "--test" | "--example" | "--bench" => consumes_target_name = true,
-            "--doc" => {}
-            "--no-run" => filtered = true,
-            "--no-fail-fast" => {}
-            value if value.starts_with("--package=") => {
-                selected |= value == format!("--package={}", package.name)
-            }
-            value if value.starts_with("--exclude=") => {
-                excluded |= value == format!("--exclude={}", package.name)
-            }
-            value if value.starts_with('-') => {}
-            _ => filtered = true,
-        }
-        index += 1;
-    }
-    if !selected || excluded || filtered {
-        return false;
-    }
-    if require_unit
-        && (command.iter().any(|arg| arg == "--test")
-            || command.iter().any(|arg| arg == "--example")
-            || command.iter().any(|arg| arg == "--bench")
-            || command.iter().any(|arg| arg == "--doc"))
+    if command.excluded_packages.contains(&package.name)
+        || (!command.workspace && !command.packages.contains(&package.name))
     {
         return false;
     }
-    if require_unit && all_targets {
-        return true;
+    if !source.exists() && command.targets.is_empty() && !command.lib && !command.bins {
+        // A new source declaration is provisional. Runtime selection still checks built inputs.
+        return package
+            .manifest_path
+            .parent()
+            .is_some_and(|root| normalized(source).starts_with(normalized(root).join("src")));
     }
-    if let Some(kind) = selector {
-        let target = package
-            .targets
-            .iter()
-            .find(|target| normalized(&target.src_path) == normalized(source));
-        return target
-            .is_some_and(|target| target.kind.iter().any(|target_kind| target_kind == &kind));
+    if require_unit && command.targets.iter().any(|(kind, _)| kind == "doc") {
+        return false;
     }
-    true
+    let selected = |target: &CargoTargetRoot| {
+        command.all_targets
+            || (command.lib && target.kind.iter().any(|k| k == "lib"))
+            || (command.bins && target.kind.iter().any(|k| k == "bin"))
+            || command.targets.iter().any(|(kind, name)| {
+                (if kind == "doc" {
+                    target.doctest
+                } else if kind == "test" && name == "*" {
+                    target.test
+                } else {
+                    target.kind.contains(kind)
+                }) && (name == "*" || name == &target.name)
+            })
+            || (!command.lib && !command.bins && command.targets.is_empty() && target.test)
+    };
+    package.targets.iter().any(|target| {
+        selected(target)
+            && target_owns_source(
+                target,
+                package,
+                source,
+                require_unit,
+                !command.build_argv.iter().any(|v| v == "--target"),
+            )
+    })
+}
+
+fn planned_module_owner(
+    source: &Path,
+    repo_root: &Path,
+    declared_files: &[String],
+) -> Option<PathBuf> {
+    if source.try_exists().ok()? || source.file_name()? == "mod.rs" {
+        return None;
+    }
+    let directory = source.parent()?;
+    let mut parents = [directory.join("mod.rs"), directory.with_extension("rs")]
+        .into_iter()
+        .filter(|path| path.is_file());
+    let parent = normalized(&parents.next()?);
+    if parents.next().is_some() {
+        return None;
+    }
+    declared_files
+        .iter()
+        .any(|file| normalized(&repo_root.join(file)) == parent)
+        .then_some(parent)
 }
 
 fn acceptance_scope_outcome(plan_text: &str, repo_root: &Path) -> CheckOutcome {
-    let tasks = section_text(plan_text, "## Tasks").unwrap_or_default();
-    let blocks = task_blocks_with_acceptance(&tasks);
+    let blocks = task_blocks_with_acceptance(plan_text);
+    let mut violations = Vec::new();
+    for (task_id, acceptance, files) in &blocks {
+        if let Err(error) = super::cargo_test_commands::parse_acceptance(acceptance) {
+            violations.push(format!(
+                "{task_id}: invalid cargo test command selecting package: {error}"
+            ));
+        }
+        if let Err(error) = files {
+            violations.push(format!("{task_id}: {error}"));
+        }
+    }
     let rust_tasks: Vec<_> = blocks
         .iter()
-        .filter(|(_, _, files)| files.iter().any(|path| is_crate_source_path(path)))
+        .filter_map(|(task_id, acceptance, files)| {
+            let files = files.as_ref().ok()?;
+            files
+                .iter()
+                .any(|path| is_crate_source_path(path))
+                .then_some((task_id, acceptance, files))
+        })
         .collect();
     if rust_tasks.is_empty() {
         return outcome(
             "acceptance-scope",
-            CheckState::Pass,
-            "no task declares Rust source paths".to_string(),
+            if violations.is_empty() {
+                CheckState::Pass
+            } else {
+                CheckState::Fail
+            },
+            if violations.is_empty() {
+                "no pending task declares Rust source paths".to_string()
+            } else {
+                violations.join("; ")
+            },
         );
     }
     let packages = match cargo_packages(repo_root) {
@@ -871,17 +1067,42 @@ fn acceptance_scope_outcome(plan_text: &str, repo_root: &Path) -> CheckOutcome {
                         })
                 })
                 .collect();
-            return outcome("acceptance-scope", CheckState::Fail, affected.join("; "));
+            violations.extend(affected);
+            return outcome("acceptance-scope", CheckState::Fail, violations.join("; "));
         }
     };
-    let mut violations = Vec::new();
+    let mut provisional_paths = Vec::new();
     for (task_id, acceptance, declared_files) in rust_tasks {
         let paths: Vec<String> = declared_files
             .iter()
             .filter(|path| is_crate_source_path(path))
             .cloned()
             .collect();
-        let commands = literal_cargo_test_commands(acceptance);
+        let commands = super::cargo_test_commands::parse_acceptance(acceptance).unwrap_or_default();
+        for command in &commands {
+            for name in &command.packages {
+                if !packages.iter().any(|p| &p.name == name && !p.id.is_empty()) {
+                    violations.push(format!("{task_id}: unknown package {name}"));
+                }
+            }
+            for (kind, name) in &command.targets {
+                if name != "*"
+                    && !packages
+                        .iter()
+                        .filter(|p| {
+                            !command.excluded_packages.contains(&p.name)
+                                && (command.workspace || command.packages.contains(&p.name))
+                        })
+                        .any(|p| {
+                            p.targets
+                                .iter()
+                                .any(|t| t.kind.contains(kind) && &t.name == name)
+                        })
+                {
+                    violations.push(format!("{task_id}: unknown {kind} target {name}"));
+                }
+            }
+        }
         for path in paths {
             let file = repo_root.join(&path);
             let manifest = packages
@@ -905,24 +1126,22 @@ fn acceptance_scope_outcome(plan_text: &str, repo_root: &Path) -> CheckOutcome {
                 ));
                 continue;
             }
-            let exists = file.is_file();
-            let source = &file;
-            let has_tests = if exists {
-                match std::fs::read_to_string(&file) {
-                    Ok(text) => text.contains("#[cfg(test)]"),
-                    Err(error) => {
-                        violations.push(format!("{task_id} {path}: cannot read source: {error}"));
-                        continue;
-                    }
-                }
-            } else {
-                true
+            // A planned child inherits the selected target of its declared parent.
+            // Runtime selection must still verify the new source after implementation.
+            let parent = planned_module_owner(&file, repo_root, declared_files);
+            if parent.is_some() {
+                provisional_paths.push(path.clone());
+            }
+            let covers = |command, unit| {
+                command_covers_package(command, package, &file, unit)
+                    || parent.as_ref().is_some_and(|parent| {
+                        command_covers_package(command, package, parent, unit)
+                    })
             };
-            if commands.is_empty()
-                || !commands
-                    .iter()
-                    .any(|command| command_covers_package(command, package, source, false))
-            {
+            let has_tests = scan_test_plan_rows(plan_text).iter().any(|row| {
+                row.type_cell == "unit" && covered_task_ids(&row.covers_cell).contains(task_id)
+            });
+            if !commands.iter().any(|command| covers(command, false)) {
                 let unit_scope = if has_tests {
                     "; missing its unit-test run for #[cfg(test)] source"
                 } else {
@@ -931,11 +1150,7 @@ fn acceptance_scope_outcome(plan_text: &str, repo_root: &Path) -> CheckOutcome {
                 violations.push(format!("{task_id} {path}: Acceptance has no literal cargo test command selecting package {}{unit_scope}", package.name));
                 continue;
             }
-            if has_tests
-                && !commands
-                    .iter()
-                    .any(|command| command_covers_package(command, package, source, true))
-            {
+            if has_tests && !commands.iter().any(|command| covers(command, true)) {
                 violations.push(format!("{task_id} {path}: {path} has #[cfg(test)] but Acceptance is missing its unit-test run"));
             }
         }
@@ -944,7 +1159,14 @@ fn acceptance_scope_outcome(plan_text: &str, repo_root: &Path) -> CheckOutcome {
         outcome(
             "acceptance-scope",
             CheckState::Pass,
-            "Rust source files are covered by literal package cargo test commands".to_string(),
+            if provisional_paths.is_empty() {
+                "Rust source files are covered by literal package cargo test commands".to_string()
+            } else {
+                format!(
+                    "Rust test selections resolve; provisional ownership via declared parent: {}",
+                    provisional_paths.join(", ")
+                )
+            },
         )
     } else {
         outcome("acceptance-scope", CheckState::Fail, violations.join("; "))
@@ -1238,6 +1460,9 @@ fn run_checks(plan_text: &str, repo_root: &Path) -> Vec<CheckOutcome> {
     if let Some(check) = super::test_plan_table::criterion_contract_check(plan_text) {
         checks.push(check);
     }
+    checks.extend(super::documentation_verification::refining_baseline_checks(
+        plan_text, repo_root,
+    ));
     let structural_pass = checks.iter().all(|c| c.state == CheckState::Pass);
     let has_clear = plan_text.contains("<!-- ENG_REVIEW: CLEAR -->");
     checks.push(outcome(
@@ -1346,6 +1571,9 @@ pub(crate) fn cmd_refining_check(args: &[String]) -> ExitCode {
         "default",
         &parsed.receipt,
         &body,
+        super::dispatch::resolve_scope(&parsed.target)
+            .ok()
+            .as_deref(),
         || {
             if let Some(parent) = parsed.receipt.parent() {
                 if let Err(err) = std::fs::create_dir_all(parent) {
@@ -1376,6 +1604,20 @@ pub(crate) fn cmd_refining_check(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate_scope_uses_resolved_target() {
+        let captured =
+            crate::commands::report_capture::probe_gate_scope("closed", |scope, receipt| {
+                super::cmd_refining_check(&[
+                    "refining-check".into(),
+                    format!(".dev/plans/{scope}.md"),
+                    "--receipt".into(),
+                    receipt.into(),
+                ]);
+            });
+        assert_eq!(captured, [false, true]);
+    }
+
     use super::*;
 
     #[test]
@@ -1426,7 +1668,7 @@ mod tests {
 
     fn sample_plan() -> String {
         format!(
-            "# Plan\n\n## Test Plan\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {} | manual | Why manual: ad-hoc probe | {} |\n\n## Review Results\n### Engineering Review\nCLEAR\n\n<!-- ENG_REVIEW: CLEAR -->\n\n## Tasks\n- [ ] {} - `docs/example.md` update.\n",
+            "# Plan\n\n## Test Plan\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {} | manual | Why manual: ad-hoc probe | {} |\n\n## Review Results\n### Engineering Review\nCLEAR\n\n<!-- ENG_REVIEW: CLEAR -->\n\n## Tasks\n- [ ] {} - `docs/example.md` update.\n  - **Files**: `docs/example.md`\n",
             tpid(1),
             tid(1),
             tid(1)
@@ -1452,23 +1694,22 @@ mod tests {
             .clone()
     }
 
-    // documentation-only declared paths covered by a `unit` row → Fail.
     #[test]
-    fn declared_vs_touched_flags_documentation_only_paths_with_unit_row() {
+    fn declared_vs_touched_allows_documentation_paths_with_unit_row() {
         let plan = format!(
-            "# Plan\n\n## Test Plan\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {} | unit | check | {} |\n\n## Tasks\n- [ ] {} - `docs/example.md` update.\n",
+            "# Plan\n\n## Test Plan\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {} | unit | check | {} |\n\n## Tasks\n- [ ] {} - `docs/example.md` update.\n  - **Files**: `docs/example.md`\n",
             tpid(1),
             tid(1),
             tid(1)
         );
-        assert_eq!(declared_vs_touched_state(&plan), CheckState::Fail);
+        assert_eq!(declared_vs_touched_state(&plan), CheckState::Pass);
     }
 
     // `crates/**/*.rs` declared path covered only by grep/manual rows → Fail.
     #[test]
     fn declared_vs_touched_flags_rust_crate_path_with_no_dispatch_only_rows() {
         let plan = format!(
-            "# Plan\n\n## Test Plan\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {} | grep | check | {} |\n| {} | manual | check | {} |\n\n## Tasks\n- [ ] {} - `crates/cli/src/lib.rs` update.\n",
+            "# Plan\n\n## Test Plan\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {} | grep | check | {} |\n| {} | manual | check | {} |\n\n## Tasks\n- [ ] {} - `crates/cli/src/lib.rs` update.\n  - **Files**: `crates/cli/src/lib.rs`\n",
             tpid(1),
             tid(1),
             tpid(2),
@@ -1483,7 +1724,7 @@ mod tests {
     #[test]
     fn declared_vs_touched_does_not_flag_cargo_toml_with_unit_row() {
         let plan = format!(
-            "# Plan\n\n## Test Plan\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {} | unit | check | {} |\n\n## Tasks\n- [ ] {} - `Cargo.toml` update.\n",
+            "# Plan\n\n## Test Plan\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {} | unit | check | {} |\n\n## Tasks\n- [ ] {} - `Cargo.toml` update.\n  - **Files**: `Cargo.toml`\n",
             tpid(1),
             tid(1),
             tid(1)
@@ -1556,6 +1797,41 @@ mod tests {
             "{:?}",
             result.summary
         );
+    }
+
+    // A path named only in Change must not reach either scope row, and a
+    // description span inside Files must not enter acceptance-scope.
+    #[test]
+    fn canonical_gate_refining_scope_rows_read_only_files_subjects() {
+        let id = tid(1);
+        let repo = crate_repo();
+        let plan = format!(
+            "# Plan\n\n## Test Plan\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {} | grep | check | {id} |\n\n## Tasks\n- [ ] {id} - docs only.\n  - **Files**: `docs/example.md`: see `crates/ghost/src/lib.rs`\n  - **Change**: Mentions `crates/demo/src/lib.rs`.\n",
+            tpid(1)
+        );
+        let scope = acceptance_scope_outcome(&plan, repo.path());
+        assert_eq!(scope.state, CheckState::Pass, "{}", scope.summary);
+        let touched = declared_vs_touched_outcome(&plan);
+        assert_eq!(touched.state, CheckState::Pass, "{}", touched.summary);
+    }
+
+    #[test]
+    fn canonical_gate_refining_rows_fail_without_a_usable_files_field() {
+        let id = tid(1);
+        let repo = crate_repo();
+        for files in ["", "  - **Files**:\n", "  - **Files**: docs/example.md\n"] {
+            let plan = format!("# Plan\n\n## Tasks\n- [ ] {id} - `docs/example.md`.\n{files}");
+            let expected = pipeline::task_spec::parse_plan_task_files(&plan, &id)
+                .expect_err("fixture must be refused by the parser")
+                .to_string();
+            for row in [
+                declared_vs_touched_outcome(&plan),
+                acceptance_scope_outcome(&plan, repo.path()),
+            ] {
+                assert_eq!(row.state, CheckState::Fail, "{files:?}: {}", row.summary);
+                assert!(row.summary.contains(&expected), "{}", row.summary);
+            }
+        }
     }
 
     #[test]

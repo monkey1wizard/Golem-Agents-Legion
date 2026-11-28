@@ -10,6 +10,56 @@ authoritative record of what changed in each release.
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-11-29
+
+### Added
+
+- Select, build, and run tests with `gal test-run`. Choose `--mode task`, `--mode affected`, or `--mode failures`. Each run writes one `run.json` record, prints `TEST_RUN: <path>`, and exits 1 with a complete issue list when any unit has a problem.
+- `gal test-run` runs a compile-free precheck before the build and reports every precheck issue at once. Sequential and concurrent runs of one code version share one build and one bounded test capacity budget.
+- Limit each test case unit and command unit to 300 seconds, including setup and cleanup. A unit over the limit is a `timeout` issue, and a failed case does not stop the other units.
+- Reuse passing test results across worktrees through a shared test evidence index. A unit is cited instead of launched only when its recorded inputs, toolchain, and environment still match.
+- Query recorded task evidence without building or launching tests with `gal test-run --mode task --evidence-only`.
+- Add documentation check units to any diff that changes a path listed in `documentation.paths`. A documentation-only task advances on verified documentation evidence, and finalize selects documentation commands by the same rule.
+- Count finalize test runs in a round ledger that survives restarts and `gal pipeline-clean`. A plan gets at most three rounds, and `BLOCKER finalize-rounds-exhausted` or `BLOCKER finalize-rounds-ledger-invalid` stops finalize for human intervention.
+- Finalize review reads a bounded raw evidence view that the full gate writes. The view holds the bound selection, the non-test commands, the test units by round, and the diff without workflow state files.
+- Resend a malformed phase result to the same role up to two times, and dispatch an executor failure again to the same role up to two times. Neither consumes a retry attempt.
+- Add the `format-repair` and `gal-defect` handback decisions. They report an exhausted format resend or an executor failure that redispatch could not resolve.
+- Recover an interrupted guarded regression or an IMPLEMENT `--fix` round that never launched with the paired `--recover-attempt` and `--recovery-evidence` options. GAL creates exactly one successor and refuses a second request.
+- Abandon a host attempt that lost its prompt-writer lease, its receipt lease, or both with `--abandon --recover-missing-leases`.
+- Record pin history when a host or dispatch mode changes within one run. Each attempt is judged by the pin in effect at its start. `gal pipeline-preflight --record-prior-pin --effective-until` records an earlier pin of an existing run for owner recovery.
+- Quickfix changes to Protected Paths require an independent architect review through `gal quickfix-run --arch-review` before commit.
+- `gal planning-check` rejects non-Mermaid plan diagrams unless one `diagram-format` marker quotes the owner's explicit request for another format.
+- Document how to turn off Antigravity auto-updates in the setup guide.
+
+### Changed
+
+- The pipeline TEST entry takes its result from `gal test-run --mode task`. A retry runs in failures mode against the previous record and dispatches no TESTER while the run reports an issue.
+- Finalize full mode no longer runs the declared whole-suite `cargo test` command. Round 1 runs the tests of the changed packages, their workspace consumers, and each task's Acceptance commands, and reuses TEST results that still match the HEAD tree.
+- Finalize runs the whole suite only when the diff changes `Cargo.lock`, a toolchain file, the root `Cargo.toml`, or the Cargo config, or when `GAL_FINALIZE_FULL_SUITE=1` is set. Rounds 2 and 3 run only the earlier failures plus the tests the fix affects.
+- Finalize runs every selected test without fail-fast and lists all failures in one `finalize-failure-list` row. Non-test commands that do not compile are limited to 300 seconds, and each whole-suite unit is limited to 1800 seconds.
+- `gal quickfix-run` runs declared `cargo test` commands through the test engine. The open step reproduces failures from `refs/gal/last-good`, and the close step rechecks those units plus the units the fix affects.
+- Task file sets come only from the task's **Files** field. Boundary checks, criterion freeze, and evidence capture share one parser, and a rejected field names the task, the plan line, and the form.
+- Run every declared Cargo regression once in declared order before TESTER and record each run. A regression result is reused only when its operation record matches exactly.
+- Parse Cargo Acceptance commands with one finite grammar. A declaration needs exactly one workspace or package scope, and unsupported flags are refused.
+- Judge host-subagent TEST and AUDIT results with the same rules as routed attempts.
+- A pipeline operation stays open through checkpoints and retries and ends only on a true pipeline termination.
+- Each public release snapshot builds on the previous public `main`, so clones of the public repository can pull new releases without a force update.
+
+### Fixed
+
+- Test selection now covers build script inputs, `cfg`-gated code, deleted functions, module-level and proc-macro changes, and paths that only a build script owns. Every selected unit ends with a result or an issue.
+- Bounded test units receive the toolchain environment that Cargo supplies and use a short Cargo target directory on long Windows worktree paths.
+- A timed-out test unit's whole process tree is stopped through a Job Object on Windows and a process group elsewhere.
+- An `agy` attempt killed at its timeout keeps its timeout state when its session evidence is incomplete, so `gal dispatch` reports the right stage.
+- Block the archive while a finalize operation is open. A `pipeline-clean` archive closes only its own plan scope, and main closes out only from a verified worktree proof of the same run.
+- Archive finalize review attempts, abandoned review attempts, and superseded snapshots. Archive verification checks the recorded source versions instead of the current files.
+- `gal pipeline-preflight` refuses a closed plan scope before writing anything.
+- Gate receipts and evidence capture apply to the resolved target plan scope, and tracked receipt paths are refused before any gate effect.
+- Finalize binds the declared integration branch instead of a moving `main` tip, and accepts CRLF line endings in source snapshots and `project.md`.
+- Accept a fullwidth colon after a path in the **Files** field, and report one preflight row for one **Files** error.
+- Parse escaped pipes in Verification Map cells.
+- Plan prompt lines that GAL writes no longer contain prose semicolons.
+
 ## [0.3.5] - 2026-11-14
 
 ### Added

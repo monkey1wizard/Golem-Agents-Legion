@@ -328,6 +328,141 @@ fn malformed_task_forms_fail_all_task_validators_beside_a_valid_task() {
     }
 }
 
+/// A committed repository plus a scratch directory for receipts, so that no
+/// receipt shows up as a changed file in the boundary check.
+fn gate_fixture() -> (TempDir, TempDir) {
+    let fixture = repo();
+    let root = fixture.path();
+    fs::write(root.join(".gitignore"), ".dev/\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "fixture"]);
+    (fixture, tempdir().unwrap())
+}
+
+/// A one-task plan whose Change text and plan-level file list name paths that
+/// the task's own Files field does not declare.
+fn narrative_plan(files: &str) -> String {
+    let task = tid(1);
+    let test = tpid(1);
+    format!(
+        "# Plan\n\n## Files to Create or Modify\n\n- `docs/fallback.md`\n\n## Tasks\n\n- [ ] {task} update docs\n{files}  - **Change**: Mentions `crates/demo/src/narrative.rs`.\n\n### {task}\n\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {test} | grep | check | {task} |\n"
+    )
+}
+
+fn gate_row(repo: &Path, scratch: &Path, args: &[&str], check: &str) -> String {
+    let receipt = scratch.join(format!("{check}.receipt.md"));
+    let _ = fs::remove_file(&receipt);
+    let mut full = args.to_vec();
+    full.extend(["--receipt", receipt.to_str().unwrap()]);
+    let output = run_gal(repo, &full);
+    let text = fs::read_to_string(&receipt).unwrap_or_else(|error| {
+        panic!(
+            "{args:?}: {error}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    check_row(&text, check).to_owned()
+}
+
+/// The boundary, prompt-check and refining-check rows for one plan.
+fn gate_rows(repo: &Path, scratch: &Path, prompt: &str) -> [String; 3] {
+    let task = tid(1);
+    [
+        gate_row(
+            repo,
+            scratch,
+            &["boundary-check", prompt, "--task", &task],
+            "boundary-allowlist",
+        ),
+        gate_row(
+            repo,
+            scratch,
+            &["prompt-check", prompt, "--assemble-dry-run"],
+            &format!("assemble-dry-run-{task}"),
+        ),
+        gate_row(
+            repo,
+            scratch,
+            &["refining-check", prompt],
+            "declared-vs-touched",
+        ),
+    ]
+}
+
+#[test]
+fn canonical_gate_plan_gates_authorize_only_the_files_field() {
+    let (fixture, scratch) = gate_fixture();
+    let root = fixture.path();
+    let text = narrative_plan("  - **Files**: `docs/declared.md`\n");
+    let prompt = write_plan(root, "scope", &text);
+    let prompt = prompt.to_str().unwrap();
+
+    fs::write(root.join("docs/declared.md"), "declared\n").unwrap();
+    for row in gate_rows(root, scratch.path(), prompt) {
+        assert!(row.contains("| pass |"), "{row}");
+    }
+
+    let narrative = "crates/demo/src/narrative.rs";
+    fs::create_dir_all(root.join("crates/demo/src")).unwrap();
+    for outside in [narrative, "docs/fallback.md"] {
+        fs::write(root.join(outside), "outside\n").unwrap();
+    }
+    let [boundary, _, _] = gate_rows(root, scratch.path(), prompt);
+    assert!(boundary.contains("| fail |"), "{boundary}");
+    assert!(
+        boundary.contains(&format!("out-of-allowlist: {narrative}, docs/fallback.md")),
+        "{boundary}"
+    );
+}
+
+#[test]
+fn canonical_gate_plan_gates_refuse_an_unusable_files_field() {
+    let (fixture, scratch) = gate_fixture();
+    let root = fixture.path();
+    for files in ["", "  - **Files**:\n", "  - **Files**: docs/declared.md\n"] {
+        let prompt = write_plan(root, "refused", &narrative_plan(files));
+        let rows = gate_rows(root, scratch.path(), prompt.to_str().unwrap());
+        for (row, state) in rows.iter().zip(["| not-run |", "| fail |", "| fail |"]) {
+            assert!(row.contains(state), "{files:?}: {row}");
+            assert!(
+                row.contains(&format!("invalid Files field for {}", tid(1))),
+                "{files:?}: {row}"
+            );
+        }
+    }
+}
+
+/// The boundary command binds its receipt to an execution prompt, so a raw spec
+/// is refused before any allowlist is read. The generic extraction for raw specs
+/// is covered by the boundary module's own tests.
+#[test]
+fn canonical_gate_boundary_command_still_refuses_a_raw_spec_before_judging() {
+    let (fixture, scratch) = gate_fixture();
+    let root = fixture.path();
+    let spec = root.join(".dev/generated/task-specs/raw.md");
+    fs::create_dir_all(spec.parent().unwrap()).unwrap();
+    fs::write(&spec, narrative_plan("")).unwrap();
+    let receipt = scratch.path().join("raw.receipt.md");
+    let output = run_gal(
+        root,
+        &[
+            "boundary-check",
+            spec.to_str().unwrap(),
+            "--task",
+            &tid(1),
+            "--receipt",
+            receipt.to_str().unwrap(),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid prompt scope"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!receipt.exists());
+}
+
 #[test]
 fn malformed_task_line_does_not_extend_the_previous_task_block() {
     let fixture = repo();

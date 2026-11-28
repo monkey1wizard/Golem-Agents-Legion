@@ -19,11 +19,12 @@
 //! returns to the original branch. `gal quickfix-run --merge <attempt-id>` merges
 //! that branch into the original branch with a plain `git merge`.
 
+use super::cargo_test_commands::SelectionUnit;
 use super::finalize_check::CheckState;
 use super::quickfix_check::{
     collect_working_tree_changes, evaluate_change_set, load_quickfix_config,
-    render_quickfix_receipt, run_git, run_git_env, split_nul_paths, QuickfixConfig,
-    QuickfixEvaluation, QuickfixVerdict,
+    quickfix_scratch_snapshot, render_quickfix_receipt, run_git, run_git_env, split_nul_paths,
+    QuickfixConfig, QuickfixEvaluation, QuickfixVerdict,
 };
 use dispatch::host_session::{
     observed_model_policy, verify, verify_model_policy, HostSessionError, HostSessionRef,
@@ -58,12 +59,7 @@ const LOCK_FILE: &str = "close.lock";
 const DEV_PREFIX: &str = ".dev/";
 const DEV_EXCLUDE_PATHSPEC: &str = ":(exclude).dev";
 /// Scope checks whose failure makes a closed attempt `scope-fail`.
-const SCOPE_CHECKS: [&str; 4] = [
-    "scope-files",
-    "scope-lines",
-    "protected-paths",
-    "dependency-files",
-];
+const SCOPE_CHECKS: [&str; 3] = ["scope-files", "scope-lines", "dependency-files"];
 /// Lock markers a plan-scoped coordinator leaves in its scope directory.
 const COORDINATOR_LOCKS: [&str; 2] = [".lock", ".coordinator-revision-lock"];
 const SUPPORTED_HOSTS: [&str; 2] = ["claude", "codex"];
@@ -77,7 +73,7 @@ const MERGED_STATUS: &str = "merged";
 pub(crate) enum Refusal {
     PipelineActive,
     /// An earlier attempt has no terminal status. Holds the attempt directory.
-    AttemptOpen(String),
+    AttemptOpen(String, Option<String>),
     HostSubagentUnsupported(String),
     NoChange,
     ChecksPass,
@@ -90,7 +86,10 @@ impl Refusal {
     fn status_line(&self) -> String {
         match self {
             Self::PipelineActive => "QUICKFIX: pipeline-active".to_string(),
-            Self::AttemptOpen(dir) => format!(
+            Self::AttemptOpen(dir, Some(status)) if status == "arch-review-required" => format!(
+                "QUICKFIX: attempt-open dir={dir} status=arch-review-required run `gal quickfix-run --arch-review <attempt> --session <ref>` for that attempt"
+            ),
+            Self::AttemptOpen(dir, _) => format!(
                 "QUICKFIX: attempt-open dir={dir} run `gal quickfix-run --close <attempt> --session <ref>` for that attempt, and if a stale {LOCK_FILE} remains from a killed process, remove that lock first"
             ),
             Self::HostSubagentUnsupported(host) => {
@@ -159,7 +158,7 @@ fn prompt_is_unfinished(repo: &Path, name: &str) -> bool {
 /// First attempt directory under `.dev/pipeline/quickfix` whose manifest has no
 /// terminal status or cannot be parsed. A directory without a manifest is not an
 /// attempt.
-fn open_attempt_dir(repo: &Path) -> Option<PathBuf> {
+fn open_attempt_dir(repo: &Path) -> Option<(PathBuf, Option<String>)> {
     let entries = std::fs::read_dir(pipeline_root(repo).join(ATTEMPT_SCOPE)).ok()?;
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
@@ -167,13 +166,19 @@ fn open_attempt_dir(repo: &Path) -> Option<PathBuf> {
         .map(|entry| entry.path())
         .collect();
     dirs.sort();
-    dirs.into_iter().find(|dir| {
+    dirs.into_iter().find_map(|dir| {
         let manifest = dir.join(MANIFEST_FILE);
-        manifest.exists()
-            && match load_manifest(&manifest) {
-                Ok(value) => value.get(TERMINAL_KEY).is_none(),
-                Err(_) => true,
+        if !manifest.exists() {
+            return None;
+        }
+        match load_manifest(&manifest) {
+            Ok(value) if value.get(TERMINAL_KEY).is_none() => Some((dir, None)),
+            Ok(value) if value[TERMINAL_KEY].as_str() == Some("arch-review-required") => {
+                Some((dir, Some("arch-review-required".to_string())))
             }
+            Err(_) => Some((dir, None)),
+            _ => None,
+        }
     })
 }
 
@@ -278,7 +283,7 @@ impl Drop for TemporaryIndex {
 ///
 /// The tree is built in a temporary index file with a unique name inside
 /// `scratch_dir`, so the repository's own index is never touched.
-fn snapshot_tree(repo: &Path, scratch_dir: &Path) -> Result<String, String> {
+pub(crate) fn snapshot_tree(repo: &Path, scratch_dir: &Path) -> Result<String, String> {
     let index = TemporaryIndex {
         path: scratch_dir.join(format!("snapshot-{}.index", unique_suffix())),
     };
@@ -353,7 +358,7 @@ fn render_spec(attempt_id: &str, config: &QuickfixConfig, failing: &[(String, St
     out.push_str(&format!(
         "- Do not edit anything under `{PIPELINE_DIR}/{ATTEMPT_SCOPE}/{attempt_id}/`.\n"
     ));
-    out.push_str("- Do not touch Protected Paths or dependency manifests.\n\n");
+    out.push_str("- Do not touch dependency manifests. Protected Path changes need architect review before commit.\n\n");
     out.push_str("## Failing commands\n\n");
     for (command, output) in failing {
         out.push_str(&format!("### `{command}`\n\n```text\n{output}\n```\n\n"));
@@ -391,14 +396,15 @@ pub(crate) fn open_attempt(repo: &Path, host: &str) -> Result<OpenOutcome, Strin
     if pipeline_is_active(repo) {
         return Ok(OpenOutcome::Refused(Refusal::PipelineActive));
     }
-    if let Some(dir) = open_attempt_dir(repo) {
+    if let Some((dir, status)) = open_attempt_dir(repo) {
         let name = dir
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        return Ok(OpenOutcome::Refused(Refusal::AttemptOpen(format!(
-            "{PIPELINE_DIR}/{ATTEMPT_SCOPE}/{name}"
-        ))));
+        return Ok(OpenOutcome::Refused(Refusal::AttemptOpen(
+            format!("{PIPELINE_DIR}/{ATTEMPT_SCOPE}/{name}"),
+            status,
+        )));
     }
     if !SUPPORTED_HOSTS.contains(&host) {
         return Ok(OpenOutcome::Refused(Refusal::HostSubagentUnsupported(
@@ -413,7 +419,8 @@ pub(crate) fn open_attempt(repo: &Path, host: &str) -> Result<OpenOutcome, Strin
     let config = load_quickfix_config()?;
     std::env::set_current_dir(repo)
         .map_err(|error| format!("cannot enter {}: {error}", repo.display()))?;
-    let evaluation = evaluate_change_set(repo, &config, &changed);
+    let snapshot = quickfix_scratch_snapshot(repo)?;
+    let evaluation = evaluate_change_set(repo, &config, &changed, &snapshot, None);
     let failing: Vec<(String, String)> = evaluation
         .receipt
         .checks
@@ -494,7 +501,7 @@ pub(crate) fn open_attempt(repo: &Path, host: &str) -> Result<OpenOutcome, Strin
         }
     };
 
-    let manifest = json!({
+    let mut manifest = json!({
         "attemptId": attempt_id,
         "host": host,
         "originalBranch": original_branch,
@@ -515,6 +522,12 @@ pub(crate) fn open_attempt(repo: &Path, host: &str) -> Result<OpenOutcome, Strin
         "headAtOpen": head_at_open,
         "openTree": open_tree,
     });
+    if let Some(units) = &evaluation.failed_units {
+        manifest["failingUnits"] = units
+            .iter()
+            .map(SelectionUnit::selection_unit_json)
+            .collect();
+    }
     let spec_path = attempt_dir.join(SPEC_FILE);
     let written = serde_json::to_vec_pretty(&manifest)
         .map_err(|error| format!("cannot encode manifest: {error}"))
@@ -540,6 +553,9 @@ pub(crate) fn open_attempt(repo: &Path, host: &str) -> Result<OpenOutcome, Strin
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TerminalStatus {
     Completed,
+    ArchReviewRequired,
+    ArchReviewFail,
+    SnapshotChanged,
     SessionInvalid,
     ModelTierMismatch,
     HeadMoved,
@@ -552,6 +568,9 @@ impl TerminalStatus {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Completed => "completed",
+            Self::ArchReviewRequired => "arch-review-required",
+            Self::ArchReviewFail => "arch-review-fail",
+            Self::SnapshotChanged => "snapshot-changed",
             Self::SessionInvalid => "session-invalid",
             Self::ModelTierMismatch => "model-tier-mismatch",
             Self::HeadMoved => "head-moved",
@@ -569,6 +588,13 @@ pub(crate) struct ClosedAttempt {
     pub(crate) status: TerminalStatus,
     pub(crate) changed: Vec<String>,
     pub(crate) outside: Vec<String>,
+    pub(crate) arch_review: Option<ArchReviewRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArchReviewRequest {
+    pub(crate) spec: String,
+    pub(crate) model: String,
 }
 
 impl ClosedAttempt {
@@ -577,6 +603,7 @@ impl ClosedAttempt {
             status,
             changed: Vec::new(),
             outside: Vec::new(),
+            arch_review: None,
         }
     }
 }
@@ -649,6 +676,8 @@ struct OpenRecord {
     started: u64,
     head_at_open: String,
     open_tree: String,
+    /// The test units that failed at open, when the open recorded them.
+    failing_units: Option<Vec<SelectionUnit>>,
 }
 
 fn read_open_record(manifest: &Value, attempt_id: &str) -> Result<OpenRecord, String> {
@@ -677,7 +706,17 @@ fn read_open_record(manifest: &Value, attempt_id: &str) -> Result<OpenRecord, St
         Some(Value::String(text)) => Some(text.clone()),
         Some(_) => return Err("manifest field effort is malformed".to_string()),
     };
+    let failing_units = manifest
+        .get("failingUnits")
+        .map(|units| {
+            units
+                .as_array()
+                .and_then(|units| units.iter().map(SelectionUnit::from_json).collect())
+                .ok_or("manifest field failingUnits is malformed")
+        })
+        .transpose()?;
     Ok(OpenRecord {
+        failing_units,
         host: manifest_text(manifest, "host")?,
         model: manifest_text(manifest, "model")?,
         effort,
@@ -814,6 +853,7 @@ fn run_close(
         status,
         changed: changed.clone(),
         outside: outside.clone(),
+        arch_review: None,
     };
     if change_set.is_empty() {
         return Ok(closed(TerminalStatus::NoChange));
@@ -822,7 +862,13 @@ fn run_close(
     let config = load_quickfix_config()?;
     std::env::set_current_dir(repo)
         .map_err(|error| format!("cannot enter {}: {error}", repo.display()))?;
-    let evaluation = evaluate_change_set(repo, &config, &change_set);
+    let evaluation = evaluate_change_set(
+        repo,
+        &config,
+        &change_set,
+        &close_tree,
+        record.failing_units.as_deref(),
+    );
     write_atomically(
         &attempt_dir.join(CLOSE_RECEIPT),
         render_quickfix_receipt(&evaluation).as_bytes(),
@@ -830,7 +876,48 @@ fn run_close(
     manifest["closeReceipt"] = json!(format!(
         "{PIPELINE_DIR}/{ATTEMPT_SCOPE}/{attempt_id}/{CLOSE_RECEIPT}"
     ));
-    Ok(closed(terminal_for(&evaluation)))
+    manifest["touchedProtectedPaths"] = json!(evaluation.touched_protected_paths);
+    let status = terminal_for(&evaluation);
+    if status == TerminalStatus::Completed && !evaluation.touched_protected_paths.is_empty() {
+        let model = HostModelMap::load_default()
+            .and_then(|map| {
+                let model = map.resolve(&record.host, ModelTier::Standard)?;
+                if let Some(detail) = map.ignored_entry(&record.host, ModelTier::Standard) {
+                    eprintln!("warning: hostSubagentModels.{}.standard ignored: {detail}; using built-in default model={}", record.host, model.model);
+                }
+                Ok(model)
+            })
+            .map_err(|error| format!("cannot resolve the {} standard model: {error}", record.host))?;
+        let mut args = vec![
+            "diff",
+            record.head_at_open.as_str(),
+            close_tree.as_str(),
+            "--",
+        ];
+        args.extend(changed.iter().map(String::as_str));
+        let diff = run_git_literal(repo, &args)?;
+        let diff = String::from_utf8_lossy(&diff);
+        let longest = diff.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat(4.max(longest + 1));
+        let spec = format!("{PIPELINE_DIR}/{ATTEMPT_SCOPE}/{attempt_id}/arch-spec.md");
+        let paths = evaluation
+            .touched_protected_paths
+            .iter()
+            .map(|path| format!("- {path}\n"))
+            .collect::<String>();
+        let content = format!("# Architect review {attempt_id}\n\n{paths}\nReceipt: {PIPELINE_DIR}/{ATTEMPT_SCOPE}/{attempt_id}/arch-review.receipt.md\n\nWrite exactly one line: Verdict: APPROVE, Verdict: REVISE, or Verdict: REJECT\n\n{fence}diff\n{diff}\n{fence}\n");
+        write_atomically(&attempt_dir.join("arch-spec.md"), content.as_bytes())?;
+        manifest["archSpec"] = json!(spec);
+        manifest["archReviewModel"] = json!(model.model);
+        manifest["archReviewEffort"] = json!(model.effort);
+        let mut result = closed(TerminalStatus::ArchReviewRequired);
+        result.arch_review = Some(ArchReviewRequest {
+            spec,
+            model: model.model,
+        });
+        return Ok(result);
+    }
+    Ok(closed(status))
 }
 
 /// Map a gate evaluation to a terminal status. A `not-run` gate, such as a
@@ -985,6 +1072,132 @@ fn receipt_passes(attempt_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReviewVerdict {
+    Pass,
+    Returned,
+    NotReady,
+}
+
+fn review_verdict(attempt_dir: &Path) -> ReviewVerdict {
+    let Ok(text) = std::fs::read_to_string(attempt_dir.join("arch-review.receipt.md")) else {
+        return ReviewVerdict::NotReady;
+    };
+    let mut approved = false;
+    for line in text.lines() {
+        let normalized = line
+            .trim()
+            .trim_start_matches('#')
+            .trim_start()
+            .replace("**", "");
+        match normalized.trim() {
+            "Verdict: APPROVE" => approved = true,
+            "Verdict: REVISE" | "Verdict: REJECT" => return ReviewVerdict::Returned,
+            _ => {}
+        }
+    }
+    if approved {
+        ReviewVerdict::Pass
+    } else {
+        ReviewVerdict::NotReady
+    }
+}
+
+fn arch_review_attempt(
+    repo: &Path,
+    attempt_id: &str,
+    session: &str,
+    home: &Path,
+) -> Result<Result<TerminalStatus, String>, String> {
+    let attempt_dir = locate_attempt(repo, attempt_id)?;
+    let _lock = CloseLock::acquire(&attempt_dir)?;
+    let manifest_path = attempt_dir.join(MANIFEST_FILE);
+    let mut manifest = load_manifest(&manifest_path)?;
+    let status = recorded_status(&manifest);
+    if status != TerminalStatus::ArchReviewRequired.as_str() {
+        return Ok(Err(status));
+    }
+    let outcome = (|| -> Result<TerminalStatus, String> {
+        let fields = (|| {
+            let record = read_open_record(&manifest, attempt_id)?;
+            let editor = manifest_text(&manifest, "sessionId")?;
+            let tree = manifest_object_id(&manifest, "closeTree")?;
+            let model = manifest_text(&manifest, "archReviewModel")?;
+            let effort = match manifest.get("archReviewEffort") {
+                Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                _ => {
+                    return Err(
+                        "manifest field archReviewEffort is missing or malformed".to_string()
+                    )
+                }
+            };
+            Ok::<_, String>((record, editor, tree, model, effort))
+        })();
+        let (record, editor, tree, model, effort) = match fields {
+            Ok(fields) => fields,
+            Err(reason) => {
+                eprintln!("gal quickfix-run: attempt manifest: {reason}");
+                return Ok(TerminalStatus::SessionInvalid);
+            }
+        };
+        let verified = match verify_session(repo, home, &record, attempt_id, session) {
+            Ok(verified) if verified.session_id != editor => verified,
+            Ok(_) => return Ok(TerminalStatus::SessionInvalid),
+            Err(SessionFailure::NotReady(reason)) => {
+                return Err(format!(
+                    "session evidence is not ready ({reason}); review remains required"
+                ))
+            }
+            Err(SessionFailure::Invalid(reason)) => {
+                eprintln!("gal quickfix-run: session verification: {reason}");
+                return Ok(TerminalStatus::SessionInvalid);
+            }
+        };
+        match verify_model_policy(&verified, &model, effort.as_deref()) {
+            Ok(_) => {}
+            Err(HostSessionError::ModelMismatch | HostSessionError::EffortMismatch) => {
+                return Ok(TerminalStatus::ModelTierMismatch)
+            }
+            Err(error) => {
+                eprintln!("gal quickfix-run: model evidence: {error}");
+                return Ok(TerminalStatus::SessionInvalid);
+            }
+        }
+        if git_text(repo, &["rev-parse", "HEAD"])? != record.head_at_open {
+            return Ok(TerminalStatus::HeadMoved);
+        }
+        if snapshot_tree(repo, &attempt_dir)? != tree {
+            return Ok(TerminalStatus::SnapshotChanged);
+        }
+        let verdict = review_verdict(&attempt_dir);
+        if verdict == ReviewVerdict::NotReady {
+            return Err(
+                "architect review receipt is not ready; review remains required".to_string(),
+            );
+        }
+        let observed = observed_model_policy(&verified);
+        manifest["archReviewSessionId"] = json!(verified.session_id);
+        manifest["archReviewObservedModel"] = json!(observed.as_ref().map(|value| &value.model));
+        manifest["archReviewObservedEffort"] =
+            json!(observed.as_ref().and_then(|value| value.effort.as_ref()));
+        manifest["archReviewReceipt"] = json!(format!(
+            "{PIPELINE_DIR}/{ATTEMPT_SCOPE}/{attempt_id}/arch-review.receipt.md"
+        ));
+        manifest["archReviewedAt"] = json!(format_utc(epoch_seconds_now()));
+        Ok(if verdict == ReviewVerdict::Pass {
+            TerminalStatus::Completed
+        } else {
+            TerminalStatus::ArchReviewFail
+        })
+    })()?;
+    manifest[TERMINAL_KEY] = json!(outcome.as_str());
+    let bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|error| format!("cannot encode manifest: {error}"))?;
+    write_atomically(&manifest_path, &bytes)?;
+    Ok(Ok(outcome))
+}
+
 fn commit_message(manifest: &Value) -> String {
     let commands: Vec<String> = manifest
         .get("failingCommands")
@@ -1082,6 +1295,14 @@ pub(crate) fn commit_attempt(repo: &Path, attempt_id: &str) -> Result<CommitOutc
         return Ok(CommitOutcome::Refused(LandRefusal::NotCompleted(status)));
     }
     if !receipt_passes(&attempt_dir) {
+        return Ok(CommitOutcome::Refused(LandRefusal::ReceiptNotPass));
+    }
+    if manifest
+        .get("touchedProtectedPaths")
+        .and_then(Value::as_array)
+        .is_some_and(|paths| !paths.is_empty())
+        && review_verdict(&attempt_dir) != ReviewVerdict::Pass
+    {
         return Ok(CommitOutcome::Refused(LandRefusal::ReceiptNotPass));
     }
     let head_at_open = manifest_object_id(&manifest, "headAtOpen")?;
@@ -1192,6 +1413,7 @@ pub(crate) fn merge_attempt(repo: &Path, attempt_id: &str) -> Result<MergeOutcom
 enum Request {
     Open { host: String },
     Close { attempt: String, session: String },
+    ArchReview { attempt: String, session: String },
     Commit { attempt: String },
     Merge { attempt: String },
 }
@@ -1214,14 +1436,19 @@ fn parse_attempt_flag(args: &[String], flag: &str) -> Result<String, String> {
     attempt.ok_or_else(|| format!("{flag} requires an attempt id"))
 }
 
-fn parse_close_arguments(args: &[String]) -> Result<(String, String), String> {
+fn parse_close_arguments(args: &[String], flag: &str) -> Result<(String, String), String> {
     let mut attempt: Option<String> = None;
     let mut session: Option<String> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--close" => {
-                attempt = Some(iter.next().ok_or("--close requires an attempt id")?.clone())
+            value if value == flag => {
+                attempt = Some(
+                    iter.next()
+                        .filter(|value| !value.starts_with("--"))
+                        .ok_or_else(|| format!("{flag} requires an attempt id"))?
+                        .clone(),
+                )
             }
             "--session" => {
                 session = Some(iter.next().ok_or("--session requires a reference")?.clone())
@@ -1230,7 +1457,7 @@ fn parse_close_arguments(args: &[String]) -> Result<(String, String), String> {
         }
     }
     Ok((
-        attempt.ok_or("--close requires an attempt id")?,
+        attempt.ok_or_else(|| format!("{flag} requires an attempt id"))?,
         session.ok_or("--session is required")?,
     ))
 }
@@ -1240,8 +1467,11 @@ fn parse_request(args: &[String]) -> Result<Request, String> {
         parse_attempt_flag(args, "--commit").map(|attempt| Request::Commit { attempt })
     } else if args.iter().any(|arg| arg == "--merge") {
         parse_attempt_flag(args, "--merge").map(|attempt| Request::Merge { attempt })
+    } else if args.iter().any(|arg| arg == "--arch-review") {
+        let (attempt, session) = parse_close_arguments(args, "--arch-review")?;
+        Ok(Request::ArchReview { attempt, session })
     } else if args.iter().any(|arg| arg == "--close") {
-        let (attempt, session) = parse_close_arguments(args)?;
+        let (attempt, session) = parse_close_arguments(args, "--close")?;
         Ok(Request::Close { attempt, session })
     } else {
         parse_open_arguments(args).map(|host| Request::Open { host })
@@ -1315,6 +1545,10 @@ pub(crate) fn cmd_quickfix_run(args: &[String]) -> ExitCode {
             match outcome {
                 Ok(CloseOutcome::Closed(closed)) => {
                     println!("QUICKFIX: {}", closed.status.as_str());
+                    if let Some(review) = &closed.arch_review {
+                        println!("ARCH_SPEC: {}", review.spec);
+                        println!("ARCH_MODEL: {}", review.model);
+                    }
                     for path in &closed.changed {
                         println!("CHANGED: {path}");
                     }
@@ -1329,6 +1563,31 @@ pub(crate) fn cmd_quickfix_run(args: &[String]) -> ExitCode {
                 }
                 Ok(CloseOutcome::AlreadyClosed) => {
                     println!("QUICKFIX: attempt-closed");
+                    ExitCode::Error
+                }
+                Err(error) => {
+                    eprintln!("gal quickfix-run: {error}");
+                    ExitCode::Error
+                }
+            }
+        }
+        Request::ArchReview { attempt, session } => {
+            let outcome = repository_root().and_then(|repo| {
+                let home = gal_foundation::paths::user_home()
+                    .ok_or_else(|| "cannot determine the user home".to_string())?;
+                arch_review_attempt(&repo, &attempt, &session, &home)
+            });
+            match outcome {
+                Ok(Ok(status)) => {
+                    println!("QUICKFIX: {}", status.as_str());
+                    if status == TerminalStatus::Completed {
+                        ExitCode::Success
+                    } else {
+                        ExitCode::Error
+                    }
+                }
+                Ok(Err(status)) => {
+                    println!("QUICKFIX: arch-review-not-required status={status}");
                     ExitCode::Error
                 }
                 Err(error) => {
@@ -1381,6 +1640,49 @@ pub(crate) fn cmd_quickfix_run(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn architect_receipt_verdict_normalizes_and_detects_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arch-review.receipt.md");
+        assert_eq!(review_verdict(dir.path()), ReviewVerdict::NotReady);
+        for (text, expected) in [
+            ("### Verdict: **APPROVE**", ReviewVerdict::Pass),
+            ("Verdict: APPROVE\nVerdict: APPROVE", ReviewVerdict::Pass),
+            ("Verdict: APPROVE\nVerdict: REVISE", ReviewVerdict::Returned),
+            ("Verdict: REJECT", ReviewVerdict::Returned),
+            ("verdict: approve", ReviewVerdict::NotReady),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(review_verdict(dir.path()), expected);
+        }
+    }
+
+    #[test]
+    fn architect_review_arguments_require_attempt_and_session() {
+        let args = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_request(&args(&[
+                "--arch-review",
+                "qf_1",
+                "--session",
+                "claude:agent"
+            ]))
+            .unwrap(),
+            Request::ArchReview {
+                attempt: "qf_1".into(),
+                session: "claude:agent".into()
+            }
+        );
+        assert!(
+            parse_request(&args(&["--arch-review", "--session", "claude:agent"]))
+                .unwrap_err()
+                .contains("attempt id")
+        );
+        assert!(parse_request(&args(&["--arch-review", "qf_1"]))
+            .unwrap_err()
+            .contains("--session"));
+    }
 
     #[test]
     fn fingerprint_ignores_command_order_and_tracks_head() {

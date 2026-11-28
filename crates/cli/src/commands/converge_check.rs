@@ -18,7 +18,7 @@
 //! convergence checks above otherwise all pass → `recovered-in-conversation`. An
 //! unterminated `started` marker, or any attempt log in the directory whose header
 //! is missing/malformed, fails the receipt closed — evidence gaps are never silently
-//! skipped. No new CLI flag: the directory is derived automatically from the prompt
+//! skipped. The directory is derived automatically from the prompt
 //! path, reusing `dispatch::resolve_log_dir_override` (the same derivation `gal
 //! pipeline` uses to scope dispatch logs).
 //!
@@ -50,11 +50,202 @@ const DISPATCH_PHASES_LEGACY: [&str; 3] = ["implement", "test", "audit"];
 /// converge gate, the finalize executor-log scan, and the handback dispatch
 /// check cannot disagree about which phases a task owes.
 pub(crate) fn dispatch_phases_for(
-    _prompt_path: &Path,
-    _prompt_text: &str,
-    _task: &str,
+    prompt_path: &Path,
+    prompt_text: &str,
+    task: &str,
 ) -> &'static [&'static str] {
+    let repo = prompt_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent);
+    if repo.is_some_and(|repo| {
+        matches!(
+            super::documentation_verification::verified_task(repo, prompt_path, prompt_text, task),
+            Some(Ok(_))
+        )
+    }) {
+        return &["implement", "audit"];
+    }
     &DISPATCH_PHASES_LEGACY
+}
+
+pub(crate) fn test_without_dispatch(
+    repo: &Path,
+    prompt: &Path,
+    text: &str,
+    task: &str,
+) -> CheckOutcome {
+    let result = super::documentation_verification::verified_task(repo, prompt, text, task)
+        .unwrap_or_else(|| {
+            let result = text
+                .split_once("## Test Results")
+                .map(|(_, after)| after.split("\n## ").next().unwrap_or_default())
+                .unwrap_or_default();
+            let heading = format!("### [{task}]");
+            let subsection = result
+                .lines()
+                .skip_while(|line| !line.starts_with(&heading))
+                .take_while(|line| !line.starts_with("### ") || line.starts_with(&heading))
+                .collect::<Vec<_>>()
+                .join("\n");
+            pipeline::task_spec::test_verdict(&subsection).map_err(|_| {
+                "TEST has no dispatch or verified documentation or interactive evidence".to_owned()
+            })?;
+            consumer_task_evidence(repo, prompt, text, task)
+                .map(|()| "interactive TEST verdict backed by engine run evidence".to_owned())
+                .map_err(|reason| consumer_not_run_summary(&reason))
+        });
+    CheckOutcome {
+        name: "phase-test".into(),
+        command: None,
+        state: if result.is_ok() {
+            CheckState::Pass
+        } else {
+            CheckState::Fail
+        },
+        summary: result.unwrap_or_else(|error| error),
+    }
+}
+
+pub(crate) fn task_test_evidence(
+    repo: &Path,
+    prompt: &Path,
+    text: &str,
+    task: &str,
+) -> CheckOutcome {
+    match super::implementation_recovery::read_recovery(repo, prompt, text, task) {
+        Ok(Some(_)) => {
+            return render_phase_outcome(
+                "test",
+                &[],
+                PhaseVerdict::Outcome(PhaseOutcome::DispatchOffload),
+            )
+        }
+        Err(error) => return render_phase_outcome("test", &[], PhaseVerdict::FailClosed(error)),
+        Ok(None) => {}
+    }
+    if super::documentation_verification::verified_task(repo, prompt, text, task).is_some() {
+        return test_without_dispatch(repo, prompt, text, task);
+    }
+    let Some(dir) = resolve_log_dir_override(repo, Some(prompt), Some(task))
+        .ok()
+        .flatten()
+    else {
+        return CheckOutcome {
+            name: "phase-test".into(),
+            command: None,
+            state: CheckState::Fail,
+            summary: "TEST evidence directory unavailable".into(),
+        };
+    };
+    let mut scan = scan_plan_log_dir(&dir, task);
+    bind_v2_attempts(
+        &mut scan,
+        prompt,
+        text,
+        task,
+        task_final_commit(text, task).as_deref(),
+    );
+    if scan.directory_unreadable.is_some() || !scan.malformed_files.is_empty() {
+        return CheckOutcome {
+            name: "phase-test".into(),
+            command: None,
+            state: CheckState::Fail,
+            summary: "TEST evidence directory is unreadable or malformed".into(),
+        };
+    }
+    match scan
+        .attempts_by_phase
+        .get("test")
+        .filter(|attempts| !attempts.is_empty())
+    {
+        Some(attempts) => consumer_gate_test_row(
+            phase_check_outcome("test", attempts, false, false),
+            repo,
+            prompt,
+            text,
+            task,
+        ),
+        None => test_without_dispatch(repo, prompt, text, task),
+    }
+}
+
+/// The commit whose tree decides the TEST evidence of a task: the commit note of its checked
+/// bullet, or the `Task Final Commit` of the `Status` section while the task is still open.
+pub(super) fn consumer_final_commit(text: &str, task: &str) -> Option<String> {
+    task_final_commit(text, task).or_else(|| {
+        text.lines()
+            .skip_while(|line| line.trim_end() != "## Status")
+            .skip(1)
+            .take_while(|line| !line.starts_with("## "))
+            .find_map(|line| line.trim().strip_prefix("Task Final Commit:"))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// The engine evidence requirement that every consumer of a TEST result shares. A task with an
+/// accepted documentation verification record is exempt. Every other task needs the task-level
+/// evidence query to pass on the tree of its Task Final Commit. The error is the query reason.
+pub(super) fn consumer_task_evidence(
+    repo: &Path,
+    prompt: &Path,
+    text: &str,
+    task: &str,
+) -> Result<(), String> {
+    if matches!(
+        super::documentation_verification::verified_task(repo, prompt, text, task),
+        Some(Ok(_))
+    ) {
+        return Ok(());
+    }
+    let resolved = consumer_final_commit(text, task).and_then(|recorded| {
+        super::test_engine_build::ebuild_git(
+            repo,
+            None,
+            &["rev-parse", "--verify", &format!("{recorded}^{{commit}}")],
+        )
+        .ok()
+    });
+    super::test_evidence_query::query_task_evidence(
+        &super::test_evidence_query::TaskQueryRequest {
+            root: repo,
+            prompt,
+            task,
+            commit: resolved.as_deref().unwrap_or_default(),
+        },
+    )
+    .map_err(|miss| miss.task_miss_reason_text())?;
+    // A TEST result belongs to the Task Final Commit, so a pass without one is never accepted.
+    resolved
+        .map(|_| ())
+        .ok_or_else(|| "the Task Final Commit is missing or is not a commit".to_owned())
+}
+
+/// The wording that every consumer prints for a TEST result without engine evidence.
+pub(super) fn consumer_not_run_summary(reason: &str) -> String {
+    format!("TEST is NotRun: the task-level evidence query did not pass: {reason}")
+}
+
+/// Adds the engine evidence requirement to a `phase-test` row that the attempt logs passed.
+fn consumer_gate_test_row(
+    row: CheckOutcome,
+    repo: &Path,
+    prompt: &Path,
+    text: &str,
+    task: &str,
+) -> CheckOutcome {
+    if row.state != CheckState::Pass {
+        return row;
+    }
+    match consumer_task_evidence(repo, prompt, text, task) {
+        Ok(()) => row,
+        Err(reason) => CheckOutcome {
+            state: CheckState::Fail,
+            summary: format!("{}; {}", row.summary, consumer_not_run_summary(&reason)),
+            ..row
+        },
+    }
 }
 
 /// The three outcome literals a passing per-phase check may record. These are
@@ -88,7 +279,7 @@ impl PhaseOutcome {
 /// model-controlled field.
 #[derive(Debug, Clone)]
 pub(crate) struct AttemptEvidence {
-    file_name: String,
+    pub(super) file_name: String,
     terminal_state: String,
     timestamp_start: String,
     evidence_contract: String,
@@ -702,6 +893,25 @@ pub(crate) fn classify_phase(
     }
 }
 
+pub(super) fn recovered_verification_verdict(
+    phase: &str,
+    attempts: &[AttemptEvidence],
+) -> PhaseVerdict {
+    match classify_phase(attempts, false, false) {
+        PhaseVerdict::Outcome(PhaseOutcome::DispatchOffload)
+            if attempts
+                .last()
+                .is_some_and(|attempt| attempt.terminal_state == "completed") =>
+        {
+            PhaseVerdict::Outcome(PhaseOutcome::DispatchOffload)
+        }
+        PhaseVerdict::FailClosed(error) => PhaseVerdict::FailClosed(error),
+        _ => PhaseVerdict::FailClosed(format!(
+            "recovered implementation requires independent {phase} evidence"
+        )),
+    }
+}
+
 /// Return whether a current implement attempt belongs to the narrowly scoped
 /// evidence-only lane that may report `no-writeback`.
 ///
@@ -857,7 +1067,7 @@ fn has_legacy_no_writeback_evidence(
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
-fn is_provider_session(value: &str) -> bool {
+pub(super) fn is_provider_session(value: &str) -> bool {
     let value = value.trim();
     !value.is_empty()
         && !matches!(
@@ -875,13 +1085,25 @@ fn phase_check_outcome(
     convergence_passed: bool,
     accept_no_writeback: bool,
 ) -> CheckOutcome {
+    render_phase_outcome(
+        phase,
+        attempts,
+        classify_phase(attempts, convergence_passed, accept_no_writeback),
+    )
+}
+
+fn render_phase_outcome(
+    phase: &str,
+    attempts: &[AttemptEvidence],
+    verdict: PhaseVerdict,
+) -> CheckOutcome {
     let name = format!("phase-{phase}");
     let attempt_count = attempts.len();
     let latest_detail = attempts
         .last()
         .map(|a| format!(", latest: {} @ {}", a.terminal_state, a.timestamp_start))
         .unwrap_or_default();
-    match classify_phase(attempts, convergence_passed, accept_no_writeback) {
+    match verdict {
         PhaseVerdict::Outcome(outcome) => CheckOutcome {
             name,
             command: None,
@@ -950,6 +1172,7 @@ struct Args {
     prompt: PathBuf,
     task: String,
     receipt: PathBuf,
+    recovery: Option<(bool, PathBuf)>,
 }
 
 fn default_receipt_path(prompt: &Path, task: &str) -> Result<PathBuf, String> {
@@ -965,6 +1188,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut prompt: Option<PathBuf> = None;
     let mut task: Option<String> = None;
     let mut receipt: Option<PathBuf> = None;
+    let mut recovery = None;
+    let mut authorization = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -974,7 +1199,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--receipt" => {
                 let v = it.next().ok_or("--receipt requires a path")?;
+                super::dispatch::reject_tracked_receipt_path(
+                    v,
+                    &std::env::current_dir().map_err(|e| e.to_string())?,
+                )?;
                 receipt = Some(PathBuf::from(v));
+            }
+            "--recover-implementation" if recovery.is_none() => recovery = Some(false),
+            "--prepare-implementation-recovery" if recovery.is_none() => recovery = Some(true),
+            "--authorization" if authorization.is_none() => {
+                authorization = Some(PathBuf::from(
+                    it.next().ok_or("--authorization requires a path")?,
+                ));
             }
             s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
             s => {
@@ -988,6 +1224,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     }
     let task = task.ok_or("--task <id> is required")?;
     let prompt = prompt.ok_or("pipeline-converge-check requires a <prompt> path")?;
+    if recovery.is_some() != authorization.is_some() || (recovery.is_some() && receipt.is_some()) {
+        return Err(
+            "recovery actions require --authorization and use their own receipt paths".into(),
+        );
+    }
     let receipt = match receipt {
         Some(path) => path,
         None => default_receipt_path(&prompt, &task)?,
@@ -996,6 +1237,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         prompt,
         task,
         receipt,
+        recovery: recovery.zip(authorization),
     })
 }
 
@@ -1186,6 +1428,29 @@ pub(crate) fn cmd_pipeline_converge_check(args: &[String]) -> ExitCode {
     };
 
     let repo_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if let Some((prepare, authorization)) = &parsed.recovery {
+        return match super::implementation_recovery::recover(
+            &repo_root,
+            &parsed.prompt,
+            &parsed.task,
+            authorization,
+            *prepare,
+        ) {
+            Ok(receipt) => {
+                let action = if *prepare {
+                    "Prepared implementation recovery"
+                } else {
+                    "Recovered implementation"
+                };
+                println!("{action}: {}", receipt.display());
+                ExitCode::Success
+            }
+            Err(error) => {
+                eprintln!("gal pipeline-converge-check: implementation recovery refused: {error}");
+                ExitCode::Error
+            }
+        };
+    }
     let prompt_rel = parsed
         .prompt
         .strip_prefix(&repo_root)
@@ -1237,14 +1502,22 @@ pub(crate) fn cmd_pipeline_converge_check(args: &[String]) -> ExitCode {
     ) {
         Ok(Some(log_dir)) => {
             let mut scan = scan_plan_log_dir(&log_dir, &parsed.task);
-            let final_commit = task_final_commit(&prompt_text, &parsed.task);
-            bind_v2_attempts(
-                &mut scan,
+            let recovery = super::implementation_recovery::read_recovery(
+                &repo_root,
                 &parsed.prompt,
                 &prompt_text,
                 &parsed.task,
-                final_commit.as_deref(),
             );
+            if !matches!(&recovery, Ok(Some(_))) {
+                let final_commit = task_final_commit(&prompt_text, &parsed.task);
+                bind_v2_attempts(
+                    &mut scan,
+                    &parsed.prompt,
+                    &prompt_text,
+                    &parsed.task,
+                    final_commit.as_deref(),
+                );
+            }
             if let Some(reason) = &scan.directory_unreadable {
                 checks.push(CheckOutcome {
                     name: "attempt-log-directory".to_string(),
@@ -1256,6 +1529,11 @@ pub(crate) fn cmd_pipeline_converge_check(args: &[String]) -> ExitCode {
                 });
             }
             checks.push(attempt_log_integrity_check(&scan.malformed_files));
+            checks.extend(super::documentation_verification::terminal_checks(
+                &repo_root,
+                &parsed.prompt,
+                &prompt_text,
+            ));
             for phase in dispatch_phases_for(&parsed.prompt, &prompt_text, &parsed.task) {
                 let phase = *phase;
                 let attempts = scan
@@ -1263,6 +1541,44 @@ pub(crate) fn cmd_pipeline_converge_check(args: &[String]) -> ExitCode {
                     .get(phase)
                     .map(|v| v.as_slice())
                     .unwrap_or(&[]);
+                if phase == "implement" {
+                    match &recovery {
+                        Ok(Some(_)) => {
+                            checks.push(render_phase_outcome(
+                                phase,
+                                attempts,
+                                PhaseVerdict::Outcome(PhaseOutcome::RecoveredInConversation),
+                            ));
+                            continue;
+                        }
+                        Err(error) => {
+                            checks.push(render_phase_outcome(
+                                phase,
+                                attempts,
+                                PhaseVerdict::FailClosed(error.clone()),
+                            ));
+                            continue;
+                        }
+                        Ok(None) => {}
+                    }
+                }
+                if phase == "test" && attempts.is_empty() {
+                    checks.push(test_without_dispatch(
+                        &repo_root,
+                        &parsed.prompt,
+                        &prompt_text,
+                        &parsed.task,
+                    ));
+                    continue;
+                }
+                if matches!(phase, "test" | "audit") && matches!(&recovery, Ok(Some(_))) {
+                    checks.push(render_phase_outcome(
+                        phase,
+                        attempts,
+                        recovered_verification_verdict(phase, attempts),
+                    ));
+                    continue;
+                }
                 let accept_no_writeback =
                     accepts_current_no_writeback(&parsed.prompt, &prompt_text, &parsed.task, phase)
                         && attempts.last().is_some_and(|attempt| {
@@ -1275,12 +1591,19 @@ pub(crate) fn cmd_pipeline_converge_check(args: &[String]) -> ExitCode {
                                         attempt,
                                     ))
                         });
-                checks.push(phase_check_outcome(
-                    phase,
-                    attempts,
-                    convergence_passed,
-                    accept_no_writeback,
-                ));
+                let row =
+                    phase_check_outcome(phase, attempts, convergence_passed, accept_no_writeback);
+                checks.push(if phase == "test" {
+                    consumer_gate_test_row(
+                        row,
+                        &repo_root,
+                        &parsed.prompt,
+                        &prompt_text,
+                        &parsed.task,
+                    )
+                } else {
+                    row
+                });
             }
         }
         Err(error) => {
@@ -1325,6 +1648,9 @@ pub(crate) fn cmd_pipeline_converge_check(args: &[String]) -> ExitCode {
         "task",
         &parsed.receipt,
         &content,
+        super::dispatch::resolve_scope(&parsed.prompt)
+            .ok()
+            .as_deref(),
         || {
             if let Some(parent) = parsed.receipt.parent() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
@@ -1380,6 +1706,22 @@ fn render_receipt(receipt: &Receipt, task: &str, identity: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate_scope_uses_resolved_target() {
+        let captured =
+            crate::commands::report_capture::probe_gate_scope("closed", |scope, receipt| {
+                super::cmd_pipeline_converge_check(&[
+                    "pipeline-converge-check".into(),
+                    format!(".dev/plans/{scope}.prompt.md"),
+                    "--task".into(),
+                    format!("T-{:02}", 1),
+                    "--receipt".into(),
+                    receipt.into(),
+                ]);
+            });
+        assert_eq!(captured, [false, true]);
+    }
+
     use super::*;
 
     #[test]
@@ -1422,6 +1764,133 @@ mod tests {
             evidence_incomplete: parsed.evidence_incomplete,
             headers: parsed.headers,
         }
+    }
+
+    /// Runs in a child of this test binary whose working directory is a fixture
+    /// repository, because the dispatch reads the branch and the abbreviated
+    /// head from its working directory.
+    #[test]
+    fn canonical_execution_converge_digest_matches_the_dispatched_spec() {
+        const CHILD: &str = "GAL_CONVERGE_PARITY_CHILD";
+        let task = format!("T-{:02}", 1);
+        let git = |root: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "commit.gpgsign=false", "-c", "core.abbrev=7"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        if std::env::var_os(CHILD).is_none() {
+            let repo = TempDir::new().unwrap();
+            let root = repo.path();
+            git(root, &["init", "-q", "-b", "main"]);
+            git(root, &["config", "core.abbrev", "7"]);
+            fs::create_dir_all(root.join(".dev/plans")).unwrap();
+            fs::write(
+                root.join(".dev/plans/parity.prompt.md"),
+                format!(
+                    "## Tasks\n\n- [ ] {task} — Parity.\n  - **Files**: `product.txt`\n  - **Change**: Mentions `src/narrative.rs`.\n"
+                ),
+            )
+            .unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-q", "-m", "fixture"]);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(root)
+                .env(CHILD, "1")
+                .args([
+                    "commands::converge_check::tests::canonical_execution_converge_digest_matches_the_dispatched_spec",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let root = std::env::current_dir().unwrap();
+        let prompt = root.join(".dev/plans/parity.prompt.md");
+        let dispatched = crate::commands::dispatch::build_spec_from_prompt(
+            &prompt,
+            &root,
+            "implement",
+            "parity-attempt",
+            Some(&task),
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+        .0;
+        let generated = dispatched
+            .lines()
+            .find_map(|line| line.strip_prefix("Generated: "))
+            .unwrap();
+        let commit = git(&root, &["rev-parse", "HEAD"]);
+        let attempt_for = |spec: &str| {
+            let digest = format!(
+                "{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(spec.as_bytes())
+            );
+            let parsed = parse_log_header(&format!(
+                "GAL-DISPATCH-LOG v1\ntask_id: {task}\nphase: implement\ntimestamp_start: {generated}\nterminal_state: completed\ncommit: {commit}\nspec_sha256: {digest}\n---STDOUT---\n"
+            ))
+            .unwrap();
+            AttemptEvidence {
+                file_name: "in-memory.log".into(),
+                terminal_state: parsed.terminal_state,
+                timestamp_start: parsed.timestamp_start,
+                evidence_contract: "v2".into(),
+                evidence_incomplete: false,
+                headers: parsed.headers,
+            }
+        };
+        let matches = |attempt: &AttemptEvidence| {
+            spec_digest_matches(
+                &attempt.headers,
+                &prompt,
+                &task,
+                "implement",
+                attempt,
+                Some(&root),
+            )
+        };
+
+        assert!(!dispatched.contains("- `src/narrative.rs`"), "{dispatched}");
+        assert!(matches(&attempt_for(&dispatched)), "{dispatched}");
+
+        // The generic assembly widens through the task block. The rebuild must
+        // not reproduce its digest.
+        let widened =
+            pipeline::task_spec::assemble_task_spec(&pipeline::task_spec::TaskSpecInput {
+                task_scope: &task,
+                phase: "implement",
+                prompt_path: ".dev/plans/parity.prompt.md",
+                prompt_body: &fs::read_to_string(&prompt).unwrap(),
+                generated,
+                git_branch: "main",
+                git_head: &commit[..7],
+                convention_hints: None,
+                receipt_path: Some(&format!(
+                    ".dev/pipeline/parity/{task}/{task}-implement.receipt.md"
+                )),
+                agent_contract_body: None,
+                fix_mode: false,
+            })
+            .unwrap()
+            .markdown;
+        assert!(widened.contains("- `src/narrative.rs`"), "{widened}");
+        assert!(!matches(&attempt_for(&widened)));
     }
 
     #[test]
@@ -2219,5 +2688,215 @@ mod tests {
         let attempts = scan.attempts_by_phase.get("implement").unwrap();
         let outcome = phase_check_outcome("implement", attempts, true, false);
         assert_eq!(outcome.state, CheckState::Fail);
+    }
+
+    struct ConsumerUnitRepo {
+        _dir: TempDir,
+        root: PathBuf,
+        prompt: PathBuf,
+        task: String,
+        commit: String,
+    }
+
+    fn consumer_unit_git(root: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// A repo with one commit and a prompt whose checked task records that commit and reports a
+    /// passing TEST verdict. It has no engine run record yet.
+    fn consumer_unit_repo() -> ConsumerUnitRepo {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        consumer_unit_git(&root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), ".dev/\n").unwrap();
+        fs::write(root.join("data.txt"), "one\n").unwrap();
+        consumer_unit_git(&root, &["add", "-A"]);
+        consumer_unit_git(&root, &["commit", "-q", "-m", "base"]);
+        let commit = consumer_unit_git(&root, &["rev-parse", "HEAD"]);
+        let task = format!("T-{:02}", 1);
+        let prompt = root.join(".dev/plans/consumer.prompt.md");
+        fs::create_dir_all(prompt.parent().unwrap()).unwrap();
+        let text = format!(
+            "## Tasks\n\n- [x] {task} — consumer *({commit})*\n\n## Test Results\n\n### [{task}]\n\nVerdict: PASS\n"
+        );
+        fs::write(&prompt, text).unwrap();
+        ConsumerUnitRepo {
+            _dir: dir,
+            root,
+            prompt,
+            task,
+            commit,
+        }
+    }
+
+    /// Publishes one unit bound to the whole tree of the commit and writes the run record that
+    /// holds it, with the pointer to the record.
+    fn consumer_unit_engine_record(repo: &ConsumerUnitRepo) {
+        use crate::commands::test_evidence::{
+            evidence_environment, evidence_identity, EvidenceInput, SCAN_RULE_VERSION,
+        };
+        use crate::commands::test_evidence_index::{index_dir, index_write, Origin};
+        let tree = consumer_unit_git(&repo.root, &["rev-parse", "HEAD^{tree}"]);
+        let toolchain = crate::commands::finalize_scope::read_toolchain_identity(&repo.root)
+            .unwrap()
+            .digest;
+        let mut inputs = vec![EvidenceInput {
+            kind: "whole-tree".to_owned(),
+            path: String::new(),
+            oid: tree.clone(),
+        }];
+        for (name, value) in evidence_environment(std::env::vars()) {
+            inputs.push(EvidenceInput {
+                kind: "env".to_owned(),
+                path: name,
+                oid: format!("set:{value}"),
+            });
+        }
+        let key = "cd34".repeat(16);
+        let listed: Vec<_> = inputs
+            .iter()
+            .map(|input| {
+                serde_json::json!({"kind": input.kind, "path": input.path, "oid": input.oid})
+            })
+            .collect();
+        let evidence = serde_json::json!({
+            "identity": evidence_identity(&key, &inputs, None),
+            "unit_key": {"package": "consumer"},
+            "unit_key_digest": key,
+            "inputs": listed,
+            "exclusions": [],
+            "input_coverage": "established",
+            "commit_bound": false,
+            "scan_rule_version": SCAN_RULE_VERSION,
+            "tested_commit": repo.commit,
+            "tested_tree": tree,
+            "build_id": "build-one",
+            "binary_hash": "binary-one",
+            "toolchain_identity": toolchain,
+        });
+        let origin_record = repo.root.join("origin.json");
+        let origin = Origin {
+            run_record: &origin_record,
+            unit_id: "u-1",
+            record_time: "2026-01-01T00:00:00.000Z",
+            stdout: "",
+            stderr: "",
+        };
+        index_write(
+            &index_dir(&repo.root).unwrap(),
+            &evidence,
+            "passed",
+            &origin,
+        )
+        .unwrap();
+        let text = fs::read_to_string(&repo.prompt).unwrap();
+        let contract = pipeline::task_spec::immutable_task_digest(&text);
+        let directory = repo.root.join(".dev/pipeline/consumer").join(&repo.task);
+        fs::create_dir_all(&directory).unwrap();
+        let record = directory.join("engine-run.json");
+        let units =
+            serde_json::json!([{"unit_id": "u-1", "status": "passed", "evidence": evidence}]);
+        fs::write(
+            &record,
+            serde_json::json!({"contract_digest": contract, "issues": [], "units": units})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            directory.join("test-run.current.json"),
+            serde_json::json!({"run": record}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn consumer_unit_attempt(repo: &ConsumerUnitRepo) {
+        let task = &repo.task;
+        let directory = repo.root.join(".dev/pipeline/consumer").join(task);
+        fs::create_dir_all(&directory).unwrap();
+        let name = format!("0000000001-000000001-000001-{task}-test-agy.log");
+        let log = format!(
+            "GAL-DISPATCH-LOG v1\ntimestamp_start: 2026-01-01T00:00:00Z\nphase: test\ntask_id: {task}\nterminal_state: completed\n---STDOUT---\n"
+        );
+        fs::write(directory.join(name), log).unwrap();
+    }
+
+    /// The `phase-test` rows of the path without a TEST attempt and of the entry that reads the
+    /// attempt logs.
+    fn consumer_unit_rows(repo: &ConsumerUnitRepo, text: &str) -> [CheckOutcome; 2] {
+        [
+            test_without_dispatch(&repo.root, &repo.prompt, text, &repo.task),
+            task_test_evidence(&repo.root, &repo.prompt, text, &repo.task),
+        ]
+    }
+
+    #[test]
+    fn evidence_consumer_verdict_text_without_an_attempt_or_record_fails() {
+        let repo = consumer_unit_repo();
+        let text = fs::read_to_string(&repo.prompt).unwrap();
+        for row in consumer_unit_rows(&repo, &text) {
+            assert_eq!(row.state, CheckState::Fail, "{}", row.summary);
+            assert!(row.summary.contains("NotRun"), "{}", row.summary);
+            assert!(row.summary.contains("no-run-record"), "{}", row.summary);
+        }
+    }
+
+    #[test]
+    fn evidence_consumer_completed_attempt_without_a_record_fails() {
+        let repo = consumer_unit_repo();
+        consumer_unit_attempt(&repo);
+        let text = fs::read_to_string(&repo.prompt).unwrap();
+        let row = task_test_evidence(&repo.root, &repo.prompt, &text, &repo.task);
+        assert_eq!(row.state, CheckState::Fail, "{}", row.summary);
+        assert!(row.summary.contains("dispatch-offload"), "{}", row.summary);
+        assert!(row.summary.contains("no-run-record"), "{}", row.summary);
+    }
+
+    #[test]
+    fn evidence_consumer_record_with_a_passing_query_passes_without_an_attempt() {
+        let repo = consumer_unit_repo();
+        consumer_unit_engine_record(&repo);
+        let text = fs::read_to_string(&repo.prompt).unwrap();
+        for row in consumer_unit_rows(&repo, &text) {
+            assert_eq!(row.state, CheckState::Pass, "{}", row.summary);
+        }
+    }
+
+    #[test]
+    fn evidence_consumer_record_with_a_passing_query_passes_with_an_attempt() {
+        let repo = consumer_unit_repo();
+        consumer_unit_engine_record(&repo);
+        consumer_unit_attempt(&repo);
+        let text = fs::read_to_string(&repo.prompt).unwrap();
+        let row = task_test_evidence(&repo.root, &repo.prompt, &text, &repo.task);
+        assert_eq!(row.state, CheckState::Pass, "{}", row.summary);
+        assert!(row.summary.contains("dispatch-offload"), "{}", row.summary);
+    }
+
+    #[test]
+    fn evidence_consumer_later_input_change_keeps_the_earlier_task_passing() {
+        let repo = consumer_unit_repo();
+        consumer_unit_engine_record(&repo);
+        fs::write(repo.root.join("data.txt"), "two\n").unwrap();
+        consumer_unit_git(&repo.root, &["commit", "-q", "-a", "-m", "later task"]);
+        let later = consumer_unit_git(&repo.root, &["rev-parse", "HEAD"]);
+        let recorded = fs::read_to_string(&repo.prompt).unwrap();
+        let text = format!("{recorded}\n## Status\n\nTask Final Commit: {later}\n");
+        for row in consumer_unit_rows(&repo, &text) {
+            assert_eq!(row.state, CheckState::Pass, "{}", row.summary);
+        }
+        // Without the commit note the later tree decides and misses, so the note decided above.
+        let open = text.replace("- [x]", "- [ ]");
+        let reason =
+            consumer_task_evidence(&repo.root, &repo.prompt, &open, &repo.task).unwrap_err();
+        assert!(reason.starts_with("unit-miss"), "{reason}");
     }
 }

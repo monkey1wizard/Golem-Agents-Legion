@@ -1,9 +1,11 @@
 //! Guarded Codex pipeline entry and preflight latch.
 
+use dispatch::dispatch::{TerminalState, WorktreeObservation, WorktreeObservationStatus};
 use gal_engine::ExitCode;
 use pipeline::coordinator::{
     AttemptOwnership, CheckpointKind, CheckpointReceipt, ContinuationProfile, CoordinatorState,
-    ExecutionBinding, NextAction, OwnerObservation, ResumeHostSubagent,
+    ExecutionBinding, NextAction, OperationRecoveryFacts, OperationRecoveryRequest,
+    OwnerObservation, RecoveryOperationKind, ResumeHostSubagent,
 };
 use pipeline::task_spec::{
     audit_verdict, test_verdict, PIPELINE_CRITERION_RESULT_KEYS, PIPELINE_EVIDENCE_KEYS,
@@ -26,18 +28,22 @@ pub(crate) enum ContinuationAction {
     SubmitCheckpointReceipt,
     Resume,
     ResumeHost,
+    RecoverOperation,
 }
 
 /// Reuse the guarded-entry parser to identify only a new Entry action.
 pub(crate) fn fresh_entry_prompt(args: &[String]) -> Option<PathBuf> {
     let parsed = parse(args).ok()?;
-    (parsed.action == ContinuationAction::Entry
+    is_fresh_entry(&parsed).then_some(parsed.prompt)
+}
+
+fn is_fresh_entry(parsed: &EntryArgs) -> bool {
+    parsed.action == ContinuationAction::Entry
         && !parsed.phase_supplied
         && parsed.task.is_none()
         && super::dispatch::resolve_pipeline_input(&parsed.prompt)
             == super::dispatch::PipelineInput::Prompt
-        && !super::pipeline_preflight::preflight_pin_exists(&parsed.prompt))
-    .then_some(parsed.prompt)
+        && !super::pipeline_preflight::preflight_pin_exists(&parsed.prompt)
 }
 
 /// Hold entry custody while checking durable coordinator state and recovering
@@ -115,6 +121,12 @@ pub(crate) fn recover_entry_worktree(prompt: &Path, worktree: &Path) -> Result<b
     }
     let scope = safe_scope(&prompt)?;
     let root = worktree.join(".dev/pipeline").join(scope);
+    let _custody = OperationCustody::acquire(
+        &worktree,
+        root.file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid scope")?,
+    )?;
     let journal = root.join("projection-journal.json");
     if root.exists() && journal.exists() {
         return Err("pending projection journal exists; refusing worktree recovery".into());
@@ -147,25 +159,267 @@ pub(crate) fn recover_entry_worktree(prompt: &Path, worktree: &Path) -> Result<b
     result
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+struct RecoveryBinding {
+    request: OperationRecoveryRequest,
+    recovery_evidence: PathBuf,
+}
+
+fn ensure_successor_attempt_unused(operation_dir: &Path, attempt: &str) -> Result<(), String> {
+    match fs::symlink_metadata(operation_dir.join(attempt)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err("recovery successor attempt already exists".into()),
+        Err(error) => Err(format!("recovery successor attempt unavailable: {error}")),
+    }
+}
+
+#[derive(Debug, Clone)]
 struct EntryArgs {
     prompt: PathBuf,
     phase: String,
     task: Option<String>,
     action: ContinuationAction,
     host_resume: Option<ResumeHostSubagent>,
+    recovery: Option<RecoveryBinding>,
     phase_supplied: bool,
     route_binding: Option<dispatch::cli::RoutedRouteBinding>,
+}
+
+fn recovery_path(root: &Path, value: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let path = Path::new(value);
+    if value.is_empty()
+        || value
+            .split(['/', '\\'])
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        || !path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(format!(
+            "recovery path must be repo-relative without parent segments: {value}"
+        ));
+    }
+    let mut component_path = root.to_path_buf();
+    for component in path.components() {
+        component_path.push(component.as_os_str());
+        let metadata = fs::symlink_metadata(&component_path)
+            .map_err(|e| format!("recovery path unavailable {value}: {e}"))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("recovery path contains a symbolic link: {value}"));
+        }
+    }
+    let resolved = fs::canonicalize(root.join(path))
+        .map_err(|e| format!("recovery path unavailable {value}: {e}"))?;
+    if !resolved.starts_with(root) {
+        return Err(format!("recovery path resolves outside worktree: {value}"));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn read_recovery_investigation(
+    prompt: &Path,
+    evidence: &str,
+    attempt: &str,
+    phase: &str,
+    task: Option<&str>,
+) -> Result<RecoveryBinding, String> {
+    let root = super::pipeline_execution::current_worktree_root()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("worktree unavailable: {e}"))?;
+    read_recovery_investigation_in(&root, prompt, evidence, attempt, phase, task)
+}
+
+fn read_recovery_investigation_in(
+    root: &Path,
+    prompt: &Path,
+    evidence: &str,
+    attempt: &str,
+    phase: &str,
+    task: Option<&str>,
+) -> Result<RecoveryBinding, String> {
+    let scope = safe_scope(prompt)?;
+    let state_path = root
+        .join(".dev/pipeline")
+        .join(&scope)
+        .join("coordinator.json");
+    let state: CoordinatorState = read_bounded(&state_path)
+        .map_err(|e| format!("recovery coordinator unavailable: {e}"))
+        .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))?;
+    // The guarded fix runs under the coordinator phase `fix`. Its recovery
+    // request names the dispatch phase `implement`.
+    let phase_matches = state.phase == phase || (phase == "implement" && state.phase == "fix");
+    if state.plan_scope != scope || !phase_matches || task.is_some_and(|t| t != state.task_id) {
+        return Err("recovery request binding mismatch".into());
+    }
+    let component = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if ![scope.as_str(), state.task_id.as_str(), attempt]
+        .iter()
+        .all(|s| component(s))
+    {
+        return Err("invalid recovery path component".into());
+    }
+    let expected = PathBuf::from(".dev/pipeline")
+        .join(&scope)
+        .join(&state.task_id)
+        .join("recovery")
+        .join(format!("{attempt}.json"));
+    if evidence.replace('\\', "/") != expected.to_string_lossy().replace('\\', "/") {
+        return Err("investigation path does not match request".into());
+    }
+    let evidence_path = recovery_path(root, evidence)?;
+    let bytes = fs::read(root.join(&evidence_path))
+        .map_err(|e| format!("investigation unavailable: {e}"))?;
+    if bytes.len() as u64 > MAX_RECORD {
+        return Err("investigation exceeds size limit".into());
+    }
+    let value = super::dispatch::operation_parse_json(&bytes)
+        .map_err(|e| format!("invalid investigation: {e}"))?;
+    super::dispatch::operation_fields(
+        &value,
+        &[
+            "schema_version",
+            "record_kind",
+            "predecessor_attempt_id",
+            "expected_revision",
+            "operation_key",
+            "binding_digest",
+            "reason",
+            "refs",
+        ],
+    )?;
+    if value["schema_version"].as_u64() != Some(1) || value["record_kind"] != "investigation_v1" {
+        return Err("invalid investigation schema version".into());
+    }
+    if value["reason"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        return Err("investigation reason is empty".into());
+    }
+    let refs = value["refs"]
+        .as_array()
+        .filter(|refs| !refs.is_empty())
+        .ok_or("invalid runtime evidence refs")?;
+    if value["predecessor_attempt_id"].as_str() != Some(attempt) {
+        return Err("recovery predecessor mismatch".into());
+    }
+    let key = value["operation_key"]
+        .as_str()
+        .filter(|s| component(s))
+        .ok_or("invalid operation key")?;
+    let expected_revision = value["expected_revision"]
+        .as_u64()
+        .ok_or("invalid revision")?;
+    let binding_digest = value["binding_digest"]
+        .as_str()
+        .ok_or("invalid binding digest")?;
+    let runtime = PathBuf::from(".dev/pipeline")
+        .join(&scope)
+        .join(&state.task_id)
+        .join("operations")
+        .join(key)
+        .join(attempt);
+    for item in refs {
+        super::dispatch::operation_fields(item, &["kind", "path", "sha256"])?;
+        let name = match item["kind"].as_str() {
+            Some("claim") => "claim.json",
+            Some("started") => "started.json",
+            Some("result") => "result.json",
+            Some("terminal") => "terminal.json",
+            Some("stdout") => "stdout.out",
+            Some("stderr") => "stderr.out",
+            _ => return Err("invalid runtime evidence kind".into()),
+        };
+        let path = item["path"]
+            .as_str()
+            .ok_or("invalid runtime evidence path")?;
+        let hash = item["sha256"]
+            .as_str()
+            .filter(|s| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .ok_or("invalid runtime evidence sha256")?;
+        let parsed = recovery_path(root, path)?;
+        if path.replace('\\', "/") != runtime.join(name).to_string_lossy().replace('\\', "/")
+            || digest(&fs::read(root.join(&parsed)).map_err(|e| e.to_string())?) != hash
+        {
+            return Err(format!("runtime evidence ref mismatch: {path}"));
+        }
+    }
+    let claim_path = runtime.join("claim.json");
+    recovery_path(root, claim_path.to_str().ok_or("invalid claim path")?)?;
+    let claim = super::dispatch::parse_operation_claim(
+        &fs::read(root.join(claim_path)).map_err(|e| e.to_string())?,
+    )?;
+    let derived = super::dispatch::operation_key(&claim["binding"])?;
+    if claim["operation_key"].as_str() != Some(key)
+        || derived != key
+        || binding_digest != derived
+        || claim["attempt_id"].as_str() != Some(attempt)
+    {
+        return Err("investigation claim binding mismatch".into());
+    }
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("current commit unavailable".into());
+    }
+    let request = OperationRecoveryRequest {
+        expected_revision,
+        operation: match phase {
+            "test" => RecoveryOperationKind::Regression,
+            "implement" => RecoveryOperationKind::Fix,
+            _ => return Err("invalid recovery phase".into()),
+        },
+        plan_scope: scope,
+        run_id: state
+            .accounting_run_id()
+            .ok_or("accounting run unavailable")?
+            .into(),
+        task_id: state.task_id.clone(),
+        phase: state.phase.clone(),
+        predecessor_attempt_id: attempt.into(),
+        operation_key: key.into(),
+        prompt_sha256: state.prompt_sha256.clone(),
+        execution_binding_sha256: state
+            .execution_binding
+            .as_ref()
+            .ok_or("execution binding unavailable")?
+            .digest()
+            .map_err(|e| e.to_string())?,
+        commit: String::from_utf8(output.stdout)
+            .map_err(|e| e.to_string())?
+            .trim()
+            .into(),
+        recovery_evidence_sha256: digest(&bytes),
+    };
+    Ok(RecoveryBinding {
+        request,
+        recovery_evidence: evidence_path,
+    })
 }
 
 fn parse(args: &[String]) -> Result<EntryArgs, String> {
     let mut prompt = None;
     let mut phase = "implement".to_string();
     let mut phase_supplied = false;
+    let mut phase_option_supplied = false;
     let mut task = None;
     let mut action = None;
     let mut host_resume = None;
+    let mut recovery = None;
+    let mut task_supplied = false;
     let mut route_args = Vec::new();
+    let mut recover_attempt: Option<String> = None;
+    let mut recovery_evidence: Option<String> = None;
+    let mut fix = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -190,8 +444,33 @@ fn parse(args: &[String]) -> Result<EntryArgs, String> {
                 if key == "--phase" {
                     phase = value;
                     phase_supplied = true;
+                    phase_option_supplied = true;
                 } else {
                     task = Some(value);
+                    task_supplied = true;
+                }
+            }
+            "--fix" => {
+                if fix {
+                    return Err("repeated --fix".into());
+                }
+                fix = true;
+            }
+            "--recover-attempt" | "--recovery-evidence" => {
+                let key = args[i].clone();
+                i += 1;
+                let value = args
+                    .get(i)
+                    .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                    .ok_or_else(|| format!("{key} requires a non-empty value"))?
+                    .clone();
+                let slot = if key == "--recover-attempt" {
+                    &mut recover_attempt
+                } else {
+                    &mut recovery_evidence
+                };
+                if slot.replace(value).is_some() {
+                    return Err(format!("repeated {key}"));
                 }
             }
             "--executor" | "--model" | "--effort" => {
@@ -254,6 +533,34 @@ fn parse(args: &[String]) -> Result<EntryArgs, String> {
                         action = Some(ContinuationAction::SubmitCheckpointReceipt);
                     }
                     "complete" | "blocked" => action = Some(ContinuationAction::Status),
+                    "recover_operation" => {
+                        if phase_supplied || task_supplied {
+                            return Err(
+                                "recovery action cannot be mixed with task or phase options".into(),
+                            );
+                        }
+                        let parsed = super::dispatch::operation_parse_json(v.as_bytes())?;
+                        super::dispatch::operation_fields(&parsed, &["kind", "binding"])?;
+                        let binding = &parsed["binding"];
+                        super::dispatch::operation_fields(
+                            binding,
+                            &["request", "recovery_evidence"],
+                        )?;
+                        let request: OperationRecoveryRequest =
+                            serde_json::from_value(binding["request"].clone())
+                                .map_err(|e| format!("invalid recovery request: {e}"))?;
+                        let evidence = binding["recovery_evidence"]
+                            .as_str()
+                            .ok_or("invalid recovery evidence path")?;
+                        task = Some(request.task_id.clone());
+                        phase = request.phase.clone();
+                        phase_supplied = true;
+                        recovery = Some(RecoveryBinding {
+                            request,
+                            recovery_evidence: evidence.into(),
+                        });
+                        action = Some(ContinuationAction::RecoverOperation);
+                    }
                     "recover_attempt" => {
                         return Err("recover-attempt requires a task and phase".into());
                     }
@@ -276,7 +583,33 @@ fn parse(args: &[String]) -> Result<EntryArgs, String> {
     ) {
         return Err(format!("unsupported guarded phase '{phase}'"));
     }
+    if recover_attempt.is_some() || recovery_evidence.is_some() {
+        let attempt =
+            recover_attempt.ok_or("--recover-attempt and --recovery-evidence must be paired")?;
+        let evidence =
+            recovery_evidence.ok_or("--recover-attempt and --recovery-evidence must be paired")?;
+        if action.is_some() || !route_args.is_empty() {
+            return Err("recovery cannot be mixed with other actions or route overrides".into());
+        }
+        if !(phase == "test" && !fix || phase == "implement" && fix) {
+            return Err("recovery requires test or implement with --fix".into());
+        }
+        let binding =
+            read_recovery_investigation(&prompt, &evidence, &attempt, &phase, task.as_deref())?;
+        task = Some(binding.request.task_id.clone());
+        phase = binding.request.phase.clone();
+        phase_supplied = true;
+        recovery = Some(binding);
+        action = Some(ContinuationAction::RecoverOperation);
+        task_supplied = false;
+        phase_option_supplied = false;
+    } else if fix {
+        return Err("--fix requires a recovery request in guarded mode".into());
+    }
     let action = action.unwrap_or(ContinuationAction::Entry);
+    if action == ContinuationAction::RecoverOperation && (task_supplied || phase_option_supplied) {
+        return Err("recovery action cannot be mixed with task or phase options".into());
+    }
     let route_binding = if route_args.is_empty() {
         None
     } else {
@@ -308,16 +641,33 @@ fn parse(args: &[String]) -> Result<EntryArgs, String> {
         task,
         action,
         host_resume,
+        recovery,
         phase_supplied,
         route_binding,
+    })
+}
+
+/// Opens the operation for a run that continues after a terminal stop. Callers invoke it after
+/// their refusal checks and before their coordinator writes. Resume opens it through its own
+/// preflight.
+fn open_resumed_operation(
+    observation: &mut Option<super::report_capture::PipelineObservation>,
+) -> Result<(), String> {
+    observation.as_mut().map_or(Ok(()), |observation| {
+        observation.resume_pipeline_operation().map_err(|error| {
+            format!("pipeline operation unavailable after a terminal stop: {error}")
+        })
     })
 }
 
 fn continuation(
     args: &EntryArgs,
     root: &Path,
+    custody: Option<&OperationCustody>,
     repair: &mut Option<super::format_repair::RepairInvocation>,
     observation: &mut Option<super::report_capture::PipelineObservation>,
+    recovered_regressions: bool,
+    fix_successor: Option<&super::dispatch::RecoverySuccessor>,
 ) -> Option<ExitCode> {
     if args.action == ContinuationAction::Entry {
         return None;
@@ -397,8 +747,22 @@ fn continuation(
                 Some(CheckpointKind::TaskQuality) => {
                     submit_task_quality(&mut state, root, receipt, &head)
                 }
-                Some(CheckpointKind::BoundaryWidening) => {
-                    submit_boundary_widening(&mut state, root, receipt, &head)
+                Some(CheckpointKind::BoundaryWidening) => submit_boundary_widening(
+                    custody.expect("writing entry holds operation custody"),
+                    &mut state,
+                    root,
+                    receipt,
+                    &head,
+                ),
+                Some(CheckpointKind::DocumentationVerification) => {
+                    super::documentation_verification::submit_checkpoint(
+                        custody.expect("writing entry holds operation custody"),
+                        &mut state,
+                        root,
+                        receipt,
+                        &receipt_bytes,
+                        &head,
+                    )
                 }
                 Some(CheckpointKind::GoalBackward) => Err(
                     "goal-backward checkpoint receipts are consumed by pipeline-handback-check"
@@ -407,6 +771,9 @@ fn continuation(
                 _ => Err("checkpoint receipt task-quality or commit binding mismatch".into()),
             };
             if let Err(error) = outcome {
+                return Some(fail(error));
+            }
+            if let Err(error) = open_resumed_operation(observation) {
                 return Some(fail(error));
             }
             if let Err(error) = atomic_write(
@@ -421,8 +788,426 @@ fn continuation(
             println!("{}", state.bounded_status());
             Some(ExitCode::Success)
         }
+        ContinuationAction::RecoverOperation => {
+            let binding = args.recovery.as_ref().expect("recovery binding");
+            if let Err(error) = require_supported_recovery_contract(args) {
+                return Some(fail(error));
+            }
+            if [
+                &binding.request.task_id,
+                &binding.request.operation_key,
+                &binding.request.predecessor_attempt_id,
+            ]
+            .iter()
+            .any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            }) {
+                return Some(fail("invalid recovery path component"));
+            }
+            let directory = root
+                .join(&binding.request.task_id)
+                .join("operations")
+                .join(&binding.request.operation_key)
+                .join(&binding.request.predecessor_attempt_id);
+            let initial_claim = match fs::read(directory.join("claim.json"))
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| super::dispatch::parse_operation_claim(&bytes))
+            {
+                Ok(claim) => claim,
+                Err(error) => return Some(fail(error)),
+            };
+            let lineage = match initial_claim["original_lineage_id"].as_str() {
+                Some(id)
+                    if !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+                {
+                    id
+                }
+                _ => return Some(fail("invalid recovery lineage")),
+            };
+            let operation_dir = directory.parent().unwrap();
+            let original_claim = match fs::read(operation_dir.join(lineage).join("claim.json"))
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| super::dispatch::parse_operation_claim(&bytes))
+            {
+                Ok(claim) => claim,
+                Err(error) => return Some(fail(error)),
+            };
+            if original_claim["attempt_id"] != lineage
+                || original_claim["original_lineage_id"] != lineage
+                || !original_claim["predecessor_attempt_id"].is_null()
+            {
+                return Some(fail("recovery original lineage mismatch"));
+            }
+            let successor = operation_dir
+                .join("lineages")
+                .join(lineage)
+                .join("successor.json");
+            match fs::symlink_metadata(&successor) {
+                Ok(_) => return Some(fail("recovery successor already exists")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Some(fail(format!("recovery successor unavailable: {error}")))
+                }
+            }
+            if initial_claim["attempt_id"] != lineage {
+                return Some(fail("recovery successor already exists"));
+            }
+            if let Err(error) = super::dispatch::verify_recovery_binding(
+                &directory,
+                &binding.request,
+                &state.active_attempt,
+            ) {
+                return Some(fail(error));
+            }
+            let claim = match fs::read(directory.join("claim.json"))
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| super::dispatch::operation_parse_json(&bytes))
+            {
+                Ok(claim) => claim,
+                Err(error) => return Some(fail(error)),
+            };
+            let owner_alive = recovery_owner_alive(&claim["owner"]);
+            let fact = match super::dispatch::classify_recovery_terminal(&directory, owner_alive) {
+                Ok(fact) => fact,
+                Err(error) => return Some(fail(error)),
+            };
+            let worktree = match root.parent().and_then(Path::parent).and_then(Path::parent) {
+                Some(path) => path,
+                None => return Some(fail("recovery worktree unavailable")),
+            };
+            let evidence = match fs::read(worktree.join(&binding.recovery_evidence)) {
+                Ok(bytes) if bytes.len() as u64 <= MAX_RECORD => bytes,
+                _ => return Some(fail("recovery evidence unavailable")),
+            };
+            let record = &claim["binding"];
+            let observed = OperationRecoveryRequest {
+                expected_revision: state.revision,
+                operation: match record["authority"]["kind"].as_str() {
+                    Some("regression") => RecoveryOperationKind::Regression,
+                    Some("fix") => RecoveryOperationKind::Fix,
+                    _ => return Some(fail("invalid recovery operation")),
+                },
+                plan_scope: record["plan_scope"].as_str().unwrap_or_default().into(),
+                run_id: record["run_id"].as_str().unwrap_or_default().into(),
+                task_id: record["task_id"].as_str().unwrap_or_default().into(),
+                phase: record["phase"].as_str().unwrap_or_default().into(),
+                predecessor_attempt_id: claim["attempt_id"].as_str().unwrap_or_default().into(),
+                operation_key: claim["operation_key"].as_str().unwrap_or_default().into(),
+                prompt_sha256: record["prompt_sha256"].as_str().unwrap_or_default().into(),
+                execution_binding_sha256: record["execution_binding_sha256"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                commit: match std::process::Command::new("git")
+                    .current_dir(worktree)
+                    .args(["rev-parse", "HEAD"])
+                    .output()
+                {
+                    Ok(output) if output.status.success() => {
+                        String::from_utf8_lossy(&output.stdout).trim().into()
+                    }
+                    _ => return Some(fail("current commit unavailable")),
+                },
+                recovery_evidence_sha256: digest(&evidence),
+            };
+            if observed != binding.request {
+                return Some(fail("recovery observed binding mismatch"));
+            }
+            let fix_recovery = observed.operation == RecoveryOperationKind::Fix;
+            if fix_recovery {
+                let prompt =
+                    PathBuf::from(record["canonical_prompt_path"].as_str().unwrap_or_default());
+                let expected_prompt = worktree
+                    .join(".dev/plans")
+                    .join(format!("{}.prompt.md", state.plan_scope));
+                if fs::canonicalize(&expected_prompt).ok() != fs::canonicalize(&prompt).ok() {
+                    return Some(fail("recovery fix prompt path mismatch"));
+                }
+                let phase = match state.active_attempt.as_ref() {
+                    Some(attempt) => attempt.phase.clone(),
+                    None => return Some(fail("recovery driver attempt unavailable")),
+                };
+                let current = match super::dispatch::recompute_fix_binding(
+                    worktree,
+                    &prompt,
+                    &binding.request.task_id,
+                    &phase,
+                ) {
+                    Ok(current) => current,
+                    Err(error) => {
+                        return Some(fail(format!("recovery fix binding unavailable: {error}")))
+                    }
+                };
+                if &current != record {
+                    let field = if current["authority"] != record["authority"] {
+                        "authority"
+                    } else if current["baseline_sha256"] != record["baseline_sha256"] {
+                        "baseline"
+                    } else {
+                        "binding"
+                    };
+                    return Some(fail(format!(
+                        "recovery fix {field} differs from the predecessor operation"
+                    )));
+                }
+            }
+            let lineage = claim["original_lineage_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let successor_exists = false;
+            let mut driver_attempt: Option<pipeline::coordinator::ActiveAttempt> =
+                match serde_json::from_value(claim["driver_attempt"].clone()) {
+                    Ok(driver) => driver,
+                    Err(error) => return Some(fail(format!("invalid recovery driver: {error}"))),
+                };
+            let result = match fs::read(directory.join("result.json"))
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| super::dispatch::parse_operation_result(&bytes))
+            {
+                Ok(result) => result,
+                Err(error) => return Some(fail(error)),
+            };
+            let provider_not_launched = result["outcome"]["provider_not_launched"] == true;
+            // The coordinator accepts a fix only under the phase `implement`,
+            // while the guarded fix envelope carries the phase `fix`. The pure
+            // transition runs on a view with the phase `implement`, and the
+            // persisted state keeps its own phase.
+            let renamed_phase = fix_recovery && state.phase == "fix";
+            let mut transition_state = state.clone();
+            let mut transition_request = binding.request.clone();
+            let mut observed = observed;
+            if renamed_phase {
+                let rename = |phase: &mut String| {
+                    if phase == "fix" {
+                        *phase = "implement".into();
+                    }
+                };
+                rename(&mut transition_state.phase);
+                rename(&mut transition_request.phase);
+                rename(&mut observed.phase);
+                if let Some(attempt) = transition_state.active_attempt.as_mut() {
+                    rename(&mut attempt.phase);
+                }
+                if let Some(attempt) = driver_attempt.as_mut() {
+                    rename(&mut attempt.phase);
+                }
+                match &mut transition_state.next_action {
+                    NextAction::StartTask { phase, .. }
+                    | NextAction::ResumeTask { phase, .. }
+                    | NextAction::RetryTask { phase, .. } => rename(phase),
+                    _ => {}
+                }
+            }
+            let facts = OperationRecoveryFacts::new(
+                observed,
+                lineage.clone(),
+                successor_exists,
+                fact,
+                driver_attempt,
+                provider_not_launched,
+            );
+            println!("gal pipeline: verified recovery facts: {facts:?}");
+            if let Err(error) = super::dispatch::verify_recovery_binding(
+                &directory,
+                &binding.request,
+                &state.active_attempt,
+            ) {
+                return Some(fail(error));
+            }
+            let current_claim = match fs::read(directory.join("claim.json"))
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| super::dispatch::parse_operation_claim(&bytes))
+            {
+                Ok(value) => value,
+                Err(error) => return Some(fail(error)),
+            };
+            if current_claim != claim {
+                return Some(fail("recovery claim changed during verification"));
+            }
+            match super::dispatch::classify_recovery_terminal(
+                &directory,
+                recovery_owner_alive(&current_claim["owner"]),
+            ) {
+                Ok(current) if current == fact => {}
+                Ok(_) => return Some(fail("recovery terminal changed during verification")),
+                Err(error) => return Some(fail(error)),
+            }
+            let mut recovered = transition_state;
+            if let Err(error) = recovered.accept_operation_recovery(&transition_request, &facts) {
+                return Some(fail(format!("recovery transition refused: {error}")));
+            }
+            if renamed_phase {
+                recovered.phase = state.phase.clone();
+                recovered.next_action = NextAction::ResumeTask {
+                    task_id: recovered.task_id.clone(),
+                    phase: state.phase.clone(),
+                };
+            }
+            let request_bytes = match serde_json::to_vec(&binding.request) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return Some(fail(format!("recovery request snapshot failed: {error}")))
+                }
+            };
+            let successor_attempt = format!(
+                "recovery_{}_{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            if let Err(error) = ensure_successor_attempt_unused(operation_dir, &successor_attempt)
+                .and_then(|()| open_resumed_operation(observation))
+            {
+                return Some(fail(error));
+            }
+            let successor_record = json!({
+                "schema_version": 1, "record_kind": "successor_v1",
+                "operation_key": binding.request.operation_key,
+                "original_lineage_id": lineage,
+                "predecessor_attempt_id": binding.request.predecessor_attempt_id,
+                "successor_attempt_id": successor_attempt,
+                "request_sha256": digest(&request_bytes),
+                "investigation_sha256": digest(&evidence),
+                "old_revision": state.revision, "new_revision": recovered.revision,
+            });
+            let bytes = match serde_json::to_vec_pretty(&successor_record) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return Some(fail(format!("recovery successor encoding failed: {error}")))
+                }
+            };
+            if let Err(error) = fs::create_dir_all(successor.parent().unwrap()) {
+                return Some(fail(format!(
+                    "recovery successor directory failed: {error}"
+                )));
+            }
+            use std::io::Write;
+            let mut file = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&successor)
+            {
+                Ok(file) => file,
+                Err(error) => {
+                    return Some(fail(format!("recovery successor claim failed: {error}")))
+                }
+            };
+            if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                return Some(fail(format!("recovery successor claim failed: {error}")));
+            }
+            #[cfg(test)]
+            if let Err(error) = super::dispatch::recovery_stage("successor claim saved") {
+                return Some(fail(error));
+            }
+            if let Err(error) = atomic_write(
+                &path,
+                &serde_json::to_vec_pretty(&recovered).unwrap_or_default(),
+            ) {
+                return Some(fail(format!(
+                    "recovery coordinator persistence failed: {error}"
+                )));
+            }
+            #[cfg(test)]
+            if let Err(error) = super::dispatch::recovery_stage("coordinator persisted") {
+                return Some(fail(error));
+            }
+            println!("recovery successor created");
+            let successor_record: serde_json::Value = match fs::read(&successor)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+            {
+                Ok(record) => record,
+                Err(error) => return Some(fail(error)),
+            };
+            let identity = super::dispatch::RecoverySuccessor {
+                operation_key: successor_record["operation_key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                attempt_id: successor_record["successor_attempt_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                original_lineage_id: successor_record["original_lineage_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                predecessor_attempt_id: successor_record["predecessor_attempt_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+            };
+            let prompt =
+                PathBuf::from(record["canonical_prompt_path"].as_str().unwrap_or_default());
+            if fix_recovery {
+                let Some(custody) = custody else {
+                    return Some(ExitCode::Success);
+                };
+                let resume = EntryArgs {
+                    prompt,
+                    phase: "fix".into(),
+                    task: Some(binding.request.task_id.clone()),
+                    action: ContinuationAction::Resume,
+                    host_resume: None,
+                    recovery: None,
+                    phase_supplied: true,
+                    route_binding: None,
+                };
+                return continuation(
+                    &resume,
+                    root,
+                    Some(custody),
+                    repair,
+                    observation,
+                    false,
+                    Some(&identity),
+                );
+            }
+            if let Err(error) = super::dispatch::run_task_regressions(
+                worktree,
+                &prompt,
+                &binding.request.task_id,
+                &binding.request.run_id,
+                &binding.request.execution_binding_sha256,
+                None,
+                Some(&identity),
+            ) {
+                return Some(fail(error));
+            }
+            if let Some(custody) = custody {
+                let resume = EntryArgs {
+                    prompt,
+                    phase: "test".into(),
+                    task: Some(binding.request.task_id.clone()),
+                    action: ContinuationAction::Resume,
+                    host_resume: None,
+                    recovery: None,
+                    phase_supplied: true,
+                    route_binding: args.route_binding.clone(),
+                };
+                return continuation(
+                    &resume,
+                    root,
+                    Some(custody),
+                    repair,
+                    observation,
+                    true,
+                    None,
+                );
+            }
+            Some(ExitCode::Success)
+        }
         ContinuationAction::ResumeHost => Some(
-            match resume_host(root, args.host_resume.clone().unwrap(), repair) {
+            match resume_host(root, args.host_resume.clone().unwrap(), repair, observation) {
                 Ok(()) => ExitCode::Success,
                 Err(error) => fail(error),
             },
@@ -527,6 +1312,8 @@ fn continuation(
                     args.phase == "fix",
                     repair,
                     args.route_binding.clone(),
+                    custody.expect("writing entry holds operation custody"),
+                    fix_successor,
                 ));
             }
             if args.phase == "converge" {
@@ -656,6 +1443,50 @@ fn continuation(
             }
             if matches!(args.phase.as_str(), "test" | "audit") {
                 let task = args.task.as_deref().unwrap_or_default();
+                let worktree = match super::pipeline_execution::current_worktree_root() {
+                    Ok(worktree) => worktree,
+                    Err(error) => return Some(fail(error.to_string())),
+                };
+                let text = fs::read_to_string(&prompt).unwrap_or_default();
+                let bounded = match pipeline::task_spec::acceptance_mode(&text, task) {
+                    Ok(mode) => mode.is_some(),
+                    Err(error) => return Some(fail(error.to_string())),
+                };
+                if args.phase == "test" && !bounded {
+                    match super::documentation_verification::request_checkpoint(
+                        custody.expect("writing entry holds operation custody"),
+                        &mut state,
+                        &worktree,
+                        &prompt,
+                        &text,
+                        task,
+                    ) {
+                        Ok(true) => {
+                            if let Err(error) = atomic_write(
+                                &path,
+                                &serde_json::to_vec_pretty(&state).unwrap_or_default(),
+                            ) {
+                                return Some(fail(error.to_string()));
+                            }
+                            println!("{}", state.bounded_status());
+                            return Some(ExitCode::Success);
+                        }
+                        Ok(false) => {}
+                        Err(error) => return Some(fail(error)),
+                    }
+                } else if args.phase == "audit" && !bounded {
+                    if let Err(error) = super::documentation_verification::require_audit_evidence(
+                        &worktree, &prompt, &text, task,
+                    ) {
+                        eprintln!(
+                            "{}",
+                            super::documentation_verification::documentation_audit_refusal_line(
+                                &error
+                            )
+                        );
+                        return Some(ExitCode::Error);
+                    }
+                }
                 if retry_ceiling_blocks(&mut state) {
                     if let Err(error) = atomic_write(
                         &path,
@@ -678,7 +1509,15 @@ fn continuation(
                         .then(|| args.route_binding.clone())
                         .flatten();
                     let (result, verdict) = match guarded_phase_dispatch(
-                        &mut state, &path, &prompt, task, phase, repair, route,
+                        &mut state,
+                        &path,
+                        &prompt,
+                        task,
+                        phase,
+                        repair,
+                        route,
+                        custody.expect("writing entry holds operation custody"),
+                        recovered_regressions && phase == "test",
                     ) {
                         Ok(outcome) => outcome,
                         Err(error) => return Some(fail(error)),
@@ -720,10 +1559,9 @@ fn continuation(
                     }
                 }
                 state.phase = "converge".into();
-                state.next_action = NextAction::StartTask {
-                    task_id: task.to_string(),
-                    phase: "converge".into(),
-                };
+                if let Some(action) = next_action_after_pass(task, "audit") {
+                    state.next_action = action;
+                }
                 if let Err(error) = atomic_write(
                     &path,
                     &serde_json::to_vec_pretty(&state).unwrap_or_default(),
@@ -805,6 +1643,7 @@ fn submit_task_quality(
 /// with the implement branch's arguments. A passing recheck moves the task to
 /// `test`. A rejected receipt blocks with `boundary-violation`.
 fn submit_boundary_widening(
+    custody: &OperationCustody,
     state: &mut CoordinatorState,
     root: &Path,
     receipt: CheckpointReceipt,
@@ -851,11 +1690,8 @@ fn submit_boundary_widening(
     let boundary = super::boundary_check::cmd_boundary_check(&boundary_args);
     let boundary_text = fs::read_to_string(&recheck_receipt).unwrap_or_default();
     if boundary == ExitCode::Success && boundary_text.contains("pass") {
-        state.phase = "test".into();
-        state.next_action = NextAction::StartTask {
-            task_id: state.task_id.clone(),
-            phase: "test".into(),
-        };
+        let task = state.task_id.clone();
+        queue_test_verification(custody, state, &worktree, &prompt, &task)?;
     } else {
         state.next_action = NextAction::Blocked {
             reason: "boundary-widening-recheck-failed".into(),
@@ -887,6 +1723,30 @@ fn retry_ceiling_blocks(state: &mut CoordinatorState) -> bool {
     false
 }
 
+fn queue_test_verification(
+    custody: &OperationCustody,
+    state: &mut CoordinatorState,
+    repo: &Path,
+    prompt: &Path,
+    task: &str,
+) -> Result<(), String> {
+    state.phase = "test".into();
+    state.next_action = NextAction::StartTask {
+        task_id: task.into(),
+        phase: "test".into(),
+    };
+    let text = fs::read_to_string(prompt).map_err(|e| e.to_string())?;
+    if pipeline::task_spec::acceptance_mode(&text, task)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        super::documentation_verification::request_checkpoint(
+            custody, state, repo, prompt, &text, task,
+        )?;
+    }
+    Ok(())
+}
+
 /// Run one implement segment for the guarded `implement` phase or, with
 /// `fix_mode`, the guarded `fix` phase. Both share the claim, dispatch, and
 /// boundary check. `fix_mode` first applies the retry ceiling, appends `--fix`
@@ -901,6 +1761,57 @@ fn implement_segment(
     fix_mode: bool,
     repair: &mut Option<super::format_repair::RepairInvocation>,
     one_shot_route: Option<dispatch::cli::RoutedRouteBinding>,
+    custody: &OperationCustody,
+    fix_successor: Option<&super::dispatch::RecoverySuccessor>,
+) -> ExitCode {
+    // An executor failure of a fix dispatches the same role again inside this
+    // call. The triage limit ends the loop, because each redispatch leaves one
+    // record. A recovery successor applies to the first dispatch only.
+    let mut release = None;
+    loop {
+        let mut next = None;
+        let successor = if release.is_none() {
+            fix_successor
+        } else {
+            None
+        };
+        let code = implement_attempt(
+            state,
+            path,
+            root,
+            prompt,
+            task,
+            fix_mode,
+            repair,
+            one_shot_route.clone(),
+            custody,
+            successor,
+            release.take(),
+            &mut next,
+        );
+        if next.is_none() {
+            return code;
+        }
+        release = next;
+    }
+}
+
+/// One `implement` attempt. `redispatch` is set when an executor failure of a
+/// fix is redispatched with the release of its record.
+#[allow(clippy::too_many_arguments)]
+fn implement_attempt(
+    state: &mut CoordinatorState,
+    path: &Path,
+    root: &Path,
+    prompt: &Path,
+    task: &str,
+    fix_mode: bool,
+    repair: &mut Option<super::format_repair::RepairInvocation>,
+    one_shot_route: Option<dispatch::cli::RoutedRouteBinding>,
+    custody: &OperationCustody,
+    fix_successor: Option<&super::dispatch::RecoverySuccessor>,
+    release: Option<super::dispatch::FixReplayRelease>,
+    redispatch: &mut Option<super::dispatch::FixReplayRelease>,
 ) -> ExitCode {
     let coordinator_route_digest = one_shot_route
         .as_ref()
@@ -973,8 +1884,26 @@ fn implement_segment(
     if fix_mode {
         dispatch_args.push("--fix".into());
     }
-    let dispatched =
-        super::dispatch::cmd_pipeline_inner_with_binding(&dispatch_args, repair, one_shot_route);
+    let mut fix_driver = if fix_mode {
+        let Some(attempt) = state.active_attempt.clone() else {
+            return fail("missing driver attempt");
+        };
+        let mut driver = super::dispatch::RegressionDriver::new(attempt, state.revision);
+        driver.fix_successor = fix_successor.cloned();
+        driver.fix_release = release;
+        Some(driver)
+    } else {
+        None
+    };
+    let repo = repository_of(path);
+    let head_before = repo.and_then(|repo| super::dispatch::host_head(repo).ok());
+    let dispatched = super::dispatch::cmd_pipeline_inner_with_binding(
+        &dispatch_args,
+        repair,
+        one_shot_route,
+        Some(custody),
+        fix_driver.as_mut(),
+    );
     let published: CoordinatorState = match serde_json::from_value(match read_bounded(path) {
         Ok(v) => v,
         Err(e) => return fail(e),
@@ -987,9 +1916,35 @@ fn implement_segment(
     if published.has_pending_host_checkpoint() {
         return dispatched;
     }
-    if state.pinned_mode.as_deref() == Some("host-subagent") {
+    let host = state.pinned_mode.as_deref() == Some("host-subagent");
+    // The typed kind of a failed fix dispatch, read before the host return.
+    let failure = fix_driver
+        .as_ref()
+        .and_then(|driver| driver.phase_failure().cloned());
+    let route_stop = matches!(
+        failure,
+        Some(super::dispatch::PhaseFailure::RouteUnresolvable(_))
+    );
+    if host && !route_stop {
+        // The terminal records of a fix that stopped before the OPEN boundary
+        // are published while the envelope stays open, which is the state an
+        // explicit recovery accepts.
+        if let Some(driver) = fix_driver.take() {
+            if let Err(error) = driver.close(state.revision) {
+                return fail(error);
+            }
+        }
         return fail("host dispatch did not publish a checkpoint");
     }
+    let write_closed = |state: &CoordinatorState,
+                        driver: Option<super::dispatch::RegressionDriver>|
+     -> Result<(), String> {
+        match driver {
+            Some(driver) => publish_guarded_close(state, path, driver, "implement"),
+            None => atomic_write(path, &serde_json::to_vec_pretty(state).unwrap_or_default())
+                .map_err(|error| error.to_string()),
+        }
+    };
     let label = if fix_mode {
         "implement-fix-dispatch"
     } else {
@@ -1011,10 +1966,26 @@ fn implement_segment(
         {
             return fail("implement attempt finish failed");
         }
-        state.record_retry("fix-dispatch-failed".into());
-        if let Err(error) =
-            atomic_write(path, &serde_json::to_vec_pretty(state).unwrap_or_default())
-        {
+        match &failure {
+            Some(super::dispatch::PhaseFailure::RouteUnresolvable(reason)) => {
+                stop_unresolvable_route(state, "fix", reason);
+            }
+            Some(super::dispatch::PhaseFailure::Executor) => {
+                let head_holds = head_before.is_some()
+                    && head_before == repo.and_then(|repo| super::dispatch::host_head(repo).ok());
+                let fingerprint = fix_driver
+                    .as_ref()
+                    .and_then(|driver| driver.dispatched_fix_fingerprint().map(str::to_owned));
+                match redispatch_fix(state, path, task, &attempt_id, fingerprint, head_holds) {
+                    Ok(next) => *redispatch = next,
+                    Err(error) => return fail(error),
+                }
+            }
+            _ => {
+                state.record_retry("fix-dispatch-failed".into());
+            }
+        }
+        if let Err(error) = write_closed(state, fix_driver.take()) {
             return fail(format!("fix dispatch persistence failed: {error}"));
         }
         println!("{}", state.bounded_status());
@@ -1049,11 +2020,13 @@ fn implement_segment(
         return fail("implement attempt finish failed");
     }
     if passed {
-        state.phase = "test".into();
-        state.next_action = NextAction::StartTask {
-            task_id: task.to_string(),
-            phase: "test".into(),
+        let worktree = match super::pipeline_execution::current_worktree_root() {
+            Ok(worktree) => worktree,
+            Err(error) => return fail(error.to_string()),
         };
+        if let Err(error) = queue_test_verification(custody, state, &worktree, prompt, task) {
+            return fail(error);
+        }
     } else {
         let head = match super::pipeline_execution::current_worktree_root()
             .map_err(|error| format!("repository path unavailable: {error}"))
@@ -1073,7 +2046,7 @@ fn implement_segment(
             return fail("boundary widening checkpoint failed");
         }
     }
-    if let Err(error) = atomic_write(path, &serde_json::to_vec_pretty(state).unwrap_or_default()) {
+    if let Err(error) = write_closed(state, fix_driver.take()) {
         return fail(format!("implement terminal persistence failed: {error}"));
     }
     println!("{}", state.bounded_status());
@@ -1082,6 +2055,7 @@ fn implement_segment(
 
 /// Publish custody only after the immutable host attempt and started log exist.
 pub(crate) fn publish_host_checkpoint(
+    _custody: &OperationCustody,
     manifest: &dispatch::host_attempt_state::HostAttemptState,
 ) -> Result<(), String> {
     let root = manifest
@@ -1150,6 +2124,7 @@ fn resume_host(
     root: &Path,
     binding: ResumeHostSubagent,
     repair: &mut Option<super::format_repair::RepairInvocation>,
+    observation: &mut Option<super::report_capture::PipelineObservation>,
 ) -> Result<(), String> {
     use dispatch::host_attempt_state::{HostAttemptState, HostTerminalState};
     let _lock = EntryLock::acquire(root.join(".coordinator-revision-lock"))
@@ -1229,7 +2204,9 @@ fn resume_host(
         if manifest.snapshot_sha256.as_deref() != Some(&digest(&snapshot)) {
             return Err("host snapshot digest mismatch".into());
         }
-        let mut placement = guarded_host_placement(&manifest, &snapshot, repair);
+        open_resumed_operation(observation)?;
+        let placement_kind = std::cell::Cell::new(None);
+        let mut placement = guarded_host_placement(&manifest, &snapshot, repair, &placement_kind);
         let home = gal_foundation::paths::user_home().ok_or("host home unavailable")?;
         let closed = dispatch::run::close_host_attempt_with_typed_placement(
             &manifest.worktree,
@@ -1270,6 +2247,12 @@ fn resume_host(
                 "gal usage: usage not collected for attempt {}: the host session was not verified, so the attempt is left to explicit collection",
                 manifest.attempt_id
             );
+        }
+        // The typed kind of a failed close decides the resend action. The kind
+        // never comes from the error text.
+        if let Err(error) = &closed {
+            let failure = host_resume_failure(error, &state.phase, placement_kind.take());
+            host_rejection_follow_up(&mut state, &path, &manifest, &failure)?;
         }
         closed.map_err(|e| e.to_string())?;
     }
@@ -1317,6 +2300,7 @@ fn resume_host(
     {
         return Err("attached host terminal digest mismatch".into());
     }
+    open_resumed_operation(observation)?;
     recover_host_cleanup(&manifest, &manifest_path)?;
     let custody = state
         .attach_host_subagent_terminal(
@@ -1330,44 +2314,709 @@ fn resume_host(
         &serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    state
-        .consume_host_subagent_checkpoint(custody, &terminal_digest)
-        .map_err(|e| e.to_string())?;
-    atomic_write(
-        &path,
-        &serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let judged_phase = state.phase.clone();
+    let judged_task = state.task_id.clone();
+    let judged = matches!(judged_phase.as_str(), "test" | "audit");
+    let verdict = host_consume_then_judge(
+        &mut state,
+        |state| {
+            state
+                .consume_host_subagent_checkpoint(custody, &terminal_digest)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+        |state| {
+            if !judged {
+                return Ok(None);
+            }
+            let judgment = judge_phase_result(
+                state,
+                &PhaseResultInput {
+                    path: &path,
+                    prompt: &manifest.prompt,
+                    task: &judged_task,
+                    phase: &judged_phase,
+                    dispatched: ExitCode::Success,
+                    missing_host_checkpoint: false,
+                    route_digest: None,
+                    mode: AttemptCloseMode::HostConsumed,
+                    attempt_id: &manifest.attempt_id,
+                    dispatch_failure: None,
+                },
+            )?;
+            let verdict = judgment.verdict;
+            if let Some(
+                failure @ (pipeline::failure_triage::FailureKind::Format
+                | pipeline::failure_triage::FailureKind::ExecutorFailure),
+            ) = judgment.kind
+            {
+                host_consumed_format_follow_up(
+                    state,
+                    &path,
+                    &manifest,
+                    &judged_task,
+                    &judged_phase,
+                    failure,
+                )?;
+            }
+            host_judgment_follow_up(state, &judged_task, &judged_phase, verdict);
+            Ok(Some(verdict))
+        },
+        |state| {
+            atomic_write(
+                &path,
+                &serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())
+        },
+    )?;
+    if let Some(verdict) = verdict {
+        sync_retry_handoff(
+            &state,
+            &manifest.prompt,
+            &judged_task,
+            &judged_phase,
+            verdict,
+        )?;
+    }
     println!("{}", state.bounded_status());
     Ok(())
+}
+
+/// The closed key set of one resend record.
+const RESEND_RECORD_KEYS: [&str; 8] = [
+    "attempt_id",
+    "kind",
+    "task",
+    "phase",
+    "attempt_log",
+    "terminal_state",
+    "payload_bytes",
+    "fix_fingerprint",
+];
+
+/// Record kind of a format resend.
+const FORMAT_RESEND_KIND: &str = "format-resend";
+
+/// Archive directory of one resend kind:
+/// `.dev/pipeline/<scope>/<task>/<kind>/<phase>/attempt-<n>`, where `<n>` is
+/// `RetryState.attempt` plus one.
+fn resend_archive_dir(
+    coordinator: &Path,
+    task: &str,
+    kind: &str,
+    phase: &str,
+    retry_attempt: u32,
+) -> PathBuf {
+    coordinator
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(task)
+        .join(kind)
+        .join(phase)
+        .join(format!("attempt-{}", retry_attempt.saturating_add(1)))
+}
+
+/// One durable record written before a resend or a redispatch.
+struct ResendRecord<'a> {
+    attempt_id: &'a str,
+    kind: &'a str,
+    task: &'a str,
+    phase: &'a str,
+    attempt_log: Option<String>,
+    terminal_state: Option<String>,
+    fix_fingerprint: Option<String>,
+}
+
+/// The record files of one archive directory, as `(seq, path)` pairs.
+fn resend_record_files(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".record.json"))
+        })
+        .collect()
+}
+
+/// Count the records of one archive directory. Payload files never count. A
+/// routed attempt counts once per `attempt_id`, so a normal-path record and an
+/// Entry backfill of the same attempt are one. Each host record counts, because
+/// every rejected host placement shares the open attempt.
+fn resend_record_count(dir: &Path, routed: bool) -> usize {
+    let files = resend_record_files(dir);
+    if !routed {
+        return files.len();
+    }
+    files
+        .iter()
+        .filter_map(|path| fs::read(path).ok())
+        .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter_map(|value| value["attempt_id"].as_str().map(str::to_owned))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+/// Write `<seq>.record.json` with create-new semantics, where `<seq>` is the
+/// number of existing records plus one, and keep the rejected payload as
+/// `<seq>.payload` when it has bytes. An existing file name fails the write.
+fn write_resend_record(
+    dir: &Path,
+    record: &ResendRecord<'_>,
+    payload: Option<&[u8]>,
+) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    fs::create_dir_all(dir).map_err(|e| format!("resend archive unavailable: {e}"))?;
+    let seq = resend_record_files(dir).len() + 1;
+    let payload_bytes = payload.map_or(0, <[u8]>::len);
+    let value = json!({
+        "attempt_id": record.attempt_id,
+        "kind": record.kind,
+        "task": record.task,
+        "phase": record.phase,
+        "attempt_log": record.attempt_log,
+        "terminal_state": record.terminal_state,
+        "payload_bytes": payload_bytes,
+        "fix_fingerprint": record.fix_fingerprint,
+    });
+    debug_assert_eq!(
+        value.as_object().map(serde_json::Map::len),
+        Some(RESEND_RECORD_KEYS.len())
+    );
+    let create_new = |path: &Path, bytes: &[u8]| -> Result<(), String> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(bytes))
+            .map_err(|e| format!("resend record {} unavailable: {e}", path.display()))
+    };
+    if let Some(bytes) = payload.filter(|bytes| !bytes.is_empty()) {
+        create_new(&dir.join(format!("{seq}.payload")), bytes)?;
+    }
+    let path = dir.join(format!("{seq}.record.json"));
+    create_new(
+        &path,
+        &serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?,
+    )?;
+    Ok(path)
+}
+
+/// Record kind of an executor redispatch.
+const EXECUTOR_REDISPATCH_KIND: &str = "executor-redispatch";
+
+/// Terminal state of a backfill record when no terminal attempt log exists.
+/// It is a record-only value and never redispatchable.
+const OWNER_DEAD_TERMINAL_STATE: &str = "owner-dead";
+
+/// The repository root above `.dev/pipeline/<scope>/coordinator.json`.
+fn repository_of(coordinator: &Path) -> Option<&Path> {
+    coordinator.ancestors().nth(4)
+}
+
+/// Record a fix executor failure. Within the budget, create the release marker
+/// and return the in-process release of the redispatch. Past the budget, stop
+/// as `executor-failure:fix`.
+fn redispatch_fix(
+    state: &mut CoordinatorState,
+    path: &Path,
+    task: &str,
+    attempt_id: &str,
+    fingerprint: Option<String>,
+    head_holds: bool,
+) -> Result<Option<super::dispatch::FixReplayRelease>, String> {
+    let dir = resend_archive_dir(
+        path,
+        task,
+        EXECUTOR_REDISPATCH_KIND,
+        "fix",
+        state.retry.attempt,
+    );
+    if !executor_redispatch_allowed(resend_record_count(&dir, true)) {
+        state.next_action = NextAction::Blocked {
+            reason: "executor-failure:fix".into(),
+        };
+        return Ok(None);
+    }
+    let (attempt_log, terminal_state) =
+        latest_attempt_log(&path.parent().unwrap_or(Path::new(".")).join(task));
+    let record = write_resend_record(
+        &dir,
+        &ResendRecord {
+            attempt_id,
+            kind: EXECUTOR_REDISPATCH_KIND,
+            task,
+            phase: "fix",
+            attempt_log,
+            terminal_state,
+            fix_fingerprint: fingerprint.clone(),
+        },
+        None,
+    )?;
+    // A redispatch without its create-new marker is not released.
+    let marker = record
+        .to_string_lossy()
+        .replace(".record.json", ".released");
+    let marker_created = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+        .is_ok();
+    Ok(Some(super::dispatch::FixReplayRelease {
+        fingerprint: fingerprint.unwrap_or_default(),
+        task: task.to_owned(),
+        phase: "fix".into(),
+        last_attempt_holds: head_holds,
+        marker_created,
+    }))
+}
+
+/// Whether `triage` allows one more executor redispatch after `records`.
+fn executor_redispatch_allowed(records: usize) -> bool {
+    backfill_disposition(records)
+        == pipeline::failure_triage::FailureDisposition::ExecutorRedispatchSameRole
+}
+
+/// The role that runs one phase, for the route stop detail.
+fn phase_role(phase: &str) -> &'static str {
+    match phase {
+        "test" => "TESTER",
+        "audit" => "AUDITOR",
+        _ => "CODER",
+    }
+}
+
+/// Persist the immediate stop of an unresolvable route on `state`.
+fn stop_unresolvable_route(state: &mut CoordinatorState, phase: &str, reason: &str) {
+    state.retry.last_failure = Some(format!("route-unresolvable:{}:{reason}", phase_role(phase)));
+    state.next_action = NextAction::Blocked {
+        reason: format!("executor-failure:{phase}"),
+    };
+}
+
+/// Whether the record of `attempt_id` exists in the archive of either kind.
+fn attempt_has_record(
+    coordinator: &Path,
+    task: &str,
+    phase: &str,
+    retry_attempt: u32,
+    attempt_id: &str,
+) -> bool {
+    [FORMAT_RESEND_KIND, EXECUTOR_REDISPATCH_KIND]
+        .into_iter()
+        .any(|kind| {
+            resend_record_files(&resend_archive_dir(
+                coordinator,
+                task,
+                kind,
+                phase,
+                retry_attempt,
+            ))
+            .iter()
+            .filter_map(|path| fs::read(path).ok())
+            .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .any(|value| value["attempt_id"] == attempt_id)
+        })
+}
+
+/// Whether Entry backfills an attempt. The owner must be gone, no record of
+/// either kind may name the attempt, the attempt must be routed, and a
+/// terminal log that ends `completed` keeps the attach path.
+fn backfill_applies(
+    ownership: AttemptOwnership,
+    has_record: bool,
+    host: bool,
+    completed_log: bool,
+) -> bool {
+    ownership == AttemptOwnership::Dead && !has_record && !host && !completed_log
+}
+
+/// Whether a backfilled attempt may be redispatched. Only a proof that the
+/// executor stopped allows it: a terminal attempt log, or on Windows the held
+/// operation custody together with the kill-on-close Job Object.
+fn backfill_redispatch_allowed(has_terminal_log: bool, holds_custody: bool, windows: bool) -> bool {
+    has_terminal_log || (holds_custody && windows)
+}
+
+/// Terminal state of a backfill record.
+fn backfill_terminal_state(log_terminal_state: Option<&str>) -> String {
+    log_terminal_state
+        .unwrap_or(OWNER_DEAD_TERMINAL_STATE)
+        .to_owned()
+}
+
+/// Disposition of a backfill from the record count after the backfill.
+fn backfill_disposition(records_after: usize) -> pipeline::failure_triage::FailureDisposition {
+    use pipeline::failure_triage::{triage, FailureKind, FailureTriageInput};
+    let mut input = FailureTriageInput::of_kind(FailureKind::ExecutorFailure);
+    // The backfill record counts, so a second record exhausts the budget.
+    input.executor_redispatch_count = u32::try_from(records_after).unwrap_or(u32::MAX);
+    triage(&input)
+}
+
+/// How Entry ended a backfill.
+#[derive(Debug, PartialEq, Eq)]
+enum BackfillOutcome {
+    /// The attempt was closed. The next Entry redispatches.
+    Redispatch { record: PathBuf },
+    /// The redispatch budget is exhausted and the stop is persisted.
+    Stop,
+}
+
+/// Backfill one dead routed attempt: write an executor-redispatch record, then
+/// close the attempt or stop by `triage`. Without a proof that the executor
+/// stopped, only the record is written and the current refusal stays, with
+/// `state` left open.
+#[allow(clippy::too_many_arguments)]
+fn backfill_dead_attempt(
+    coordinator_path: &Path,
+    state: &mut CoordinatorState,
+    attempt: &pipeline::coordinator::ActiveAttempt,
+    terminal: Option<(&Path, &str)>,
+    holds_custody: bool,
+    windows: bool,
+) -> Result<BackfillOutcome, String> {
+    let log_state = terminal.and_then(|(_, log)| {
+        log.lines()
+            .find_map(|line| line.strip_prefix("terminal_state:"))
+            .map(str::trim)
+    });
+    let dir = resend_archive_dir(
+        coordinator_path,
+        &state.task_id,
+        EXECUTOR_REDISPATCH_KIND,
+        &attempt.phase,
+        state.retry.attempt,
+    );
+    let record = write_resend_record(
+        &dir,
+        &ResendRecord {
+            attempt_id: &attempt.attempt_id,
+            kind: EXECUTOR_REDISPATCH_KIND,
+            task: &state.task_id.clone(),
+            phase: &attempt.phase,
+            attempt_log: terminal.map(|(path, _)| path.to_string_lossy().replace('\\', "/")),
+            terminal_state: Some(backfill_terminal_state(log_state)),
+            fix_fingerprint: None,
+        },
+        None,
+    )?;
+    if !backfill_redispatch_allowed(terminal.is_some(), holds_custody, windows) {
+        return Err("attempt-owner-unknown: no terminal attempt log proves completion".into());
+    }
+    let evidence = match terminal {
+        Some((path, log)) => format!("attempt-log:{}:{}", path.display(), digest(log.as_bytes())),
+        None => format!("{EXECUTOR_REDISPATCH_KIND}:{OWNER_DEAD_TERMINAL_STATE}"),
+    };
+    state
+        .finish_attempt(&attempt.attempt_id, Some(evidence))
+        .map_err(|_| "attempt terminal transition failed".to_owned())?;
+    let outcome = match backfill_disposition(resend_record_count(&dir, true)) {
+        pipeline::failure_triage::FailureDisposition::ExecutorRedispatchSameRole => {
+            BackfillOutcome::Redispatch { record }
+        }
+        _ => {
+            state.next_action = NextAction::Blocked {
+                reason: format!("executor-failure:{}", attempt.phase),
+            };
+            BackfillOutcome::Stop
+        }
+    };
+    atomic_write(
+        coordinator_path,
+        &serde_json::to_vec_pretty(&*state).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("attempt backfill persistence failed: {e}"))?;
+    Ok(outcome)
+}
+
+/// What `resume_host` does after a rejected host placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostRejectionAction {
+    /// Keep the current behavior.
+    None,
+    /// Write one format-resend record and keep the attempt open.
+    WriteRecord,
+    /// Persist `Blocked` with this reason in one coordinator write.
+    Stop(String),
+}
+
+/// Decide the action after a rejected host placement from the captured kind,
+/// the record count and the coordinator phase.
+fn host_rejection_action(
+    kind: &HostCloseFailure,
+    record_count: usize,
+    phase: &str,
+) -> HostRejectionAction {
+    use super::dispatch::PhaseFailure;
+    use pipeline::failure_triage::{triage, FailureDisposition, FailureKind, FailureTriageInput};
+    match kind {
+        HostCloseFailure::Kind(PhaseFailure::Format) => {
+            let mut input = FailureTriageInput::of_kind(FailureKind::Format);
+            input.format_resend_count = u32::try_from(record_count).unwrap_or(u32::MAX);
+            match triage(&input) {
+                FailureDisposition::FormatResendSameRole => HostRejectionAction::WriteRecord,
+                _ => HostRejectionAction::Stop(format!("format-repair:{phase}")),
+            }
+        }
+        HostCloseFailure::Kind(PhaseFailure::Executor) => {
+            if executor_redispatch_allowed(record_count) {
+                HostRejectionAction::WriteRecord
+            } else {
+                HostRejectionAction::Stop(format!("executor-failure:{phase}"))
+            }
+        }
+        HostCloseFailure::Kind(PhaseFailure::RepairRoundsExhausted) => {
+            HostRejectionAction::Stop(format!("format-repair-exhausted:{phase}"))
+        }
+        _ => HostRejectionAction::None,
+    }
+}
+/// Act on a rejected host placement before `resume_host` returns its error.
+/// The first two format rejections write one record each and leave the
+/// coordinator bytes unchanged, so the attempt and its checkpoint stay open.
+/// The third persists the stop in one coordinator write.
+fn host_rejection_follow_up(
+    state: &mut CoordinatorState,
+    path: &Path,
+    manifest: &dispatch::host_attempt_state::HostAttemptState,
+    failure: &HostCloseFailure,
+) -> Result<(), String> {
+    let phase = state.phase.clone();
+    let task = state.task_id.clone();
+    let executor = matches!(
+        failure,
+        HostCloseFailure::Kind(super::dispatch::PhaseFailure::Executor)
+    );
+    let kind = if executor {
+        EXECUTOR_REDISPATCH_KIND
+    } else {
+        FORMAT_RESEND_KIND
+    };
+    let dir = resend_archive_dir(path, &task, kind, &phase, state.retry.attempt);
+    match host_rejection_action(failure, resend_record_count(&dir, false), &phase) {
+        HostRejectionAction::None => Ok(()),
+        HostRejectionAction::WriteRecord => {
+            let attempt_id = state
+                .active_attempt
+                .as_ref()
+                .map_or_else(|| manifest.attempt_id.clone(), |a| a.attempt_id.clone());
+            let payload = manifest
+                .receipt_path
+                .as_ref()
+                .and_then(|receipt| fs::read(receipt).ok());
+            write_resend_record(
+                &dir,
+                &ResendRecord {
+                    attempt_id: &attempt_id,
+                    kind,
+                    task: &task,
+                    phase: &phase,
+                    attempt_log: Some(manifest.log_path.to_string_lossy().replace('\\', "/")),
+                    terminal_state: None,
+                    fix_fingerprint: None,
+                },
+                payload.as_deref(),
+            )
+            .map(|_| ())
+        }
+        HostRejectionAction::Stop(reason) => {
+            // Change only the next action of the persisted coordinator, so the
+            // open attempt and its pending checkpoint stay as they are.
+            let mut persisted: CoordinatorState =
+                serde_json::from_value(read_bounded(path)?).map_err(|e| e.to_string())?;
+            persisted.next_action = NextAction::Blocked { reason };
+            atomic_write(
+                path,
+                &serde_json::to_vec_pretty(&persisted).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| format!("format stop persistence failed: {e}"))?;
+            state.next_action = persisted.next_action;
+            Ok(())
+        }
+    }
+}
+
+/// Resend a host result that was placed and consumed but judged a format or an
+/// executor failure: write one record, keep the placed block as the payload, remove it
+/// from the prompt and re-enter the same phase. The orchestrator opens a new
+/// host attempt. At the triage limit the phase stops as `format-repair`.
+fn host_consumed_format_follow_up(
+    state: &mut CoordinatorState,
+    path: &Path,
+    manifest: &dispatch::host_attempt_state::HostAttemptState,
+    task: &str,
+    phase: &str,
+    failure: pipeline::failure_triage::FailureKind,
+) -> Result<(), String> {
+    use pipeline::failure_triage::{triage, FailureDisposition, FailureKind, FailureTriageInput};
+    let executor = failure == FailureKind::ExecutorFailure;
+    let (kind, stop) = if executor {
+        (EXECUTOR_REDISPATCH_KIND, "executor-failure")
+    } else {
+        (FORMAT_RESEND_KIND, "format-repair")
+    };
+    let dir = resend_archive_dir(path, task, kind, phase, state.retry.attempt);
+    let records = resend_record_count(&dir, false);
+    let allowed = if executor {
+        executor_redispatch_allowed(records)
+    } else {
+        let mut input = FailureTriageInput::of_kind(FailureKind::Format);
+        input.format_resend_count = u32::try_from(records).unwrap_or(u32::MAX);
+        triage(&input) == FailureDisposition::FormatResendSameRole
+    };
+    if !allowed {
+        state.next_action = NextAction::Blocked {
+            reason: format!("{stop}:{phase}"),
+        };
+        return Ok(());
+    }
+    let text = fs::read_to_string(&manifest.prompt)
+        .map_err(|e| format!("{phase} prompt unavailable: {e}"))?;
+    let section = if phase == "test" {
+        "Test Results"
+    } else {
+        "Review Results"
+    };
+    let placed = task_result(&text, section, task);
+    write_resend_record(
+        &dir,
+        &ResendRecord {
+            attempt_id: &manifest.attempt_id,
+            kind,
+            task,
+            phase,
+            attempt_log: Some(manifest.log_path.to_string_lossy().replace('\\', "/")),
+            terminal_state: Some("completed".into()),
+            fix_fingerprint: None,
+        },
+        placed.as_deref().map(str::as_bytes),
+    )?;
+    if let Some(kept) = super::dispatch::remove_phase_result_section(&text, phase, task) {
+        atomic_write(&manifest.prompt, kept.as_bytes())
+            .map_err(|e| format!("{phase} result removal failed: {e}"))?;
+    }
+    state.next_action = NextAction::ResumeTask {
+        task_id: task.to_owned(),
+        phase: phase.to_owned(),
+    };
+    Ok(())
+}
+
+/// Kind of a failed host close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostCloseFailure {
+    Kind(super::dispatch::PhaseFailure),
+    /// `WorkdirChanged` keeps the current boundary repair route.
+    BoundaryRoute,
+}
+
+/// Map a host close error and the coordinator phase to a failure kind. The
+/// host manifest names `implement` for both a plain implement and a fix, so
+/// only the coordinator phase tells a fix apart.
+fn host_close_failure(
+    error: &dispatch::run::HostAttemptCloseError,
+    coordinator_phase: &str,
+) -> HostCloseFailure {
+    use super::dispatch::PhaseFailure;
+    use dispatch::run::{HostAttemptCloseError as Close, HostAttemptPlacementOutcome};
+    match error {
+        Close::Placement(failure)
+            if failure.outcome != HostAttemptPlacementOutcome::MayHaveWritten =>
+        {
+            HostCloseFailure::Kind(PhaseFailure::Format)
+        }
+        Close::NoWriteback if coordinator_phase == "fix" => {
+            HostCloseFailure::Kind(PhaseFailure::Executor)
+        }
+        Close::WorkdirChanged => HostCloseFailure::BoundaryRoute,
+        Close::Placement(_)
+        | Close::NoWriteback
+        | Close::Manifest
+        | Close::Identity
+        | Close::Claim
+        | Close::Mutex
+        | Close::Lease
+        | Close::Log
+        | Close::Session
+        | Close::ModelEvidenceMissing
+        | Close::ModelTierMismatch
+        | Close::Prompt
+        | Close::Receipt
+        | Close::Publish
+        | Close::PlacedNotPublished
+        | Close::Cleanup => HostCloseFailure::Kind(PhaseFailure::Unclassified),
+    }
+}
+
+/// Kind of a failed host resume close. A rejected placement takes the kind of
+/// the placement step that rejected it, which `guarded_host_placement` captured.
+fn host_resume_failure(
+    error: &dispatch::run::HostAttemptCloseError,
+    coordinator_phase: &str,
+    placement: Option<super::dispatch::PhaseFailure>,
+) -> HostCloseFailure {
+    match (host_close_failure(error, coordinator_phase), placement) {
+        (HostCloseFailure::Kind(super::dispatch::PhaseFailure::Format), Some(step)) => {
+            HostCloseFailure::Kind(step)
+        }
+        (failure, _) => failure,
+    }
 }
 
 fn guarded_host_placement<'a>(
     manifest: &'a dispatch::host_attempt_state::HostAttemptState,
     snapshot: &'a [u8],
     repair: &'a mut Option<super::format_repair::RepairInvocation>,
+    kind: &'a std::cell::Cell<Option<super::dispatch::PhaseFailure>>,
 ) -> impl FnMut(&[u8]) -> Result<(), dispatch::run::HostAttemptPlacementFailure> + 'a {
+    use super::dispatch::{rejected_host_placement, PhaseFailure};
     move |bytes| {
         if !pipeline::task_spec::is_writeback_in_scope(&manifest.phase) {
             return Ok(());
         }
-        observe_host_phase(manifest, bytes).map_err(super::dispatch::rejected_host_placement)?;
         let derived = match repair.as_mut() {
-            Some(invocation) => {
-                invocation
-                    .candidate(bytes)
-                    .map_err(super::dispatch::rejected_host_placement)?
-                    .0
-            }
+            Some(invocation) => match invocation.candidate(bytes) {
+                Ok((derived, _)) => derived,
+                Err(error) => {
+                    kind.set(Some(match error {
+                        super::format_repair::RepairCandidateError::RoundsExhausted => {
+                            PhaseFailure::RepairRoundsExhausted
+                        }
+                        super::format_repair::RepairCandidateError::Format(_) => {
+                            PhaseFailure::Format
+                        }
+                    }));
+                    return Err(rejected_host_placement(error));
+                }
+            },
             None => bytes.to_vec(),
         };
-        let rendered = pipeline::task_spec::render_phase_writeback(
+        let derived = super::dispatch::validate_bounded_host_receipt(manifest, snapshot, &derived)
+            .map_err(|error| {
+                kind.set(Some(error.phase_failure()));
+                rejected_host_placement(error)
+            })?;
+        observe_host_phase(manifest, bytes).map_err(|error| {
+            kind.set(Some(error.kind.clone()));
+            rejected_host_placement(error)
+        })?;
+        let rendered = super::dispatch::testback_render_writeback(
+            &manifest.worktree,
+            &manifest.prompt,
             snapshot,
             &derived,
             &manifest.phase,
             &manifest.task,
         )
-        .map_err(|error| super::dispatch::rejected_host_placement(error.to_string()))?;
+        .map_err(|error| {
+            kind.set(Some(PhaseFailure::Format));
+            rejected_host_placement(error)
+        })?;
         atomic_write(&manifest.prompt, &rendered)
             .map_err(|error| super::dispatch::uncertain_host_placement(error.to_string()))
     }
@@ -1507,6 +3156,7 @@ fn reconcile_attempt(
     root: &Path,
     coordinator_path: &Path,
     state: &mut CoordinatorState,
+    holds_custody: bool,
 ) -> Option<ExitCode> {
     if state.has_pending_host_checkpoint() {
         println!("{}", state.bounded_status());
@@ -1558,6 +3208,51 @@ fn reconcile_attempt(
         }
         AttemptOwnership::Dead => {
             let terminal = find_terminal_attempt_log(root, &attempt.attempt_id);
+            let completed = terminal.as_ref().is_some_and(|(_, log)| {
+                log.lines().any(|line| {
+                    line.strip_prefix("terminal_state:")
+                        .is_some_and(|value| value.trim() == "completed")
+                })
+            });
+            let has_record = attempt_has_record(
+                coordinator_path,
+                &state.task_id,
+                &attempt.phase,
+                state.retry.attempt,
+                &attempt.attempt_id,
+            );
+            let host = state.pinned_mode.as_deref() == Some("host-subagent");
+            if backfill_applies(AttemptOwnership::Dead, has_record, host, completed) {
+                let outcome = backfill_dead_attempt(
+                    coordinator_path,
+                    &mut candidate,
+                    &attempt,
+                    terminal
+                        .as_ref()
+                        .map(|(path, log)| (path.as_path(), log.as_str())),
+                    holds_custody,
+                    cfg!(target_os = "windows"),
+                );
+                return Some(match outcome {
+                    Ok(BackfillOutcome::Redispatch { record }) => {
+                        *state = candidate;
+                        println!(
+                            "gal pipeline: attempt={} ownership=dead action=backfilled record={}",
+                            attempt.attempt_id,
+                            record.display()
+                        );
+                        ExitCode::Success
+                    }
+                    Ok(BackfillOutcome::Stop) => {
+                        *state = candidate;
+                        fail(format!(
+                            "executor-failure:{}: the redispatch budget is exhausted",
+                            attempt.phase
+                        ))
+                    }
+                    Err(error) => fail(error),
+                });
+            }
             let Some((log_path, log)) = terminal else {
                 return Some(fail(
                     "attempt-owner-unknown: no terminal attempt log proves completion",
@@ -1660,74 +3355,145 @@ struct PipelineSafety {
     high_or_critical_finding_open: bool,
 }
 
-fn structured_security_gate(result: &str, phase: &str, task: &str) -> Option<PipelineSafety> {
+/// Kind of a rejected `Pipeline Evidence` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvidenceRejection {
+    /// The line count, JSON shape, key set or a field value is wrong.
+    Format,
+    /// `executor_terminal_state` names a redispatchable executor failure.
+    Executor,
+    /// `executor_terminal_state` is `workdir-escape` or `workdir-changed`.
+    Unclassified,
+}
+
+/// Parse the phase's `Pipeline Evidence` line. The check order is the line
+/// count, the JSON object and its key set, then `executor_terminal_state`,
+/// then every other field.
+fn structured_security_gate(
+    result: &str,
+    phase: &str,
+    task: &str,
+) -> Result<PipelineSafety, EvidenceRejection> {
+    use EvidenceRejection::Format;
     let mut evidence = result
         .lines()
         .filter_map(|line| line.strip_prefix("Pipeline Evidence:"));
-    let raw = evidence.next()?.trim();
+    let raw = evidence.next().ok_or(Format)?.trim();
     if evidence.next().is_some() {
-        return None;
+        return Err(Format);
     }
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let object = value.as_object()?;
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| Format)?;
+    let object = value.as_object().ok_or(Format)?;
     let keys = PIPELINE_EVIDENCE_KEYS;
-    if object.len() != keys.len()
-        || keys.iter().any(|key| !object.contains_key(*key))
-        || !matches!(
-            (phase, object.get("schema_version")?.as_u64()?),
-            (_, 1) | ("test", 2)
-        )
-        || object.get("task_id")?.as_str()?.is_empty()
-        || !object.get("task_id")?.as_str()?.eq_ignore_ascii_case(task)
-        || object.get("attempt_id")?.as_str()?.is_empty()
-        || object.get("executor_terminal_state")?.as_str()? != "completed"
-        || !matches!(
-            object
-                .get("producer")?
-                .as_str()?
-                .to_ascii_uppercase()
-                .as_str(),
-            "TESTER" | "AUDITOR"
-        )
-        || !object
-            .get("producer")?
-            .as_str()?
-            .eq_ignore_ascii_case(if phase == "audit" {
-                "AUDITOR"
-            } else {
-                "TESTER"
-            })
-        || !object.get("requires_out_of_allowlist_fix")?.is_boolean()
-        || !valid_evidence_hash(object.get("prompt_sha256")?.as_str()?, 64)
-        || !valid_evidence_hash(object.get("head_sha")?.as_str()?, 40)
-        || !valid_pipeline_gates_version(
-            object.get("gates")?,
-            object.get("schema_version")?.as_u64()?,
-        )
-    {
-        return None;
+    if object.len() != keys.len() || keys.iter().any(|key| !object.contains_key(*key)) {
+        return Err(Format);
     }
-    let round = object.get("repair_round")?.as_u64()?;
-    let fix_attempt = object.get("implement_fix_attempt_id")?;
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(|value| value.as_str())
+            .ok_or(Format)
+    };
+    match text("executor_terminal_state")? {
+        "completed" => {}
+        state if super::dispatch::REDISPATCHABLE_TERMINAL_STATES.contains(&state) => {
+            return Err(EvidenceRejection::Executor);
+        }
+        "workdir-escape" | "workdir-changed" => return Err(EvidenceRejection::Unclassified),
+        _ => return Err(Format),
+    }
+    let version = object
+        .get("schema_version")
+        .and_then(|value| value.as_u64())
+        .ok_or(Format)?;
+    let producer = text("producer")?;
+    let task_id = text("task_id")?;
+    let gates = object.get("gates").ok_or(Format)?;
+    let out_of_allowlist = object
+        .get("requires_out_of_allowlist_fix")
+        .and_then(|value| value.as_bool())
+        .ok_or(Format)?;
+    if !matches!((phase, version), (_, 1) | ("test", 2))
+        || task_id.is_empty()
+        || !task_id.eq_ignore_ascii_case(task)
+        || text("attempt_id")?.is_empty()
+        || !matches!(producer.to_ascii_uppercase().as_str(), "TESTER" | "AUDITOR")
+        || !producer.eq_ignore_ascii_case(if phase == "audit" {
+            "AUDITOR"
+        } else {
+            "TESTER"
+        })
+        || !valid_evidence_hash(text("prompt_sha256")?, 64)
+        || !valid_evidence_hash(text("head_sha")?, 40)
+        || !valid_pipeline_gates_version(gates, version)
+    {
+        return Err(Format);
+    }
+    let round = object
+        .get("repair_round")
+        .and_then(|value| value.as_u64())
+        .ok_or(Format)?;
+    let fix_attempt = object.get("implement_fix_attempt_id").ok_or(Format)?;
     if (round == 0 && !fix_attempt.is_null())
         || (round > 0 && fix_attempt.as_str().is_none_or(str::is_empty))
     {
-        return None;
+        return Err(Format);
     }
-    let security_failed = match object.get("security_gate")?.as_str()? {
+    let security_failed = match text("security_gate")? {
         "fail" => true,
         "pass" => false,
-        _ => return None,
+        _ => return Err(Format),
     };
-    Some(PipelineSafety {
+    Ok(PipelineSafety {
         security_failed,
-        requires_out_of_allowlist_fix: object.get("requires_out_of_allowlist_fix")?.as_bool()?,
-        high_or_critical_finding_open: pipeline_has_open_high_or_critical(object.get("gates")?),
+        requires_out_of_allowlist_fix: out_of_allowlist,
+        high_or_critical_finding_open: pipeline_has_open_high_or_critical(gates),
     })
 }
 
 fn valid_evidence_hash(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Why a phase evidence observation refused a receipt, with its failure kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PhaseEvidenceRejection {
+    pub(super) kind: super::dispatch::PhaseFailure,
+    message: String,
+}
+
+impl PhaseEvidenceRejection {
+    fn new(kind: super::dispatch::PhaseFailure, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for PhaseEvidenceRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+/// An evidence store or snapshot error is not a triage failure.
+impl From<String> for PhaseEvidenceRejection {
+    fn from(message: String) -> Self {
+        Self::new(super::dispatch::PhaseFailure::Unclassified, message)
+    }
+}
+
+impl From<&str> for PhaseEvidenceRejection {
+    fn from(message: &str) -> Self {
+        Self::new(super::dispatch::PhaseFailure::Unclassified, message)
+    }
+}
+
+impl From<PhaseEvidenceRejection> for String {
+    fn from(rejection: PhaseEvidenceRejection) -> Self {
+        rejection.message
+    }
 }
 
 pub(crate) struct PhaseEvidenceCapture {
@@ -1739,6 +3505,31 @@ pub(crate) struct PhaseEvidenceCapture {
     head_sha: String,
     membership: Option<super::dispatch::FrozenCriterionMembership>,
     snapshots: std::collections::BTreeMap<String, pipeline::report::ArtifactSnapshot>,
+    workdir_observation_store: Option<pipeline::report::EvidenceStore>,
+}
+
+struct WorkdirObservationSample<'a> {
+    terminal_state: Option<&'a TerminalState>,
+    worktree: Option<&'a WorktreeObservation>,
+    recorded_at_unix_ms: u64,
+}
+
+const WORKDIR_OBSERVATION_VERSION: u32 = 1;
+
+/// The union of the canonical Files sets of the tasks one criterion covers.
+/// A task whose Files field cannot be parsed refuses the whole set.
+fn criterion_artifact_paths<'a>(
+    prompt: &str,
+    tasks: impl Iterator<Item = &'a str>,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut paths = std::collections::BTreeSet::new();
+    for task in tasks {
+        paths.extend(
+            pipeline::task_spec::parse_plan_task_files(prompt, task)
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    Ok(paths)
 }
 
 impl PhaseEvidenceCapture {
@@ -1748,6 +3539,7 @@ impl PhaseEvidenceCapture {
         task: &str,
         phase: &str,
         attempt: &str,
+        expect_workdir_observation: bool,
     ) -> Result<Option<Self>, String> {
         if !matches!(phase, "test" | "audit") {
             return Ok(None);
@@ -1777,14 +3569,14 @@ impl PhaseEvidenceCapture {
         let mut snapshots = std::collections::BTreeMap::new();
         if let Some(membership) = &membership {
             for binding in &membership.bindings {
-                let paths = membership
-                    .mappings
-                    .iter()
-                    .filter(|row| row.criterion_id == binding.criterion_id)
-                    .flat_map(|row| {
-                        pipeline::task_spec::extract_plan_affected_file_paths(&text, &row.task_id)
-                    })
-                    .collect::<std::collections::BTreeSet<_>>();
+                let paths = criterion_artifact_paths(
+                    &text,
+                    membership
+                        .mappings
+                        .iter()
+                        .filter(|row| row.criterion_id == binding.criterion_id)
+                        .map(|row| row.task_id.as_str()),
+                )?;
                 if paths.is_empty()
                     || digest(&serde_json::to_vec(&paths).map_err(|e| e.to_string())?)
                         != binding.artifact_set_sha256
@@ -1797,6 +3589,8 @@ impl PhaseEvidenceCapture {
                 );
             }
         }
+        let common = super::usage::git_common_dir_in(repo).map_err(|e| e.to_string())?;
+        let store = pipeline::report::EvidenceStore::open(&common).map_err(|e| e.to_string())?;
         let capture = Self {
             run_id,
             task: task.to_owned(),
@@ -1806,12 +3600,18 @@ impl PhaseEvidenceCapture {
             head_sha: super::dispatch::host_head(repo)?,
             membership,
             snapshots,
+            workdir_observation_store: expect_workdir_observation.then(|| store.clone()),
         };
-        let content = json!({"run_id":capture.run_id,"task":capture.task,"phase":capture.phase,"attempt":capture.attempt,
+        let mut content = json!({"run_id":capture.run_id,"task":capture.task,"phase":capture.phase,"attempt":capture.attempt,
             "prompt_sha256":capture.prompt_sha256,"head_sha":capture.head_sha,
             "membership":capture.membership.as_ref().map(|membership|membership.value()),"snapshots":capture.snapshots});
-        let common = super::usage::git_common_dir_in(repo).map_err(|e| e.to_string())?;
-        let store = pipeline::report::EvidenceStore::open(&common).map_err(|e| e.to_string())?;
+        if expect_workdir_observation {
+            content["expected_workdir_observation_version"] = json!(WORKDIR_OBSERVATION_VERSION);
+            content["evidence_refs"] = json!([{
+                "scope": capture.run_id,
+                "event_id": capture.workdir_observation_event_id(),
+            }]);
+        }
         store
             .publish(&pipeline::report::EvidenceRecord {
                 schema_version: 1,
@@ -1833,7 +3633,70 @@ impl PhaseEvidenceCapture {
         Ok(Some(capture))
     }
 
-    pub(crate) fn observe(&self, repo: &Path, raw: &[u8]) -> Result<(), String> {
+    fn workdir_observation_event_id(&self) -> String {
+        format!("workdir-observation-{}", self.attempt)
+    }
+
+    pub(super) fn observe_workdir(
+        &self,
+        outcome: &dispatch::run::DispatchOutcome,
+    ) -> Result<(), String> {
+        if let Some(store) = &self.workdir_observation_store {
+            let sample = WorkdirObservationSample {
+                terminal_state: outcome.terminal_state.as_ref(),
+                worktree: outcome.evidence.worktree_observation(),
+                recorded_at_unix_ms: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+            };
+            self.publish_workdir_observation(store, &sample)?;
+        }
+        Ok(())
+    }
+
+    fn publish_workdir_observation(
+        &self,
+        store: &pipeline::report::EvidenceStore,
+        sample: &WorkdirObservationSample<'_>,
+    ) -> Result<pipeline::usage::Publication, String> {
+        let worktree = sample.worktree;
+        let status = match worktree.map(|observation| &observation.status) {
+            Some(WorktreeObservationStatus::ObservedChange) => "observed-change",
+            Some(WorktreeObservationStatus::Unchanged) => "unchanged",
+            Some(WorktreeObservationStatus::Unavailable) => "unavailable",
+            None => "unsampled",
+        };
+        let content = json!({
+            "native_terminal_state": sample.terminal_state.map(TerminalState::as_str),
+            "status": status,
+            "sampled_before": worktree.map(|observation| &observation.sampled_before),
+            "sampled_after": worktree.map(|observation| &observation.sampled_after),
+            "before_paths_sha256": worktree.and_then(|observation| observation.before_paths_sha256.as_deref()),
+            "after_paths_sha256": worktree.and_then(|observation| observation.after_paths_sha256.as_deref()),
+            "changed_paths": worktree.and_then(|observation| observation.changed_paths.as_deref()),
+        });
+        store
+            .publish(&pipeline::report::EvidenceRecord {
+                schema_version: 1,
+                event_id: self.workdir_observation_event_id(),
+                operation_id: self.attempt.clone(),
+                run_id: self.run_id.clone(),
+                plan_generation: Some(self.prompt_sha256.clone()),
+                task_id: Some(self.task.clone()),
+                attempt_id: Some(self.attempt.clone()),
+                parent_attempt_id: None,
+                phase: self.phase.clone(),
+                source_kind: "workdir-observation".into(),
+                source_version: WORKDIR_OBSERVATION_VERSION.to_string(),
+                recorded_at_unix_ms: sample.recorded_at_unix_ms,
+                content_hash: digest(&serde_json::to_vec(&content).map_err(|e| e.to_string())?),
+                content,
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn observe(&self, repo: &Path, raw: &[u8]) -> Result<(), PhaseEvidenceRejection> {
         use pipeline::report::{ArtifactValidity, CriterionMapping, CriterionRow, CriterionStatus};
         let text = String::from_utf8_lossy(raw);
         let lines = text
@@ -1937,7 +3800,7 @@ impl PhaseEvidenceCapture {
             .collect::<Vec<_>>();
         let content = json!({"raw_content": text, "raw_bytes": raw, "pipeline_evidence": parsed,
             "fields": fields, "missing_fields": missing, "criterion_results": rows, "criterion_status": aggregates,
-            "validation_error": validation.as_ref().err(),
+            "validation_error": validation.as_ref().err().map(ToString::to_string),
             "test_verdict": text.lines().find_map(|line| pipeline::task_spec::receipt_field(line, "Verdict")),
             "red_proof": text.lines().find_map(|line| pipeline::task_spec::receipt_field(line, "Red-proof base failure")),
             "independence": text.lines().find_map(|line| pipeline::task_spec::receipt_field(line, "Verification Independence")),
@@ -1947,11 +3810,11 @@ impl PhaseEvidenceCapture {
         let event_id = format!("phase-{}", self.attempt);
         match store.read(&self.run_id, &event_id) {
             Ok(previous) if previous.content["raw_bytes"] == content["raw_bytes"] => {
-                return validation
+                return validation;
             }
             Ok(_) => return Err("phase evidence conflicts with retained attempt".into()),
             Err(pipeline::usage::StoreError::NotFound(_)) => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.to_string().into()),
         }
         let record = pipeline::report::EvidenceRecord {
             schema_version: 1,
@@ -1978,21 +3841,44 @@ impl PhaseEvidenceCapture {
         validation
     }
 
-    fn validate_criteria(&self, value: &Value, raw: &str) -> Result<(), String> {
-        if self.phase != "test" || structured_security_gate(raw, "test", &self.task).is_none() {
-            return Err("invalid TEST version 2 Pipeline Evidence".into());
+    fn validate_criteria(&self, value: &Value, raw: &str) -> Result<(), PhaseEvidenceRejection> {
+        if self.phase != "test" || structured_security_gate(raw, "test", &self.task).is_err() {
+            return Err(PhaseEvidenceRejection::new(
+                super::dispatch::PhaseFailure::Format,
+                "invalid TEST version 2 Pipeline Evidence",
+            ));
         }
         if value["attempt_id"].as_str() != Some(&self.attempt)
             || value["prompt_sha256"].as_str() != Some(&self.prompt_sha256)
             || value["head_sha"].as_str() != Some(&self.head_sha)
         {
-            return Err("criterion receipt dispatch binding mismatch".into());
+            return Err(PhaseEvidenceRejection::new(
+                super::dispatch::PhaseFailure::Executor,
+                "criterion receipt dispatch binding mismatch",
+            ));
         }
         let membership = self
             .membership
             .as_ref()
             .filter(|m| !m.bindings.is_empty())
-            .ok_or("TEST version 2 has no frozen criterion binding")?;
+            .ok_or_else(|| {
+                PhaseEvidenceRejection::new(
+                    super::dispatch::PhaseFailure::Unclassified,
+                    "TEST version 2 has no frozen criterion binding",
+                )
+            })?;
+        self.validate_criterion_rows(value, membership)
+            .map_err(|message| {
+                PhaseEvidenceRejection::new(super::dispatch::PhaseFailure::Format, message)
+            })
+    }
+
+    /// Check each criterion result row of a TEST version 2 receipt.
+    fn validate_criterion_rows(
+        &self,
+        value: &Value,
+        membership: &super::dispatch::FrozenCriterionMembership,
+    ) -> Result<(), String> {
         let expected = membership
             .mappings
             .iter()
@@ -2098,10 +3984,10 @@ fn criterion_outcome(outcome: Option<&str>) -> pipeline::report::CriterionStatus
     }
 }
 
-pub(crate) fn observe_host_phase(
+pub(super) fn observe_host_phase(
     manifest: &dispatch::host_attempt_state::HostAttemptState,
     raw: &[u8],
-) -> Result<(), String> {
+) -> Result<(), PhaseEvidenceRejection> {
     if !matches!(manifest.phase.as_str(), "test" | "audit") {
         return Ok(());
     }
@@ -2116,7 +4002,7 @@ pub(crate) fn observe_host_phase(
     ) {
         Ok(record) => record,
         Err(pipeline::usage::StoreError::NotFound(_)) => return Ok(()),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(e.to_string().into()),
     };
     let content = record.content;
     let text = |key: &str| {
@@ -2141,6 +4027,7 @@ pub(crate) fn observe_host_phase(
         },
         snapshots: serde_json::from_value(content["snapshots"].clone())
             .map_err(|e| e.to_string())?,
+        workdir_observation_store: None,
     };
     capture.observe(&manifest.worktree, raw)
 }
@@ -2550,7 +4437,7 @@ fn repeated_repair_failure(prompt: &str, task: &str, root: &Path) -> Option<Stri
         if !producer.eq_ignore_ascii_case("AUDITOR") {
             continue;
         }
-        if structured_security_gate(line, "audit", task).is_none() {
+        if structured_security_gate(line, "audit", task).is_err() {
             return None;
         }
         let round = value.get("repair_round")?.as_u64()?;
@@ -2685,7 +4572,229 @@ fn guarded_phase_dispatch(
     phase: &str,
     repair: &mut Option<super::format_repair::RepairInvocation>,
     one_shot_route: Option<dispatch::cli::RoutedRouteBinding>,
+    custody: &OperationCustody,
+    skip_regressions: bool,
 ) -> Result<(ExitCode, PhaseVerdict), String> {
+    // A format resend enters the same phase again in this driver call. The
+    // triage limit ends the loop, because each resend leaves one record.
+    loop {
+        let (code, verdict, resend) = guarded_phase_attempt(
+            state,
+            path,
+            prompt,
+            task,
+            phase,
+            repair,
+            one_shot_route.clone(),
+            custody,
+            skip_regressions,
+        )?;
+        if !resend {
+            return Ok((code, verdict));
+        }
+    }
+}
+
+/// The newest attempt log of a task and its terminal state.
+fn latest_attempt_log(task_dir: &Path) -> (Option<String>, Option<String>) {
+    let newest = fs::read_dir(task_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".log"))
+        .filter_map(|entry| {
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+            Some((modified, entry.path()))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path);
+    let Some(log) = newest else {
+        return (None, None);
+    };
+    let terminal_state = fs::read_to_string(&log).ok().and_then(|text| {
+        text.lines().find_map(|line| {
+            line.strip_prefix("terminal_state:")
+                .map(|value| value.trim().to_owned())
+        })
+    });
+    (
+        Some(log.to_string_lossy().replace('\\', "/")),
+        terminal_state,
+    )
+}
+
+/// The receipt file of one routed `test` or `audit` dispatch.
+fn routed_phase_receipt_path(
+    path: &Path,
+    prompt: &Path,
+    task: &str,
+    phase: &str,
+) -> Result<PathBuf, String> {
+    let repo_root = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or("coordinator path has no repository root")?;
+    Ok(repo_root.join(super::dispatch::resolve_receipt_path(
+        Some(prompt),
+        Some(task),
+        format!("{task}-{phase}.receipt.md"),
+    )?))
+}
+
+/// Resend or stop a routed format failure, before the attempt close is
+/// persisted. Returns `true` when the same phase is entered again.
+#[allow(clippy::too_many_arguments)]
+fn routed_format_action(
+    state: &mut CoordinatorState,
+    path: &Path,
+    prompt: &Path,
+    task: &str,
+    phase: &str,
+    attempt_id: &str,
+    judgment: &PhaseJudgment,
+) -> Result<bool, String> {
+    use pipeline::failure_triage::{triage, FailureDisposition, FailureKind, FailureTriageInput};
+    if judgment.repair_rounds_exhausted {
+        state.next_action = NextAction::Blocked {
+            reason: format!("format-repair-exhausted:{phase}"),
+        };
+        return Ok(false);
+    }
+    if judgment.kind != Some(FailureKind::Format) {
+        return Ok(false);
+    }
+    let dir = resend_archive_dir(path, task, FORMAT_RESEND_KIND, phase, state.retry.attempt);
+    let mut input = FailureTriageInput::of_kind(FailureKind::Format);
+    input.format_resend_count = u32::try_from(resend_record_count(&dir, true)).unwrap_or(u32::MAX);
+    if triage(&input) != FailureDisposition::FormatResendSameRole {
+        state.next_action = NextAction::Blocked {
+            reason: format!("format-repair:{phase}"),
+        };
+        return Ok(false);
+    }
+    resend_routed_phase(
+        state,
+        path,
+        prompt,
+        task,
+        phase,
+        attempt_id,
+        FORMAT_RESEND_KIND,
+        &dir,
+    )?;
+    Ok(true)
+}
+
+/// Redispatch or stop a routed `test` or `audit` executor failure, before the
+/// attempt close is persisted. Returns `true` when the same phase is entered
+/// again. An unresolvable route stops at once.
+#[allow(clippy::too_many_arguments)]
+fn routed_executor_action(
+    state: &mut CoordinatorState,
+    path: &Path,
+    prompt: &Path,
+    task: &str,
+    phase: &str,
+    attempt_id: &str,
+    judgment: &PhaseJudgment,
+    failure: Option<&super::dispatch::PhaseFailure>,
+) -> Result<bool, String> {
+    if judgment.kind != Some(pipeline::failure_triage::FailureKind::ExecutorFailure) {
+        return Ok(false);
+    }
+    if let Some(super::dispatch::PhaseFailure::RouteUnresolvable(reason)) = failure {
+        stop_unresolvable_route(state, phase, reason);
+        return Ok(false);
+    }
+    let dir = resend_archive_dir(
+        path,
+        task,
+        EXECUTOR_REDISPATCH_KIND,
+        phase,
+        state.retry.attempt,
+    );
+    if !executor_redispatch_allowed(resend_record_count(&dir, true)) {
+        state.next_action = NextAction::Blocked {
+            reason: format!("executor-failure:{phase}"),
+        };
+        return Ok(false);
+    }
+    resend_routed_phase(
+        state,
+        path,
+        prompt,
+        task,
+        phase,
+        attempt_id,
+        EXECUTOR_REDISPATCH_KIND,
+        &dir,
+    )?;
+    Ok(true)
+}
+
+/// Write one record, archive the rejected payload, remove the result section
+/// from the prompt and resume the same phase.
+#[allow(clippy::too_many_arguments)]
+fn resend_routed_phase(
+    state: &mut CoordinatorState,
+    path: &Path,
+    prompt: &Path,
+    task: &str,
+    phase: &str,
+    attempt_id: &str,
+    kind: &str,
+    dir: &Path,
+) -> Result<(), String> {
+    let receipt = routed_phase_receipt_path(path, prompt, task, phase)?;
+    let payload = fs::read(&receipt).ok();
+    let (attempt_log, terminal_state) =
+        latest_attempt_log(&path.parent().unwrap_or(Path::new(".")).join(task));
+    write_resend_record(
+        dir,
+        &ResendRecord {
+            attempt_id,
+            kind,
+            task,
+            phase,
+            attempt_log,
+            terminal_state,
+            fix_fingerprint: None,
+        },
+        payload.as_deref(),
+    )?;
+    if payload.is_some() {
+        // The archive now holds the rejected payload.
+        fs::remove_file(&receipt).map_err(|e| format!("rejected receipt removal failed: {e}"))?;
+    }
+    let text =
+        fs::read_to_string(prompt).map_err(|e| format!("{phase} prompt unavailable: {e}"))?;
+    if let Some(kept) = super::dispatch::remove_phase_result_section(&text, phase, task) {
+        atomic_write(prompt, kept.as_bytes())
+            .map_err(|e| format!("{phase} result removal failed: {e}"))?;
+    }
+    state.next_action = NextAction::ResumeTask {
+        task_id: task.to_owned(),
+        phase: phase.to_owned(),
+    };
+    Ok(())
+}
+
+/// One guarded `test` or `audit` attempt. The third value is `true` when a
+/// format failure is resent.
+#[allow(clippy::too_many_arguments)]
+fn guarded_phase_attempt(
+    state: &mut CoordinatorState,
+    path: &Path,
+    prompt: &Path,
+    task: &str,
+    phase: &str,
+    repair: &mut Option<super::format_repair::RepairInvocation>,
+    one_shot_route: Option<dispatch::cli::RoutedRouteBinding>,
+    custody: &OperationCustody,
+    skip_regressions: bool,
+) -> Result<(ExitCode, PhaseVerdict, bool), String> {
     let coordinator_route_digest = one_shot_route
         .as_ref()
         .map(|binding| binding.digest().to_owned());
@@ -2745,17 +4854,162 @@ fn guarded_phase_dispatch(
     if state.pinned_mode.as_deref() == Some("host-subagent") {
         dispatch_args.extend(["--dispatch".into(), "host-subagent".into()]);
     }
-    let dispatched =
-        super::dispatch::cmd_pipeline_inner_with_binding(&dispatch_args, repair, one_shot_route);
+    let mut regression_driver = super::dispatch::RegressionDriver::new(
+        state
+            .active_attempt
+            .clone()
+            .ok_or("missing driver attempt")?,
+        state.revision,
+    );
+    regression_driver.skip_regressions = skip_regressions;
+    let dispatched = super::dispatch::cmd_pipeline_inner_with_binding(
+        &dispatch_args,
+        repair,
+        one_shot_route,
+        Some(custody),
+        Some(&mut regression_driver),
+    );
+    // The typed kind of a failed dispatch.
+    let dispatch_failure = regression_driver.phase_failure().cloned();
     let published: CoordinatorState =
         serde_json::from_value(read_bounded(path)?).map_err(|e| e.to_string())?;
     if published.has_pending_host_checkpoint() {
         *state = published;
-        return Ok((dispatched, PhaseVerdict::HostPending));
+        return Ok((dispatched, PhaseVerdict::HostPending, false));
     }
-    if state.pinned_mode.as_deref() == Some("host-subagent") {
+    let missing_host_checkpoint = state.pinned_mode.as_deref() == Some("host-subagent");
+    let judgment = judge_phase_result(
+        state,
+        &PhaseResultInput {
+            path,
+            prompt,
+            task,
+            phase,
+            dispatched,
+            missing_host_checkpoint,
+            route_digest: coordinator_route_digest.as_deref(),
+            mode: AttemptCloseMode::Routed,
+            attempt_id: &attempt_id,
+            dispatch_failure: dispatch_failure.as_ref(),
+        },
+    )?;
+    // The record is written before the attempt close is persisted. A host
+    // open that published no checkpoint resends nothing, but an unresolvable
+    // route still stops at once.
+    let route_stop = matches!(
+        dispatch_failure,
+        Some(super::dispatch::PhaseFailure::RouteUnresolvable(_))
+    );
+    let resend = (!missing_host_checkpoint || route_stop)
+        && (routed_format_action(state, path, prompt, task, phase, &attempt_id, &judgment)?
+            || routed_executor_action(
+                state,
+                path,
+                prompt,
+                task,
+                phase,
+                &attempt_id,
+                &judgment,
+                dispatch_failure.as_ref(),
+            )?);
+    publish_guarded_close(state, path, regression_driver, phase)?;
+    if missing_host_checkpoint {
         return Err("host dispatch did not publish a checkpoint".into());
     }
+    Ok((dispatched, judgment.verdict, resend))
+}
+
+/// How the judged attempt is closed. A routed attempt is still active and the
+/// judgment ends it with `finish_attempt`. A consumed host checkpoint already
+/// ended the attempt, so the judgment only records its evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptCloseMode {
+    Routed,
+    HostConsumed,
+}
+
+/// Inputs of one `test` or `audit` result judgment.
+struct PhaseResultInput<'a> {
+    path: &'a Path,
+    prompt: &'a Path,
+    task: &'a str,
+    phase: &'a str,
+    dispatched: ExitCode,
+    missing_host_checkpoint: bool,
+    route_digest: Option<&'a str>,
+    mode: AttemptCloseMode,
+    attempt_id: &'a str,
+    /// Kind of a failed routed dispatch. A host result passes `None`.
+    dispatch_failure: Option<&'a super::dispatch::PhaseFailure>,
+}
+
+/// Outcome of one judged `test` or `audit` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PhaseJudgment {
+    verdict: PhaseVerdict,
+    /// Failure kind of a failed result. `None` for a pass, a dangerous result,
+    /// a failed dispatch other than a format failure, and an unclassified result.
+    kind: Option<pipeline::failure_triage::FailureKind>,
+    /// An audit safety flag is set. It is read before the kind.
+    safety_flag: bool,
+    /// The dispatch used up the two-round format repair budget.
+    repair_rounds_exhausted: bool,
+}
+
+/// Failure kind of a placed result by the fixed judgment order: `Verdict`
+/// first, then `Pipeline Evidence`. A unique PASS with rejected evidence takes
+/// the kind of the evidence rejection.
+fn result_failure_kind(
+    result: &str,
+    phase: &str,
+    task: &str,
+) -> Option<pipeline::failure_triage::FailureKind> {
+    use pipeline::failure_triage::FailureKind;
+    let verdict = if phase == "test" {
+        test_verdict(result)
+    } else {
+        audit_verdict(result)
+    };
+    match verdict {
+        Err(error) if error.is_format() => Some(FailureKind::Format),
+        Err(_) => Some(FailureKind::Semantic),
+        Ok(()) => match structured_security_gate(result, phase, task) {
+            Ok(_) => Some(FailureKind::Semantic),
+            Err(EvidenceRejection::Format) => Some(FailureKind::Format),
+            Err(EvidenceRejection::Executor) => Some(FailureKind::ExecutorFailure),
+            Err(EvidenceRejection::Unclassified) => None,
+        },
+    }
+}
+
+/// Judge one placed `test` or `audit` result and record the outcome on the
+/// coordinator. Routed and host-subagent results share this judgment, so both
+/// modes have the same pass condition and the same evidence strings.
+#[cfg(test)]
+fn evaluate_phase_result(
+    state: &mut CoordinatorState,
+    input: &PhaseResultInput<'_>,
+) -> Result<PhaseVerdict, String> {
+    judge_phase_result(state, input).map(|judgment| judgment.verdict)
+}
+
+/// The shared judgment of `evaluate_phase_result`, with the failure kind.
+fn judge_phase_result(
+    state: &mut CoordinatorState,
+    input: &PhaseResultInput<'_>,
+) -> Result<PhaseJudgment, String> {
+    let PhaseResultInput {
+        path,
+        prompt,
+        task,
+        phase,
+        dispatched,
+        missing_host_checkpoint,
+        route_digest,
+        mode,
+        attempt_id,
+        dispatch_failure,
+    } = *input;
     let result_section = if phase == "test" {
         "Test Results"
     } else {
@@ -2764,7 +5018,19 @@ fn guarded_phase_dispatch(
     let text = fs::read_to_string(prompt)
         .map_err(|e| format!("{phase} result prompt unavailable: {e}"))?;
     let result = task_result(&text, result_section, task).unwrap_or_default();
-    let safety_status = structured_security_gate(&result, phase, task);
+    // A rejected writeback leaves no result section in the prompt. The safety
+    // flags of the rejected payload still precede the failure kind.
+    let rejected = match dispatch_failure {
+        Some(
+            super::dispatch::PhaseFailure::Format
+            | super::dispatch::PhaseFailure::RepairRoundsExhausted,
+        ) => routed_phase_receipt_path(path, prompt, task, phase)
+            .ok()
+            .and_then(|receipt| fs::read_to_string(receipt).ok()),
+        _ => None,
+    };
+    let safety_status =
+        structured_security_gate(rejected.as_deref().unwrap_or(&result), phase, task);
     let repo_root = path
         .parent()
         .and_then(Path::parent)
@@ -2775,47 +5041,71 @@ fn guarded_phase_dispatch(
         .then(|| repeated_repair_failure(&text, task, repo_root))
         .flatten();
     let safety_stop = phase == "audit"
-        && safety_status.is_some_and(|status| {
+        && safety_status.is_ok_and(|status| {
             status.security_failed
                 || status.requires_out_of_allowlist_fix
                 || status.high_or_critical_finding_open
         });
     let dangerous = safety_stop || design_defect_reason.is_some();
-    let passed = dispatched == ExitCode::Success
+    // A reported pass without engine evidence is a self-reported result and stays NotRun.
+    let claims_pass = result
+        .lines()
+        .filter_map(|line| pipeline::task_spec::receipt_field(line, "Verdict"))
+        .any(|value| value.eq_ignore_ascii_case("PASS") || value.eq_ignore_ascii_case("NotRun"));
+    let not_run = (phase == "test" && claims_pass)
+        .then(|| {
+            super::converge_check::consumer_task_evidence(repo_root, prompt, &text, task).err()
+        })
+        .flatten();
+    if let Some(reason) = &not_run {
+        eprintln!(
+            "gal pipeline: task {task}: {}",
+            super::converge_check::consumer_not_run_summary(reason)
+        );
+    }
+    let passed = !missing_host_checkpoint
+        && dispatched == ExitCode::Success
         && if phase == "test" {
-            test_verdict(&result).is_ok()
-                && safety_status.is_some_and(|status| {
+            not_run.is_none()
+                && test_verdict(&result).is_ok()
+                && safety_status.is_ok_and(|status| {
                     !status.security_failed
                         && !status.requires_out_of_allowlist_fix
                         && !status.high_or_critical_finding_open
                 })
         } else {
             audit_verdict(&result).is_ok()
-                && safety_status.is_some_and(|status| {
+                && safety_status.is_ok_and(|status| {
                     !status.security_failed
                         && !status.requires_out_of_allowlist_fix
                         && !status.high_or_critical_finding_open
                 })
         };
-    state
-        .finish_attempt(
-            &attempt_id,
-            Some(format!(
-                "{phase}-dispatch:{dispatched:?};verdict:{}{}",
-                if passed {
-                    "pass"
-                } else if dangerous {
-                    "security-or-protected-path"
-                } else {
-                    "fail"
-                },
-                coordinator_route_digest
-                    .as_deref()
-                    .map(|digest| format!(";route_digest={digest}"))
-                    .unwrap_or_default()
-            )),
-        )
-        .map_err(|e| e.to_string())?;
+    let route_suffix = route_digest
+        .map(|digest| format!(";route_digest={digest}"))
+        .unwrap_or_default();
+    let evidence = format!(
+        "{phase}-dispatch:{dispatched:?};verdict:{}{route_suffix}",
+        if passed {
+            "pass"
+        } else if dangerous {
+            "security-or-protected-path"
+        } else if not_run.is_some() {
+            "not-run"
+        } else {
+            "fail"
+        },
+    );
+    match mode {
+        AttemptCloseMode::Routed => {
+            state
+                .finish_attempt(attempt_id, Some(evidence))
+                .map_err(|e| e.to_string())?;
+        }
+        AttemptCloseMode::HostConsumed => {
+            state.last_verified_evidence = Some(evidence);
+        }
+    }
     let verdict = if dangerous {
         PhaseVerdict::SecurityOrProtectedPath
     } else if passed {
@@ -2823,6 +5113,33 @@ fn guarded_phase_dispatch(
     } else {
         PhaseVerdict::Fail
     };
+    let kind = if passed || dangerous {
+        None
+    } else if let Some(failure) = dispatch_failure {
+        // A failed dispatch carries its own kind.
+        match failure {
+            super::dispatch::PhaseFailure::Format => {
+                Some(pipeline::failure_triage::FailureKind::Format)
+            }
+            super::dispatch::PhaseFailure::Executor
+            | super::dispatch::PhaseFailure::RouteUnresolvable(_) => {
+                Some(pipeline::failure_triage::FailureKind::ExecutorFailure)
+            }
+            _ => None,
+        }
+    } else if missing_host_checkpoint || dispatched != ExitCode::Success {
+        None
+    } else {
+        result_failure_kind(&result, phase, task)
+    };
+    let repair_rounds_exhausted = !passed
+        && !dangerous
+        && matches!(
+            dispatch_failure,
+            Some(super::dispatch::PhaseFailure::RepairRoundsExhausted)
+        );
+    let format_failure = kind == Some(pipeline::failure_triage::FailureKind::Format);
+    let executor_failure = kind == Some(pipeline::failure_triage::FailureKind::ExecutorFailure);
     if dangerous {
         if safety_stop {
             state.next_action = NextAction::Blocked {
@@ -2837,19 +5154,102 @@ fn guarded_phase_dispatch(
                 .map_err(|error| error.to_string())?;
         }
     } else if passed {
-        state.last_verified_evidence = Some(format!(
-            "{phase}-verdict:pass{}",
-            coordinator_route_digest
-                .as_deref()
-                .map(|digest| format!(";route_digest={digest}"))
-                .unwrap_or_default()
-        ));
-    } else {
+        state.last_verified_evidence = Some(format!("{phase}-verdict:pass{route_suffix}"));
+    } else if !format_failure && !executor_failure && !repair_rounds_exhausted {
+        // A format failure, an executor failure and an exhausted repair budget
+        // consume no attempt. The caller resends, redispatches or stops.
         state.record_retry(format!("{phase}-verdict-failed"));
     }
+    Ok(PhaseJudgment {
+        verdict,
+        kind,
+        safety_flag: safety_stop,
+        repair_rounds_exhausted,
+    })
+}
+
+/// The action that follows a passing `test` or `audit` judgment: a passing
+/// TEST moves on to AUDIT and a passing AUDIT moves on to convergence.
+fn next_action_after_pass(task: &str, phase: &str) -> Option<NextAction> {
+    match phase {
+        "test" => Some(NextAction::ResumeTask {
+            task_id: task.to_string(),
+            phase: "audit".into(),
+        }),
+        "audit" => Some(NextAction::StartTask {
+            task_id: task.to_string(),
+            phase: "converge".into(),
+        }),
+        _ => None,
+    }
+}
+
+/// Apply the routed follow-up of a judged host result to the coordinator: a
+/// pass advances past the judged phase, and a scheduled retry goes to fix
+/// mode, the same as the routed segment loop.
+fn host_judgment_follow_up(
+    state: &mut CoordinatorState,
+    task: &str,
+    phase: &str,
+    verdict: PhaseVerdict,
+) {
+    match verdict {
+        PhaseVerdict::Pass => {
+            if let Some(action) = next_action_after_pass(task, phase) {
+                if matches!(&action, NextAction::StartTask { phase, .. } if phase == "converge") {
+                    state.phase = "converge".into();
+                }
+                state.next_action = action;
+            }
+        }
+        _ => {
+            if let NextAction::RetryTask {
+                task_id, attempt, ..
+            } = state.next_action.clone()
+            {
+                state.next_action = NextAction::RetryTask {
+                    task_id,
+                    phase: "fix".into(),
+                    attempt,
+                };
+            }
+        }
+    }
+}
+
+/// Consume a host checkpoint and judge its result as one step. The consume
+/// step ends the host attempt, the judge step records the outcome, and the
+/// persistence callback runs exactly once with both applied, so a consumed
+/// but not yet judged state never reaches disk.
+fn host_consume_then_judge(
+    state: &mut CoordinatorState,
+    consume: impl FnOnce(&mut CoordinatorState) -> Result<(), String>,
+    judge: impl FnOnce(&mut CoordinatorState) -> Result<Option<PhaseVerdict>, String>,
+    mut persist: impl FnMut(&CoordinatorState) -> Result<(), String>,
+) -> Result<Option<PhaseVerdict>, String> {
+    consume(state)?;
+    let verdict = judge(state)?;
+    persist(state)?;
+    Ok(verdict)
+}
+
+/// Close one guarded phase. The regression terminal records are published
+/// first, with the revision the coordinator is about to hold, and the
+/// coordinator write that retires the driver envelope follows. An owner that
+/// stops between the two leaves an open envelope next to complete terminal
+/// records, which is the state explicit recovery accepts. A failed terminal
+/// publication returns before the coordinator write, so the envelope stays open.
+pub(super) fn publish_guarded_close(
+    state: &CoordinatorState,
+    path: &Path,
+    regression_driver: super::dispatch::RegressionDriver,
+    phase: &str,
+) -> Result<(), String> {
+    regression_driver.close(state.revision)?;
+    #[cfg(test)]
+    super::dispatch::recovery_stage("regression terminal published")?;
     atomic_write(path, &serde_json::to_vec_pretty(state).unwrap_or_default())
-        .map_err(|e| format!("{phase} terminal persistence failed: {e}"))?;
-    Ok((dispatched, verdict))
+        .map_err(|e| format!("{phase} terminal persistence failed: {e}"))
 }
 
 /// Keep the task's retry handoff in step with one guarded `test` or `audit`
@@ -2926,6 +5326,22 @@ fn retry_handoff_heading(task: &str, origin: &str) -> String {
     format!("#### Retry Handoff — {task} / {origin}")
 }
 
+/// Replace ASCII and full-width semicolons outside backtick code spans with
+/// periods. Text inside a code span is returned unchanged.
+pub(crate) fn clean_prompt_prose(text: &str) -> String {
+    let mut in_code = false;
+    text.chars()
+        .map(|ch| match ch {
+            '`' => {
+                in_code = !in_code;
+                ch
+            }
+            ';' | '\u{FF1B}' if !in_code => '.',
+            _ => ch,
+        })
+        .collect()
+}
+
 /// Half-open line range of the `### Handoff Notes` body under `## Status`.
 fn handoff_notes_range(lines: &[String]) -> Option<(usize, usize)> {
     let status = lines.iter().position(|line| line.trim() == "## Status")?;
@@ -2996,6 +5412,7 @@ fn attempt_lines(
     failure: &str,
     head: &str,
 ) -> Vec<String> {
+    let failure = clean_prompt_prose(failure);
     vec![
         format!("  {number}. {date} — {origin} verdict failed ({failure})."),
         "     - Result: Failed verdict recorded at this commit. No fix commit yet.".into(),
@@ -3032,7 +5449,7 @@ fn write_retry_handoff(
     }
     let (start, end) = handoff_notes_range(&lines).expect("handoff notes exist after creation");
     let heading = retry_handoff_heading(task, origin);
-    let problem = format!("{origin} verdict failed ({failure}).");
+    let problem = clean_prompt_prose(&format!("{origin} verdict failed ({failure})."));
     match open_handoff_block(&lines, (start, end), &heading) {
         Some((index, block_end)) => {
             if let Some(problem_line) =
@@ -3104,6 +5521,7 @@ fn resolve_retry_handoff(prompt: &str, task: &str, origin: &str, confirmation: &
     let Some((index, block_end)) = open_handoff_block(&lines, notes, &heading) else {
         return prompt.to_string();
     };
+    let confirmation = clean_prompt_prose(confirmation);
     for line in &mut lines[index + 1..block_end] {
         if line.trim() == "- Status: OPEN" {
             *line = "- Status: RESOLVED".into();
@@ -3112,6 +5530,30 @@ fn resolve_retry_handoff(prompt: &str, task: &str, origin: &str, confirmation: &
         }
     }
     render_lines(&lines, prompt)
+}
+
+pub(super) fn recovery_owner_alive(owner: &serde_json::Value) -> bool {
+    #[cfg(test)]
+    if std::env::var_os("GAL_TEST_RECOVERY_OWNER_ALIVE").is_some() {
+        static OBSERVATIONS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        return OBSERVATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+    }
+    let Some(pid) = owner["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid != 0)
+    else {
+        return false;
+    };
+    recovery_owner_observed_alive(
+        owner["process_birth"].as_str(),
+        dispatch::dispatch::process_birth_identity(pid).as_deref(),
+    )
+}
+
+fn recovery_owner_observed_alive(recorded: Option<&str>, observed: Option<&str>) -> bool {
+    matches!((recorded, observed), (Some(a), Some(b)) if !a.is_empty() && a == b)
 }
 
 fn process_is_running(pid: u32) -> bool {
@@ -3155,9 +5597,35 @@ fn repo_snapshot(root: &str) -> Result<(String, String), String> {
     Ok((head, digest(&diff.stdout)))
 }
 
-struct EntryLock(PathBuf);
+pub(crate) struct OperationCustody {
+    _lock: EntryLock,
+}
+
+impl super::usage_capture::HoldsCustody for OperationCustody {}
+
+impl OperationCustody {
+    pub(crate) fn acquire(worktree: &Path, scope: &str) -> Result<Self, String> {
+        let worktree = fs::canonicalize(worktree).map_err(|e| e.to_string())?;
+        let worktree = super::pipeline_execution::resolve_worktree_root(&worktree);
+        if scope.is_empty()
+            || scope.starts_with('.')
+            || !scope
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        {
+            return Err("invalid operation custody scope".into());
+        }
+        let root = worktree.join(".dev/pipeline").join(scope);
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        EntryLock::acquire(root.join(".operation-custody"))
+            .map(|lock| Self { _lock: lock })
+            .map_err(|e| format!("operation custody unavailable: {e}"))
+    }
+}
+
+pub(super) struct EntryLock(PathBuf);
 impl EntryLock {
-    fn acquire(path: PathBuf) -> std::io::Result<Self> {
+    pub(super) fn acquire(path: PathBuf) -> std::io::Result<Self> {
         fs::create_dir(&path)?;
         Ok(Self(path))
     }
@@ -3173,6 +5641,14 @@ fn path_matches(a: &str, b: &str) -> bool {
     norm(a).eq_ignore_ascii_case(&norm(b))
 }
 
+fn read_grant_stores(plugin: &Path, control: &Path) -> Result<(Value, Value), String> {
+    let grant = read_bounded(&plugin.join("ready-grant.json"))
+        .map_err(|_| "host-continuation-not-ready: ready grant missing or invalid")?;
+    let record = read_bounded(control)
+        .map_err(|_| "host-continuation-not-ready: control grant missing or invalid")?;
+    Ok((grant, record))
+}
+
 fn consume_grant(
     plugin: &Path,
     control: &Path,
@@ -3185,10 +5661,7 @@ fn consume_grant(
         .join(".entry-lock");
     let _lock = EntryLock::acquire(lock_path)
         .map_err(|e| format!("host-continuation-not-ready: grant lock unavailable: {e}"))?;
-    let mut grant = read_bounded(&plugin.join("ready-grant.json"))
-        .map_err(|_| "host-continuation-not-ready: ready grant missing or invalid")?;
-    let mut record = read_bounded(control)
-        .map_err(|_| "host-continuation-not-ready: control grant missing or invalid")?;
+    let (mut grant, mut record) = read_grant_stores(plugin, control)?;
     if grant.get("state").and_then(Value::as_str) != Some("ReadyGrant") {
         return Err("host-continuation-not-ready: grant is stale or already consumed".into());
     }
@@ -3274,95 +5747,198 @@ fn start_guarded_pipeline_observation(
             .into_iter()
             .next()
     });
-    let allowed_files = task
-        .as_deref()
-        .map(|task| pipeline::task_spec::extract_plan_affected_file_paths(&text, task))
-        .unwrap_or_default();
     super::report_capture::PipelineObservation::start(
         repo,
         &parsed.prompt,
-        json!({"command":"pipeline", "action":format!("{:?}", parsed.action),"task":task,"phase":parsed.phase,"allowed_files":allowed_files}),
+        observation_request(
+            &format!("{:?}", parsed.action),
+            task.as_deref(),
+            &parsed.phase,
+            &text,
+        ),
     )
+}
+
+/// The observation record of one guarded entry. Its `allowed_files` is
+/// telemetry only: when the task's Files field cannot be parsed, the array is
+/// empty and `allowed_files_error` carries the reason.
+fn observation_request(
+    action: &str,
+    task: Option<&str>,
+    phase: &str,
+    prompt: &str,
+) -> serde_json::Value {
+    let (allowed_files, error) =
+        match task.map(|task| pipeline::task_spec::parse_plan_task_files(prompt, task)) {
+            Some(Ok(paths)) => (paths, None),
+            Some(Err(error)) => (Vec::new(), Some(error.to_string())),
+            None => (Vec::new(), None),
+        };
+    let mut request = json!({"command":"pipeline", "action":action,"task":task,"phase":phase,"allowed_files":allowed_files});
+    if let Some(error) = error {
+        request["allowed_files_error"] = json!(error);
+    }
+    request
+}
+
+fn require_supported_recovery_contract(args: &EntryArgs) -> Result<(), String> {
+    let Some(binding) = args.recovery.as_ref() else {
+        return Ok(());
+    };
+    // Only the regression selection has a versioned bounded successor binding.
+    // A fix operation does not depend on the acceptance mode.
+    if binding.request.operation == RecoveryOperationKind::Fix {
+        return Ok(());
+    }
+    let prompt = fs::read_to_string(&args.prompt)
+        .map_err(|error| format!("recovery prompt unavailable: {error}"))?;
+    match pipeline::task_spec::acceptance_mode(&prompt, &binding.request.task_id)
+        .map_err(|error| error.to_string())?
+    {
+        None => Ok(()),
+        Some(_) => Err("scope-gap: versioned recovery requires bounded successor binding".into()),
+    }
+}
+
+fn read_guarded_prompt(prompt: &Path) -> Result<(PathBuf, Vec<u8>), String> {
+    let canonical_prompt =
+        fs::canonicalize(prompt).map_err(|error| format!("prompt unavailable: {error}"))?;
+    let prompt_bytes =
+        fs::read(&canonical_prompt).map_err(|error| format!("prompt unavailable: {error}"))?;
+    Ok((canonical_prompt, prompt_bytes))
 }
 
 pub(crate) fn cmd_guarded_pipeline_entry_inner(
     args: &[String],
     repair: &mut Option<super::format_repair::RepairInvocation>,
     one_shot_route: Option<dispatch::cli::RoutedRouteBinding>,
+    custody: Option<&OperationCustody>,
 ) -> ExitCode {
-    let parsed = parse(args).ok();
-    let worktree = super::pipeline_execution::current_worktree_root().ok();
-    let mut observation = parsed
-        .as_ref()
-        .zip(worktree.as_ref())
-        .and_then(|(parsed, repo)| {
-            let observe_before_grant = safe_scope(&parsed.prompt).ok().is_some_and(|scope| {
-                let root = repo.join(".dev/pipeline").join(scope);
-                root.is_dir()
-                    && (parsed.action != ContinuationAction::Entry
-                        || super::usage::git_common_dir_in(repo)
-                            .ok()
-                            .is_some_and(|common| {
-                                !matches!(
-                                    super::report_capture::resolve_run(
-                                        &common,
-                                        &root.join("preflight.receipt.md"),
-                                    ),
-                                    super::report_capture::RunAssociation::None
-                                )
-                            }))
-            });
-            observe_before_grant
-                .then(|| start_guarded_pipeline_observation(parsed, repo))
-                .flatten()
-        });
-    let result = guarded_pipeline_entry(args, repair, one_shot_route, &mut observation);
-    if let Some(mut observation) = observation {
-        if parsed
-            .as_ref()
-            .is_some_and(|parsed| parsed.action != ContinuationAction::Status)
-        {
-            let state = parsed
-                .as_ref()
-                .zip(worktree.as_ref())
-                .and_then(|(parsed, repo)| {
-                    let scope = safe_scope(&parsed.prompt).ok()?;
-                    serde_json::from_slice::<CoordinatorState>(
-                        &fs::read(
-                            repo.join(".dev/pipeline")
-                                .join(scope)
-                                .join("coordinator.json"),
-                        )
-                        .ok()?,
-                    )
-                    .ok()
-                });
-            let completed = result == ExitCode::Success
-                && state
-                    .as_ref()
-                    .is_some_and(|state| state.next_action == NextAction::Complete);
-            let reason = match state.as_ref().map(|state| &state.next_action) {
-                Some(NextAction::Blocked { reason }) if reason.starts_with("design-defect:") => {
-                    "design-defect"
-                }
-                Some(NextAction::Blocked { reason }) if reason == "retry-limit-exhausted" => {
-                    "retry-ceiling"
-                }
-                Some(NextAction::AwaitOrchestrator { .. }) => "task-quality-unanswered",
-                _ => "preflight-rejected",
+    let mut parsed = match parse(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("gal pipeline: {error}");
+            return ExitCode::Usage;
+        }
+    };
+    parsed.route_binding = one_shot_route;
+    if parsed.action == ContinuationAction::RecoverOperation && parsed.route_binding.is_some() {
+        return fail("recovery does not accept one-shot route options");
+    }
+    if parsed.phase == "converge" && parsed.route_binding.is_some() {
+        eprintln!("gal pipeline: converge does not accept one-shot route options");
+        return ExitCode::Usage;
+    }
+    if let Err(error) = require_supported_recovery_contract(&parsed) {
+        return fail(error);
+    }
+    if is_fresh_entry(&parsed) {
+        let canonical_prompt = match read_guarded_prompt(&parsed.prompt) {
+            Ok((canonical_prompt, _)) => canonical_prompt,
+            Err(error) => return fail(error),
+        };
+        let scope = match safe_scope(&canonical_prompt) {
+            Ok(scope) => scope,
+            Err(error) => return fail(error),
+        };
+        let worktree =
+            match super::pipeline_execution::current_worktree_root().and_then(fs::canonicalize) {
+                Ok(worktree) => worktree,
+                Err(error) => return fail(format!("worktree unavailable: {error}")),
             };
-            let handback = result != ExitCode::Success
-                || state.as_ref().is_some_and(|state| {
-                    matches!(
-                        state.next_action,
-                        NextAction::Complete
-                            | NextAction::AwaitOrchestrator { .. }
-                            | NextAction::Blocked { .. }
-                            | NextAction::RetryTask { .. }
-                    )
-                });
-            if handback {
-                observation.terminate_pipeline(completed, reason);
+        let root = worktree.join(".dev/pipeline").join(&scope);
+        if custody.is_none()
+            && safe_scope(&parsed.prompt).is_ok_and(|raw_scope| raw_scope == scope)
+            && fs::symlink_metadata(&root)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            let plugin = match std::env::var_os("PLUGIN_DATA") {
+                Some(plugin) => PathBuf::from(plugin),
+                None => return fail("host-continuation-not-ready: plugin grant store unavailable"),
+            };
+            if let Err(error) = read_grant_stores(&plugin, &root.join("codex-hook-grant.json")) {
+                return fail(error);
+            }
+        }
+    }
+    let worktree = super::pipeline_execution::current_worktree_root().ok();
+    let owned_custody = match worktree.as_ref() {
+        _ if custody.is_some() => None,
+        Some(worktree) if parsed.action != ContinuationAction::Status => {
+            let scope = match safe_scope(&parsed.prompt) {
+                Ok(scope) => scope,
+                Err(error) => return fail(error),
+            };
+            match OperationCustody::acquire(worktree, &scope) {
+                Ok(token) => Some(token),
+                Err(error) => return fail(error),
+            }
+        }
+        _ => None,
+    };
+    let mut observation = worktree.as_ref().and_then(|repo| {
+        let observe_before_grant = safe_scope(&parsed.prompt).ok().is_some_and(|scope| {
+            let root = repo.join(".dev/pipeline").join(scope);
+            root.is_dir()
+                && (parsed.action != ContinuationAction::Entry
+                    || super::usage::git_common_dir_in(repo)
+                        .ok()
+                        .is_some_and(|common| {
+                            !matches!(
+                                super::report_capture::resolve_run(
+                                    &common,
+                                    &root.join("preflight.receipt.md"),
+                                ),
+                                super::report_capture::RunAssociation::None
+                            )
+                        }))
+        });
+        observe_before_grant
+            .then(|| start_guarded_pipeline_observation(&parsed, repo))
+            .flatten()
+    });
+    let coordinator = worktree.as_ref().and_then(|repo| {
+        let scope = safe_scope(&parsed.prompt).ok()?;
+        Some(
+            repo.join(".dev/pipeline")
+                .join(scope)
+                .join("coordinator.json"),
+        )
+    });
+    let read_coordinator = || coordinator.as_ref().and_then(|path| fs::read(path).ok());
+    let next_action = |bytes: &Option<Vec<u8>>| {
+        serde_json::from_slice::<CoordinatorState>(bytes.as_deref()?)
+            .ok()
+            .map(|state| state.next_action)
+    };
+    let before = read_coordinator();
+    let result = guarded_pipeline_entry(
+        parsed.clone(),
+        repair,
+        &mut observation,
+        custody.or(owned_custody.as_ref()),
+    );
+    if let Some(mut observation) = observation {
+        if parsed.action != ContinuationAction::Status {
+            observation.refresh_association();
+            let after = read_coordinator();
+            // A refused run that changed nothing did not reach this decision itself.
+            let decided = result == ExitCode::Success || before != after;
+            let action = next_action(&after);
+            match action.as_ref() {
+                // Completion has no later step, so the persisted decision is enough.
+                Some(NextAction::Complete) => observation.terminate_pipeline(None),
+                Some(NextAction::Blocked { reason }) if decided => {
+                    if classify_blocked_reason(reason) == BlockedReason::Unlisted {
+                        eprintln!(
+                            "gal pipeline: unlisted blocked reason keeps the operation open: {reason}"
+                        );
+                    }
+                    if let Some(stop) = usage_stop_reason(action.as_ref()) {
+                        observation.terminate_pipeline(Some(stop));
+                    }
+                }
+                _ => {}
             }
         }
         observation.finish(
@@ -3373,31 +5949,68 @@ pub(crate) fn cmd_guarded_pipeline_entry_inner(
     result
 }
 
-fn guarded_pipeline_entry(
-    args: &[String],
-    repair: &mut Option<super::format_repair::RepairInvocation>,
-    one_shot_route: Option<dispatch::cli::RoutedRouteBinding>,
-    observation: &mut Option<super::report_capture::PipelineObservation>,
-) -> ExitCode {
-    let mut parsed = match parse(args) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("gal pipeline: {e}");
-            return ExitCode::Usage;
-        }
-    };
-    parsed.route_binding = one_shot_route;
-    if parsed.phase == "converge" && parsed.route_binding.is_some() {
-        eprintln!("gal pipeline: converge does not accept one-shot route options");
-        return ExitCode::Usage;
+/// What a coordinator `Blocked` reason means for the pipeline operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockedReason {
+    /// Continuing needs a human or orchestrator decision. Carries the usage stop reason.
+    Stops(&'static str),
+    /// The flow continues on its own, so the operation stays open.
+    Checkpoint,
+    /// Not classified. The operation stays open.
+    Unlisted,
+}
+
+/// A coordinator stop prefix maps through the shared handback table.
+fn classify_blocked_reason(reason: &str) -> BlockedReason {
+    if let Some(token) = super::pipeline_handback_check::blocked_reason_stop_token(reason) {
+        return if token == "format-repair" {
+            BlockedReason::Checkpoint
+        } else {
+            BlockedReason::Stops(token)
+        };
     }
-    let canonical_prompt = match fs::canonicalize(&parsed.prompt) {
-        Ok(p) => p,
-        Err(e) => return fail(format!("prompt unavailable: {e}")),
+    match reason {
+        "retry-limit-exhausted" => BlockedReason::Stops("retry-ceiling"),
+        "security-or-protected-path-finding" => BlockedReason::Stops("security-protected-path"),
+        "boundary-violation" | "boundary-widening-recheck-failed" => {
+            BlockedReason::Stops("boundary-scope-decision")
+        }
+        "entry-latch-pending" | "host-checkpoint-pending" | "attempt-owner-unknown" => {
+            BlockedReason::Checkpoint
+        }
+        _ if reason.starts_with("host-close:") => BlockedReason::Checkpoint,
+        _ => BlockedReason::Unlisted,
+    }
+}
+
+/// The usage stop reason of a coordinator action that terminally stops a guarded run.
+fn usage_stop_reason(action: Option<&NextAction>) -> Option<&'static str> {
+    let Some(NextAction::Blocked { reason }) = action else {
+        return None;
     };
-    let prompt_bytes = match fs::read(&canonical_prompt) {
-        Ok(b) => b,
-        Err(e) => return fail(format!("prompt unavailable: {e}")),
+    match classify_blocked_reason(reason) {
+        BlockedReason::Stops(stop) => Some(stop),
+        BlockedReason::Checkpoint | BlockedReason::Unlisted => None,
+    }
+}
+
+/// Binds the entry decision to the exact preflight receipt bytes. The embedded text keeps this
+/// version provable after a later preflight rewrites the receipt file.
+fn embed_entry_receipt(binding: &mut Value, path: &Path, receipt: &str) {
+    binding["receipt_path"] = json!(path.to_string_lossy());
+    binding["receipt_sha256"] = json!(digest(receipt.as_bytes()));
+    binding["receipt_text"] = json!(receipt);
+}
+
+fn guarded_pipeline_entry(
+    parsed: EntryArgs,
+    repair: &mut Option<super::format_repair::RepairInvocation>,
+    observation: &mut Option<super::report_capture::PipelineObservation>,
+    custody: Option<&OperationCustody>,
+) -> ExitCode {
+    let (canonical_prompt, prompt_bytes) = match read_guarded_prompt(&parsed.prompt) {
+        Ok(prompt) => prompt,
+        Err(error) => return fail(error),
     };
     let mut prompt_hash = digest(&prompt_bytes);
     let worktree_canon =
@@ -3411,7 +6024,7 @@ fn guarded_pipeline_entry(
         Err(e) => return fail(e),
     };
     let root = worktree_canon.join(".dev/pipeline").join(&scope);
-    if let Some(exit) = continuation(&parsed, &root, repair, observation) {
+    if let Some(exit) = continuation(&parsed, &root, custody, repair, observation, false, None) {
         return exit;
     }
     let coordinator_path = root.join("coordinator.json");
@@ -3424,7 +6037,9 @@ fn guarded_pipeline_entry(
             Err(error) => return fail(format!("coordinator unavailable: {error}")),
         };
         if existing.profile == ContinuationProfile::CodexStopV1 {
-            if let Some(exit) = reconcile_attempt(&root, &coordinator_path, &mut existing) {
+            if let Some(exit) =
+                reconcile_attempt(&root, &coordinator_path, &mut existing, custody.is_some())
+            {
                 return exit;
             }
             if existing.active_attempt.is_some() {
@@ -3533,6 +6148,10 @@ fn guarded_pipeline_entry(
     state.next_action = NextAction::Blocked {
         reason: "entry-latch-pending".into(),
     };
+    // Every entry refusal above wrote nothing. The coordinator writes start here.
+    if let Err(error) = open_resumed_operation(observation) {
+        return fail(error);
+    }
     let coordinator_path = root.join("coordinator.json");
     if let Some(bytes) = prior_generation {
         let generation_path = root
@@ -3685,7 +6304,8 @@ fn guarded_pipeline_entry(
     if before_snapshot != after_snapshot {
         return fail("entry-preflight-worktree-binding-changed");
     }
-    let binding = json!({"prompt_sha256":prompt_hash,"worktree":worktree,"head":after_snapshot.0,"dirty_diff_sha256":after_snapshot.1,"receipt_sha256":digest(receipt.as_bytes()),"receipt_path":receipt_path.to_string_lossy(),"executable_sha256":running_hash,"installed_executable_sha256":installed_hash});
+    let mut binding = json!({"prompt_sha256":prompt_hash,"worktree":worktree,"head":after_snapshot.0,"dirty_diff_sha256":after_snapshot.1,"executable_sha256":running_hash,"installed_executable_sha256":installed_hash});
+    embed_entry_receipt(&mut binding, &receipt_path, &receipt);
     if let Err(e) = atomic_write(
         &root.join("entry-binding.json"),
         &serde_json::to_vec_pretty(&binding).unwrap_or_default(),
@@ -3733,9 +6353,491 @@ fn guarded_pipeline_entry(
 }
 
 #[cfg(test)]
+pub(super) fn recovery_fixture_request_digest(
+    root: &Path,
+    evidence: &str,
+    attempt: &str,
+    task: &str,
+) -> String {
+    let binding = read_recovery_investigation_in(
+        root,
+        Path::new("fixture.prompt.md"),
+        evidence,
+        attempt,
+        "test",
+        Some(task),
+    )
+    .unwrap();
+    digest(&serde_json::to_vec(&binding.request).unwrap())
+}
+
+#[cfg(test)]
+pub(super) fn verify_recovery_fixture(root: &Path, evidence: &str, attempt: &str, task: &str) {
+    let prompt = root.join(".dev/plans/fixture.prompt.md");
+    let binding =
+        read_recovery_investigation_in(root, &prompt, evidence, attempt, "test", Some(task))
+            .unwrap();
+    let args = EntryArgs {
+        prompt: prompt.into(),
+        phase: "test".into(),
+        task: Some(task.into()),
+        action: ContinuationAction::RecoverOperation,
+        host_resume: None,
+        recovery: Some(binding),
+        phase_supplied: true,
+        route_binding: None,
+    };
+    continuation(
+        &args,
+        &root.join(".dev/pipeline/fixture"),
+        None,
+        &mut None,
+        &mut None,
+        false,
+        None,
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn historical_source_versions() {
+        let receipt = "run_id: entry-run\noverall: pass\n";
+        let mut binding = serde_json::json!({"head":"base"});
+        super::embed_entry_receipt(
+            &mut binding,
+            std::path::Path::new("preflight.receipt.md"),
+            receipt,
+        );
+        assert_eq!(binding["receipt_text"], receipt);
+        assert_eq!(binding["receipt_path"], "preflight.receipt.md");
+        assert_eq!(binding["receipt_sha256"], super::digest(receipt.as_bytes()));
+        assert_eq!(binding["head"], "base");
+    }
+    #[test]
+    fn recovery_successor_attempt_must_be_unused() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(super::ensure_successor_attempt_unused(root.path(), "candidate").is_ok());
+        std::fs::create_dir(root.path().join("candidate")).unwrap();
+        assert!(super::ensure_successor_attempt_unused(root.path(), "candidate").is_err());
+    }
+    #[test]
+    fn recovery_without_coordinator_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let error = super::read_recovery_investigation_in(
+            root.path(),
+            std::path::Path::new("fixture.prompt.md"),
+            "missing",
+            "attempt",
+            "test",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("recovery coordinator unavailable"),
+            "{error}"
+        );
+        assert!(!root.path().join(".dev").exists());
+    }
+
+    #[test]
+    fn recovery_options_reject_incomplete_and_mixed_requests() {
+        let cases: &[&[&str]] = &[
+            &["--recover-attempt", "attempt"],
+            &["--recovery-evidence", "evidence"],
+            &["--recover-attempt", "", "--recovery-evidence", "evidence"],
+            &[
+                "--recover-attempt",
+                "attempt",
+                "--recover-attempt",
+                "other",
+                "--recovery-evidence",
+                "evidence",
+            ],
+            &[
+                "--recover-attempt",
+                "attempt",
+                "--recovery-evidence",
+                "evidence",
+                "--phase",
+                "audit",
+            ],
+            &[
+                "--recover-attempt",
+                "attempt",
+                "--recovery-evidence",
+                "evidence",
+                "--phase",
+                "implement",
+            ],
+            &[
+                "--recover-attempt",
+                "attempt",
+                "--recovery-evidence",
+                "evidence",
+                "--phase",
+                "test",
+                "--resume",
+            ],
+        ];
+        for case in cases {
+            let mut args = vec!["pipeline".to_string(), "plan.prompt.md".to_string()];
+            args.extend(case.iter().map(|s| s.to_string()));
+            assert!(super::parse(&args).is_err(), "{case:?}");
+        }
+    }
+
+    #[test]
+    fn recovery_investigation_checks_schema_and_paths() {
+        use std::{fs, path::Path};
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_root = fs::canonicalize(dir.path()).unwrap();
+        let root = canonical_root.as_path();
+        assert!(std::process::Command::new("git")
+            .current_dir(root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial"
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let evidence = ".dev/pipeline/plan/task/recovery/attempt.json";
+        let mut state =
+            pipeline::coordinator::CoordinatorState::new_legacy("plan", "prompt", "task", "test");
+        state.accounting_run = Some(pipeline::usage::binding::RunIdentity {
+            version: 1,
+            run_id: "run".into(),
+            canonical_worktree: "root".into(),
+            plan_scope: "plan".into(),
+            host_session: None,
+            host_window: None,
+        });
+        state.execution_binding = Some(pipeline::coordinator::ExecutionBinding {
+            version: 1,
+            binding_scope: "scope".into(),
+            worktree_root: "root".into(),
+            executable_path: "exe".into(),
+            executable_sha256: "hash".into(),
+        });
+        let state_path = root.join(".dev/pipeline/plan/coordinator.json");
+        fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let binding = serde_json::json!({"schema_version":1,"canonical_worktree":"root","canonical_prompt_path":"prompt","plan_scope":"plan","run_id":"run","task_id":"task","phase":"test","commit":"commit","prompt_sha256":"prompt","execution_binding_sha256":"binding","baseline_sha256":"baseline","authority":{"kind":"regression","argv":[],"acceptance_sha256":"hash"}});
+        let key = super::super::dispatch::operation_key(&binding).unwrap();
+        let runtime = format!(".dev/pipeline/plan/task/operations/{key}/attempt/claim.json");
+        let claim = serde_json::json!({"schema_version":1,"record_kind":"claim","binding":binding,"operation_key":key,"attempt_id":"attempt","original_lineage_id":"attempt","predecessor_attempt_id":null,"owner":{"pid":1,"process_birth":null},"driver_attempt":null,"coordinator_revision":null});
+        fs::create_dir_all(root.join(evidence).parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join(&runtime).parent().unwrap()).unwrap();
+        let claim_bytes = serde_json::to_vec(&claim).unwrap();
+        fs::write(root.join(&runtime), &claim_bytes).unwrap();
+        let value = serde_json::json!({"schema_version":1,"record_kind":"investigation_v1","predecessor_attempt_id":"attempt","expected_revision":7,"operation_key":key,"binding_digest":key,"reason":"investigate","refs":[{"kind":"claim","path":runtime,"sha256":super::digest(&claim_bytes)}]});
+        let check = || {
+            super::read_recovery_investigation_in(
+                root,
+                Path::new("plan.prompt.md"),
+                evidence,
+                "attempt",
+                "test",
+                Some("task"),
+            )
+        };
+        fs::write(root.join(evidence), value.to_string()).unwrap();
+        let request = check().unwrap().request;
+        assert_eq!(request.expected_revision, 7);
+        assert_eq!(
+            request.recovery_evidence_sha256,
+            super::digest(value.to_string().as_bytes())
+        );
+        assert_eq!(request.prompt_sha256, state.prompt_sha256);
+        assert_eq!(
+            request.execution_binding_sha256,
+            state.execution_binding.as_ref().unwrap().digest().unwrap()
+        );
+        for (field, replacement) in [
+            ("schema_version", serde_json::json!(2)),
+            ("record_kind", serde_json::json!("wrong")),
+            ("reason", serde_json::json!("  ")),
+            ("refs", serde_json::json!([])),
+            ("binding_digest", serde_json::json!("wrong")),
+            ("unexpected", serde_json::json!(true)),
+        ] {
+            let mut invalid = value.clone();
+            invalid[field] = replacement;
+            fs::write(root.join(evidence), invalid.to_string()).unwrap();
+            assert!(check().is_err(), "{field}");
+        }
+        for field in [
+            "schema_version",
+            "record_kind",
+            "predecessor_attempt_id",
+            "expected_revision",
+            "operation_key",
+            "binding_digest",
+            "reason",
+            "refs",
+        ] {
+            let mut invalid = value.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            fs::write(root.join(evidence), invalid.to_string()).unwrap();
+            assert!(check().is_err(), "missing {field}");
+        }
+        for (field, replacement) in [
+            ("kind", "unknown"),
+            ("path", "../escape"),
+            ("path", "/absolute"),
+            ("path", ".dev/pipeline/plan/task/recovery/attempt.json"),
+            ("sha256", "invalid"),
+        ] {
+            let mut invalid = value.clone();
+            invalid["refs"][0][field] = replacement.into();
+            fs::write(root.join(evidence), invalid.to_string()).unwrap();
+            assert!(check().is_err(), "ref {field}: {replacement}");
+        }
+        fs::write(root.join(evidence), value.to_string()).unwrap();
+        assert!(super::read_recovery_investigation_in(
+            root,
+            Path::new("plan.prompt.md"),
+            &runtime,
+            "attempt",
+            "test",
+            Some("task")
+        )
+        .is_err());
+        #[cfg(unix)]
+        {
+            let target = root.join("claim-target");
+            fs::rename(root.join(&runtime), &target).unwrap();
+            std::os::unix::fs::symlink(&target, root.join(&runtime)).unwrap();
+            assert!(check().is_err());
+        }
+        #[cfg(windows)]
+        {
+            let target = root.join("claim-target");
+            fs::copy(root.join(&runtime), &target).unwrap();
+            let link = root.join("linked-claim");
+            if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+                fs::remove_file(root.join(&runtime)).unwrap();
+                fs::rename(&link, root.join(&runtime)).unwrap();
+                assert!(check().is_err());
+            }
+        }
+        fs::write(
+            root.join(evidence),
+            b"{\"schema_version\":1,\"schema_version\":1}",
+        )
+        .unwrap();
+        assert!(check().is_err());
+        fs::write(root.join(evidence), b"{").unwrap();
+        assert!(check().is_err());
+    }
+
+    #[test]
+    fn recovery_fix_request_names_the_dispatch_phase_of_the_fix_coordinator_phase() {
+        use std::{fs, path::Path};
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial"
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let task = format!("{}-{:02}", 'T', 1);
+        let mut state = pipeline::coordinator::CoordinatorState::new_legacy(
+            "plan",
+            "prompt",
+            task.as_str(),
+            "fix",
+        );
+        state.accounting_run = Some(pipeline::usage::binding::RunIdentity {
+            version: 1,
+            run_id: "run".into(),
+            canonical_worktree: "root".into(),
+            plan_scope: "plan".into(),
+            host_session: None,
+            host_window: None,
+        });
+        state.execution_binding = Some(pipeline::coordinator::ExecutionBinding {
+            version: 1,
+            binding_scope: "scope".into(),
+            worktree_root: "root".into(),
+            executable_path: "exe".into(),
+            executable_sha256: "hash".into(),
+        });
+        let state_path = root.join(".dev/pipeline/plan/coordinator.json");
+        fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let binding = serde_json::json!({"schema_version":1,"canonical_worktree":"root","canonical_prompt_path":"prompt","plan_scope":"plan","run_id":"run","task_id":task,"phase":"fix","commit":"commit","prompt_sha256":"prompt","execution_binding_sha256":"binding","baseline_sha256":"baseline","authority":{"kind":"fix","fix_authority_sha256":"authority"}});
+        let key = super::super::dispatch::operation_key(&binding).unwrap();
+        let runtime = format!(".dev/pipeline/plan/{task}/operations/{key}/attempt/claim.json");
+        let claim = serde_json::json!({"schema_version":1,"record_kind":"claim","binding":binding,"operation_key":key,"attempt_id":"attempt","original_lineage_id":"attempt","predecessor_attempt_id":null,"owner":{"pid":1,"process_birth":null},"driver_attempt":null,"coordinator_revision":null});
+        let evidence = format!(".dev/pipeline/plan/{task}/recovery/attempt.json");
+        fs::create_dir_all(root.join(&evidence).parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join(&runtime).parent().unwrap()).unwrap();
+        let claim_bytes = serde_json::to_vec(&claim).unwrap();
+        fs::write(root.join(&runtime), &claim_bytes).unwrap();
+        let value = serde_json::json!({"schema_version":1,"record_kind":"investigation_v1","predecessor_attempt_id":"attempt","expected_revision":0,"operation_key":key,"binding_digest":key,"reason":"investigate","refs":[{"kind":"claim","path":runtime,"sha256":super::digest(&claim_bytes)}]});
+        fs::write(root.join(&evidence), value.to_string()).unwrap();
+        let read = |phase: &str| {
+            super::read_recovery_investigation_in(
+                &root,
+                Path::new("plan.prompt.md"),
+                &evidence,
+                "attempt",
+                phase,
+                Some(task.as_str()),
+            )
+        };
+        let request = read("implement").unwrap().request;
+        assert_eq!(
+            request.operation,
+            pipeline::coordinator::RecoveryOperationKind::Fix
+        );
+        assert_eq!(request.phase, "fix");
+        assert!(
+            read("test").is_err(),
+            "a fix coordinator phase is no test request"
+        );
+        assert!(read("audit").is_err());
+        state.phase = "test".into();
+        fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(
+            read("implement").is_err(),
+            "a test coordinator phase is no fix request"
+        );
+    }
+
+    #[test]
+    fn recovery_action_rejects_unknown_and_duplicate_fields() {
+        let task = format!("{}-{:02}", 'T', 1);
+        let action = serde_json::json!({
+            "kind": "recover_operation",
+            "binding": {
+                "request": {
+                    "expected_revision": 1, "operation": "regression", "plan_scope": "plan",
+                    "run_id": "run", "task_id": task, "phase": "test",
+                    "predecessor_attempt_id": "attempt", "operation_key": "key",
+                    "prompt_sha256": "prompt", "execution_binding_sha256": "binding",
+                    "commit": "commit", "recovery_evidence_sha256": "evidence"
+                },
+                "recovery_evidence": format!(".dev/pipeline/plan/{task}/recovery/attempt.json")
+            }
+        });
+        let args = |value: String| vec!["pipeline".into(), "plan.prompt.md".into(), value];
+        assert_eq!(
+            super::parse(&args(action.to_string())).unwrap().action,
+            super::ContinuationAction::RecoverOperation
+        );
+        let mut extra = action.clone();
+        extra["binding"]["unexpected"] = true.into();
+        assert!(super::parse(&args(extra.to_string())).is_err());
+        let duplicate = action.to_string().replacen(
+            "\"kind\":\"recover_operation\"",
+            "\"kind\":\"recover_operation\",\"kind\":\"recover_operation\"",
+            1,
+        );
+        assert!(super::parse(&args(duplicate)).is_err());
+    }
+
+    #[test]
+    fn retained_operation_custody_stops_same_scope() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().join(".dev/pipeline/guide");
+        std::fs::create_dir_all(root.join(".operation-custody")).unwrap();
+        assert!(super::OperationCustody::acquire(repo.path(), "guide").is_err());
+        assert!(root.join(".operation-custody").is_dir());
+        assert!(super::OperationCustody::acquire(repo.path(), "other").is_ok());
+    }
+
     fn fixture_task_id() -> String {
         format!("{}-{:02}", 'T', 1)
+    }
+
+    #[test]
+    fn workdir_observation_publisher_reuses_frozen_sample() {
+        use pipeline::{report::EvidenceStore, usage::Publication};
+
+        let common = tempfile::tempdir().unwrap();
+        let store = EvidenceStore::open(common.path()).unwrap();
+        let capture = PhaseEvidenceCapture {
+            run_id: "fixture-run".into(),
+            task: fixture_task_id(),
+            phase: "test".into(),
+            attempt: "fixture-attempt".into(),
+            prompt_sha256: "a".repeat(64),
+            head_sha: "b".repeat(40),
+            membership: None,
+            snapshots: Default::default(),
+            workdir_observation_store: Some(store.clone()),
+        };
+        let observed = WorktreeObservation {
+            status: WorktreeObservationStatus::ObservedChange,
+            sampled_before: "epoch+10s".into(),
+            sampled_after: "epoch+11s".into(),
+            before_paths_sha256: Some(digest(b"[]")),
+            after_paths_sha256: Some(digest(br#"["changed.txt"]"#)),
+            changed_paths: Some(vec!["changed.txt".into()]),
+        };
+        let sample = WorkdirObservationSample {
+            terminal_state: Some(&TerminalState::WorkdirChanged),
+            worktree: Some(&observed),
+            recorded_at_unix_ms: 11_500,
+        };
+        let publish = |sample| capture.publish_workdir_observation(&store, sample);
+        let read = || {
+            store
+                .read(&capture.run_id, "workdir-observation-fixture-attempt")
+                .unwrap()
+        };
+
+        assert_eq!(publish(&sample).unwrap(), Publication::Published);
+        let first = read();
+        assert_eq!(first.recorded_at_unix_ms, sample.recorded_at_unix_ms);
+        assert_eq!(first.content["sampled_before"], observed.sampled_before);
+        assert_eq!(first.content["sampled_after"], observed.sampled_after);
+        assert_eq!(publish(&sample).unwrap(), Publication::Replayed);
+        assert_eq!(read(), first);
+
+        let conflicting_sample = WorkdirObservationSample {
+            terminal_state: Some(&TerminalState::NoReceipt),
+            worktree: None,
+            ..sample
+        };
+        let error = publish(&conflicting_sample).unwrap_err();
+        assert!(
+            error.contains("already exists with different content"),
+            "{error}"
+        );
+        assert_eq!(read(), first);
     }
 
     #[test]
@@ -3893,19 +6995,19 @@ mod tests {
         };
         assert_eq!(
             structured_security_gate(&evidence("fail", "completed"), "audit", &task),
-            Some(failed)
+            Ok(failed)
         );
         assert_eq!(
             structured_security_gate(&evidence("pass", "completed"), "audit", &task),
-            Some(safe)
+            Ok(safe)
         );
         assert_eq!(
             structured_security_gate(&evidence("pass", "started"), "audit", &task),
-            None
+            Err(EvidenceRejection::Format)
         );
         assert_eq!(
             structured_security_gate("audit found a protected path", "audit", &task),
-            None
+            Err(EvidenceRejection::Format)
         );
         assert_eq!(
             structured_security_gate(
@@ -3917,11 +7019,29 @@ mod tests {
                 "audit",
                 &task
             ),
-            None
+            Err(EvidenceRejection::Format)
         );
     }
 
     use super::*;
+
+    #[test]
+    fn carried_entry_fresh_and_resume_classification() {
+        let prompt = format!(".dev/plans/carried-entry-{}.prompt.md", std::process::id());
+        let fresh = parse(&["pipeline".into(), prompt.clone()]).unwrap();
+        assert!(is_fresh_entry(&fresh));
+        let resume = parse(&[
+            "pipeline".into(),
+            prompt,
+            "--resume".into(),
+            "--task".into(),
+            format!("T-{:02}", 1),
+            "--phase".into(),
+            "implement".into(),
+        ])
+        .unwrap();
+        assert!(!is_fresh_entry(&resume));
+    }
 
     fn linked_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
@@ -4065,6 +7185,14 @@ mod tests {
     }
 
     #[test]
+    fn recovery_owner_liveness_only_refuses_positive_identity() {
+        assert!(recovery_owner_observed_alive(Some("birth"), Some("birth")));
+        assert!(!recovery_owner_observed_alive(Some("birth"), None));
+        assert!(!recovery_owner_observed_alive(None, None));
+        assert!(!recovery_owner_observed_alive(Some("birth"), Some("other")));
+    }
+
+    #[test]
     fn recovery_classifier_accepts_only_guarded_entry() {
         let prompt = format!(".dev/plans/recovery-entry-{}.prompt.md", std::process::id());
         let entry = vec!["pipeline".into(), prompt.clone()];
@@ -4144,6 +7272,64 @@ mod tests {
         )
     }
 
+    #[test]
+    fn canonical_execution_criterion_artifact_set_refuses_missing_or_empty_files() {
+        let task = format!("T-{:02}", 1);
+        let prompt = |files: &str| {
+            format!("## Tasks\n\n- [ ] {task} — Touches `src/narrative.rs`.\n{files}")
+        };
+        assert_eq!(
+            super::criterion_artifact_paths(
+                &prompt("  - **Files**: `src/declared.rs`\n"),
+                std::iter::once(task.as_str()),
+            ),
+            Ok(std::collections::BTreeSet::from([
+                "src/declared.rs".to_string()
+            ]))
+        );
+        for files in ["", "  - **Files**:\n"] {
+            let error =
+                super::criterion_artifact_paths(&prompt(files), std::iter::once(task.as_str()))
+                    .unwrap_err();
+            assert!(
+                error.contains(&format!("invalid Files field for {task}")),
+                "{files:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_execution_observation_records_files_or_the_parser_error() {
+        let task = format!("T-{:02}", 1);
+        let prompt = |files: &str| {
+            format!("## Tasks\n\n- [ ] {task} — Touches `src/narrative.rs`.\n{files}")
+        };
+        let valid = super::observation_request(
+            "Resume",
+            Some(&task),
+            "test",
+            &prompt("  - **Files**: `src/declared.rs`\n"),
+        );
+        assert_eq!(
+            valid["allowed_files"],
+            serde_json::json!(["src/declared.rs"])
+        );
+        assert!(valid.get("allowed_files_error").is_none(), "{valid}");
+        for files in ["", "  - **Files**:\n"] {
+            let refused = super::observation_request("Resume", Some(&task), "test", &prompt(files));
+            assert_eq!(refused["allowed_files"], serde_json::json!([]));
+            assert_eq!(
+                refused["allowed_files_error"],
+                serde_json::json!(pipeline::task_spec::parse_plan_task_files(
+                    &prompt(files),
+                    &task
+                )
+                .unwrap_err()
+                .to_string())
+            );
+        }
+    }
+
     fn tid(n: u32) -> String {
         format!("T-{n:02}")
     }
@@ -4185,6 +7371,110 @@ mod tests {
                 "{phase:?} must fail closed"
             );
         }
+    }
+
+    fn semicolon_outside_code_span(line: &str) -> bool {
+        let mut in_code = false;
+        line.chars().any(|ch| match ch {
+            '`' => {
+                in_code = !in_code;
+                false
+            }
+            ';' | '\u{FF1B}' => !in_code,
+            _ => false,
+        })
+    }
+
+    fn handoff_block_lines<'a>(text: &'a str, task: &str, origin: &str) -> Vec<&'a str> {
+        let heading = retry_handoff_heading(task, origin);
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.trim() == heading)
+            .expect("retry handoff heading written");
+        let end = lines[start + 1..]
+            .iter()
+            .position(|line| line.trim_start().starts_with("#### ") || line.starts_with("## "))
+            .map_or(lines.len(), |offset| start + 1 + offset);
+        lines[start..end].to_vec()
+    }
+
+    #[test]
+    fn prompt_prose_semicolon_cleaner_replaces_only_outside_code_spans() {
+        assert_eq!(
+            clean_prompt_prose("a; b `c;d` e\u{FF1B} f"),
+            "a. b `c;d` e. f"
+        );
+        assert_eq!(clean_prompt_prose("no marks"), "no marks");
+    }
+
+    #[test]
+    fn prompt_prose_semicolon_open_and_append_write_no_prose_semicolon() {
+        let task = format!("T-{:02}", 1);
+        let first = write_retry_handoff(
+            &fixture_prompt(),
+            &task,
+            "TEST",
+            "lint; fmt `x;y`",
+            DATE,
+            "abc123",
+        );
+        let second = write_retry_handoff(
+            &first,
+            &task,
+            "TEST",
+            "second; attempt\u{FF1B} done",
+            DATE,
+            "def456",
+        );
+
+        let block = handoff_block_lines(&second, &task, "TEST");
+        for line in &block {
+            assert!(!semicolon_outside_code_span(line), "{line}");
+        }
+        assert!(block.iter().any(|line| line.contains(&format!(
+            "  1. {DATE} — TEST verdict failed (lint. fmt `x;y`)."
+        ))));
+        assert!(block.iter().any(|line| line.contains(&format!(
+            "  2. {DATE} — TEST verdict failed (second. attempt. done)."
+        ))));
+        assert!(block
+            .iter()
+            .any(|line| line.contains("     - Commit: def456")));
+
+        let open = extract_open_retry_handoff(&second, &task).expect("one OPEN handoff");
+        assert_eq!(open.origin_phase, "TEST");
+        assert!(open
+            .problem
+            .contains("TEST verdict failed (second. attempt. done)."));
+        assert_eq!(
+            count(&second, &format!("#### Retry Handoff — {task} / TEST")),
+            1
+        );
+    }
+
+    #[test]
+    fn prompt_prose_semicolon_resolve_writes_no_prose_semicolon() {
+        let task = format!("T-{:02}", 1);
+        let opened = write_retry_handoff(
+            &fixture_prompt(),
+            &task,
+            "TEST",
+            "test-verdict-failed",
+            DATE,
+            "abc123",
+        );
+        let resolved = resolve_retry_handoff(&opened, &task, "TEST", "pass; confirmed `a;b`");
+
+        let block = handoff_block_lines(&resolved, &task, "TEST");
+        for line in &block {
+            assert!(!semicolon_outside_code_span(line), "{line}");
+        }
+        assert!(block.iter().any(|line| line.trim() == "- Status: RESOLVED"));
+        assert!(block
+            .iter()
+            .any(|line| line.contains("- Next human step: pass. confirmed `a;b`")));
+        assert!(extract_open_retry_handoff(&resolved, &task).is_err());
     }
 
     #[test]
@@ -4386,6 +7676,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bounded_results_fill_real_records_guarded_placement() {
+        let fixture = super::super::dispatch::bounded_fill_fixture::build();
+        let mut manifest = guarded_placement_manifest(&fixture.root);
+        manifest.prompt = fixture.source.clone();
+        manifest.task = fixture.task.clone();
+        std::fs::write(&manifest.spec_path, &fixture.spec).unwrap();
+        manifest.spec_sha256 = format!("{:x}", sha2::Sha256::digest(fixture.spec.as_bytes()));
+        let receipt_path = manifest.receipt_path.as_ref().unwrap();
+        std::fs::write(receipt_path, &fixture.receipt).unwrap();
+        let filled = super::super::dispatch::validate_bounded_host_receipt(
+            &manifest,
+            fixture.prompt.as_bytes(),
+            fixture.receipt.as_bytes(),
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&filled)
+            .contains(&serde_json::to_string(&fixture.result).unwrap()));
+        let mut repair = None;
+        let placement_kind = std::cell::Cell::new(None);
+        let mut placement = guarded_host_placement(
+            &manifest,
+            fixture.prompt.as_bytes(),
+            &mut repair,
+            &placement_kind,
+        );
+        placement(fixture.receipt.as_bytes()).unwrap();
+        let written = std::fs::read_to_string(&fixture.source).unwrap();
+        assert!(written.contains(&serde_json::to_string(&fixture.result).unwrap()));
+        assert_eq!(
+            std::fs::read(receipt_path).unwrap(),
+            fixture.receipt.as_bytes()
+        );
+        let _ = &fixture.temp;
+    }
+
     fn guarded_placement_manifest(root: &Path) -> dispatch::host_attempt_state::HostAttemptState {
         dispatch::host_attempt_state::HostAttemptState {
             attempt_id: "host_test".into(),
@@ -4429,7 +7755,13 @@ mod tests {
         let root = TempDir::new().unwrap();
         let manifest = guarded_placement_manifest(root.path());
         let mut repair = None;
-        let mut placement = guarded_host_placement(&manifest, b"not a task prompt", &mut repair);
+        let placement_kind = std::cell::Cell::new(None);
+        let mut placement = guarded_host_placement(
+            &manifest,
+            b"not a task prompt",
+            &mut repair,
+            &placement_kind,
+        );
         let error = placement(b"invalid receipt").unwrap_err();
 
         assert_eq!(
@@ -4450,7 +7782,9 @@ mod tests {
             tid(1)
         );
         let mut repair = None;
-        let mut placement = guarded_host_placement(&manifest, snapshot, &mut repair);
+        let placement_kind = std::cell::Cell::new(None);
+        let mut placement =
+            guarded_host_placement(&manifest, snapshot, &mut repair, &placement_kind);
         let error = placement(receipt.as_bytes()).unwrap_err();
 
         assert_eq!(
@@ -4480,7 +7814,9 @@ mod tests {
             invocation_id: "guarded-probe".into(),
             next_round: 1,
         });
-        let mut placement = guarded_host_placement(&manifest, snapshot.as_bytes(), &mut repair);
+        let placement_kind = std::cell::Cell::new(None);
+        let mut placement =
+            guarded_host_placement(&manifest, snapshot.as_bytes(), &mut repair, &placement_kind);
         let result = placement(original.as_bytes());
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(digest(original.as_bytes()), original_digest);
@@ -4488,13 +7824,875 @@ mod tests {
         assert!(String::from_utf8_lossy(&written).contains("Evidence:"));
         drop(placement);
 
+        let placement_kind = std::cell::Cell::new(None);
         let mut missing_evidence =
-            guarded_host_placement(&manifest, snapshot.as_bytes(), &mut repair);
+            guarded_host_placement(&manifest, snapshot.as_bytes(), &mut repair, &placement_kind);
         let error =
             missing_evidence(b"Command: guarded tester\nEvidence: result missing\n").unwrap_err();
         assert_eq!(
             error.outcome,
             dispatch::run::HostAttemptPlacementOutcome::RejectedBeforeWrite
+        );
+
+        drop(missing_evidence);
+        let bounded = snapshot.replace("## Test Results","  - **Acceptance Contract**: {\"version\":1,\"mode\":\"final-only\"}\n\n## Test Results");
+        let placement_kind = std::cell::Cell::new(None);
+        let mut bounded_placement =
+            guarded_host_placement(&manifest, bounded.as_bytes(), &mut repair, &placement_kind);
+        let error = bounded_placement(original.as_bytes()).unwrap_err();
+        assert_eq!(
+            error.outcome,
+            dispatch::run::HostAttemptPlacementOutcome::RejectedBeforeWrite
+        );
+        assert_eq!(
+            std::fs::read(&manifest.prompt).unwrap(),
+            written,
+            "missing bounded proof must not alter the prompt"
+        );
+    }
+
+    /// A coordinator path and a prompt with one AUDIT result for the shared judgment.
+    fn host_verdict_fixture(receipt: &str) -> (TempDir, PathBuf, PathBuf, String) {
+        let root = TempDir::new().unwrap();
+        let task = fixture_task_id();
+        let scope = root.path().join(".dev/pipeline/verdict");
+        fs::create_dir_all(&scope).unwrap();
+        let prompt = root.path().join(".dev/plans/verdict.prompt.md");
+        fs::create_dir_all(prompt.parent().unwrap()).unwrap();
+        fs::write(
+            &prompt,
+            format!(
+                "# Verdict\n\n## Tasks\n\n- [ ] {task} — Work.\n\n## Review Results\n\n{receipt}\n"
+            ),
+        )
+        .unwrap();
+        (root, scope.join("coordinator.json"), prompt, task)
+    }
+
+    fn host_verdict_audit_receipt(task: &str, marker: &str) -> String {
+        format!(
+            "### [{task}] 2026-11-28\n<!-- AUDIT_REVIEW: {marker} -->\nPipeline Evidence: {{\"schema_version\":1,\"task_id\":\"{task}\",\"repair_round\":0,\"attempt_id\":\"attempt-1\",\"implement_fix_attempt_id\":null,\"prompt_sha256\":\"{}\",\"head_sha\":\"{}\",\"producer\":\"AUDITOR\",\"executor_terminal_state\":\"completed\",\"security_gate\":\"pass\",\"requires_out_of_allowlist_fix\":false,\"gates\":[{{\"gate_id\":\"cli\",\"premise_id\":\"parse\",\"premise_text\":\"parse evidence\",\"outcome\":\"pass\",\"findings\":[]}}]}}",
+            "a".repeat(64),
+            "b".repeat(40)
+        )
+    }
+
+    fn host_verdict_state(task: &str) -> CoordinatorState {
+        let mut state = CoordinatorState::new_legacy("verdict", "hash", task.to_string(), "audit");
+        state.claim_attempt("attempt-1".into()).unwrap();
+        state
+    }
+
+    fn host_verdict_judge(
+        state: &mut CoordinatorState,
+        path: &Path,
+        prompt: &Path,
+        task: &str,
+        mode: AttemptCloseMode,
+    ) -> PhaseVerdict {
+        evaluate_phase_result(
+            state,
+            &PhaseResultInput {
+                path,
+                prompt,
+                task,
+                phase: "audit",
+                dispatched: ExitCode::Success,
+                missing_host_checkpoint: false,
+                route_digest: None,
+                mode,
+                attempt_id: "attempt-1",
+                dispatch_failure: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn host_verdict_shared_function_matches_routed_result() {
+        for marker in ["CLEAR", "FINDINGS-OPEN"] {
+            let task = fixture_task_id();
+            let (_root, path, prompt, task) =
+                host_verdict_fixture(&host_verdict_audit_receipt(&task, marker));
+            let mut routed = host_verdict_state(&task);
+            let mut host = host_verdict_state(&task);
+            // A consumed host checkpoint has already ended the attempt.
+            host.active_attempt = None;
+            let routed_verdict =
+                host_verdict_judge(&mut routed, &path, &prompt, &task, AttemptCloseMode::Routed);
+            let host_verdict = host_verdict_judge(
+                &mut host,
+                &path,
+                &prompt,
+                &task,
+                AttemptCloseMode::HostConsumed,
+            );
+            assert_eq!(routed_verdict, host_verdict, "{marker}");
+            assert_eq!(
+                routed_verdict == PhaseVerdict::Pass,
+                marker == "CLEAR",
+                "{marker}"
+            );
+            assert_eq!(routed.last_verified_evidence, host.last_verified_evidence);
+            assert_eq!(routed.next_action, host.next_action);
+            assert!(routed.active_attempt.is_none());
+        }
+    }
+
+    #[test]
+    fn host_verdict_consume_and_judgment_are_one_write() {
+        let task = fixture_task_id();
+        let (_root, path, prompt, task) =
+            host_verdict_fixture(&host_verdict_audit_receipt(&task, "CLEAR"));
+        let mut state = host_verdict_state(&task);
+        let mut writes = Vec::new();
+        let verdict = host_consume_then_judge(
+            &mut state,
+            |state| {
+                state.active_attempt = None;
+                state.next_action = NextAction::ResumeTask {
+                    task_id: state.task_id.clone(),
+                    phase: "audit".into(),
+                };
+                Ok(())
+            },
+            |state| {
+                let verdict = host_verdict_judge(
+                    state,
+                    &path,
+                    &prompt,
+                    &task,
+                    AttemptCloseMode::HostConsumed,
+                );
+                host_judgment_follow_up(state, &task, "audit", verdict);
+                Ok(Some(verdict))
+            },
+            |state| {
+                writes.push(state.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(verdict, Some(PhaseVerdict::Pass));
+        assert_eq!(writes.len(), 1);
+        assert!(!matches!(
+            &writes[0].next_action,
+            NextAction::ResumeTask { phase, .. } if phase == "audit"
+        ));
+        assert_eq!(
+            writes[0].last_verified_evidence.as_deref(),
+            Some("audit-verdict:pass")
+        );
+
+        let mut state = host_verdict_state(&task);
+        let mut calls = 0;
+        let refused = host_consume_then_judge(
+            &mut state,
+            |_| Ok(()),
+            |_| Ok(None),
+            |_| {
+                calls += 1;
+                Err("disk full".to_string())
+            },
+        );
+        assert!(refused.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn host_verdict_overwrites_same_phase_resume() {
+        for (marker, phase) in [("CLEAR", "audit"), ("FINDINGS-OPEN", "audit")] {
+            let task = fixture_task_id();
+            let (_root, path, prompt, task) =
+                host_verdict_fixture(&host_verdict_audit_receipt(&task, marker));
+            let mut state = host_verdict_state(&task);
+            state.active_attempt = None;
+            state.next_action = NextAction::ResumeTask {
+                task_id: task.clone(),
+                phase: phase.into(),
+            };
+            let verdict = host_verdict_judge(
+                &mut state,
+                &path,
+                &prompt,
+                &task,
+                AttemptCloseMode::HostConsumed,
+            );
+            host_judgment_follow_up(&mut state, &task, phase, verdict);
+            assert!(
+                !matches!(&state.next_action, NextAction::ResumeTask { phase: p, .. } if p == phase),
+                "{marker}: {:?}",
+                state.next_action
+            );
+        }
+        assert_eq!(
+            next_action_after_pass(&fixture_task_id(), "test"),
+            Some(NextAction::ResumeTask {
+                task_id: fixture_task_id(),
+                phase: "audit".into()
+            })
+        );
+    }
+
+    #[test]
+    fn stop_vocabulary_usage_reason_uses_the_shared_mapping() {
+        let blocked = |reason: &str| NextAction::Blocked {
+            reason: reason.into(),
+        };
+        for (reason, expected) in [
+            ("format-repair:test", None),
+            ("format-repair-exhausted:test", Some("gal-defect")),
+            ("executor-failure:audit", Some("gal-defect")),
+            ("design-defect:gate", Some("design-defect")),
+            ("retry-limit-exhausted", Some("retry-ceiling")),
+            ("something-else", None),
+        ] {
+            assert_eq!(
+                usage_stop_reason(Some(&blocked(reason))),
+                expected,
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            usage_stop_reason(Some(&NextAction::AwaitOrchestrator {
+                checkpoint_id: "checkpoint".into()
+            })),
+            None
+        );
+        assert_eq!(usage_stop_reason(Some(&NextAction::Complete)), None);
+        assert_eq!(usage_stop_reason(None), None);
+    }
+
+    #[test]
+    fn pipeline_terminal_decisions() {
+        for action in [
+            NextAction::AwaitOrchestrator {
+                checkpoint_id: "checkpoint".into(),
+            },
+            NextAction::RetryTask {
+                task_id: fixture_task_id(),
+                phase: "test".into(),
+                attempt: 2,
+            },
+            NextAction::ResumeTask {
+                task_id: fixture_task_id(),
+                phase: "audit".into(),
+            },
+            NextAction::StartTask {
+                task_id: fixture_task_id(),
+                phase: "test".into(),
+            },
+        ] {
+            assert_eq!(usage_stop_reason(Some(&action)), None, "{action:?}");
+        }
+        for reason in [
+            "security-or-protected-path-finding",
+            "boundary-violation",
+            "boundary-widening-recheck-failed",
+        ] {
+            let expected = if reason.starts_with("security") {
+                "security-protected-path"
+            } else {
+                "boundary-scope-decision"
+            };
+            assert_eq!(
+                classify_blocked_reason(reason),
+                BlockedReason::Stops(expected),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_reason_classification_is_exhaustive() {
+        let literals = [
+            "attempt-owner-unknown",
+            "boundary-violation",
+            "boundary-widening-recheck-failed",
+            "design-defect:blocked",
+            "entry-latch-pending",
+            "executor-failure:fix",
+            "format-repair-exhausted:test",
+            "format-repair:test",
+            "host-checkpoint-pending",
+            "host-close:completed",
+            "retry-limit-exhausted",
+            "security-or-protected-path-finding",
+        ];
+        for reason in literals {
+            let class = classify_blocked_reason(reason);
+            assert_ne!(class, BlockedReason::Unlisted, "{reason}");
+            if let BlockedReason::Stops(stop) = class {
+                assert!(super::super::usage::is_stop_reason(stop), "{reason}");
+            }
+        }
+        // Every literal written at a Blocked construction site must be listed above.
+        for source in [
+            include_str!("pipeline_driver.rs"),
+            include_str!("../../../pipeline/src/coordinator.rs"),
+        ] {
+            let product = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+            for site in product.split("NextAction::Blocked {").skip(1) {
+                let body = site.split('}').next().unwrap_or_default();
+                if let Some(literal) = body
+                    .split_once("reason: \"")
+                    .and_then(|(_, rest)| rest.split_once('"'))
+                    .map(|(literal, _)| literal)
+                    .filter(|literal| !literal.contains('{'))
+                {
+                    assert!(literals.contains(&literal), "{literal}");
+                }
+            }
+        }
+        assert_eq!(
+            classify_blocked_reason("something-else"),
+            BlockedReason::Unlisted
+        );
+    }
+    #[test]
+    fn failure_kind_verdict_precedes_evidence() {
+        use pipeline::failure_triage::FailureKind;
+        let task = fixture_task_id();
+        let broken = "Pipeline Evidence: {not json";
+        for (result, phase, expected) in [
+            (
+                format!("Verdict: FAIL\n{broken}"),
+                "test",
+                FailureKind::Semantic,
+            ),
+            (
+                format!("Verdict: blocked\n{broken}"),
+                "test",
+                FailureKind::Semantic,
+            ),
+            (
+                format!("Verdict: PASS\n{broken}"),
+                "test",
+                FailureKind::Format,
+            ),
+            (broken.to_string(), "test", FailureKind::Format),
+            (
+                format!("Verdict: MAYBE\n{broken}"),
+                "test",
+                FailureKind::Format,
+            ),
+            (
+                format!("<!-- AUDIT_REVIEW: FINDINGS-OPEN -->\n{broken}"),
+                "audit",
+                FailureKind::Semantic,
+            ),
+            (
+                format!("<!-- AUDIT_REVIEW: CLEAR -->\n{broken}"),
+                "audit",
+                FailureKind::Format,
+            ),
+            // A well-formed result that the judgment still fails is semantic.
+            (
+                host_verdict_audit_receipt(&task, "CLEAR"),
+                "audit",
+                FailureKind::Semantic,
+            ),
+        ] {
+            assert_eq!(
+                result_failure_kind(&result, phase, &task),
+                Some(expected),
+                "{result}"
+            );
+        }
+    }
+
+    #[test]
+    fn failure_kind_evidence_check_order() {
+        let task = fixture_task_id();
+        let valid = host_verdict_audit_receipt(&task, "CLEAR");
+        let completed = "\"executor_terminal_state\":\"completed\"";
+        let state = |value: &str| {
+            valid.replace(
+                completed,
+                &format!("\"executor_terminal_state\":\"{value}\""),
+            )
+        };
+        let bad_producer =
+            |text: String| text.replace("\"producer\":\"AUDITOR\"", "\"producer\":\"NOBODY\"");
+        let gate = |text: &str| structured_security_gate(text, "audit", &task);
+        assert!(gate(&valid).is_ok());
+        // The key set is checked before `executor_terminal_state`.
+        let missing_key = state("timeout").replace(",\"requires_out_of_allowlist_fix\":false", "");
+        assert_eq!(gate(&missing_key), Err(EvidenceRejection::Format));
+        // `executor_terminal_state` is checked before every other field.
+        for value in crate::commands::dispatch::REDISPATCHABLE_TERMINAL_STATES {
+            assert_eq!(
+                gate(&bad_producer(state(value))),
+                Err(EvidenceRejection::Executor),
+                "{value}"
+            );
+        }
+        for value in ["workdir-escape", "workdir-changed"] {
+            assert_eq!(
+                gate(&bad_producer(state(value))),
+                Err(EvidenceRejection::Unclassified),
+                "{value}"
+            );
+        }
+        assert_eq!(gate(&state("exploded")), Err(EvidenceRejection::Format));
+        assert_eq!(
+            gate(&bad_producer(valid.clone())),
+            Err(EvidenceRejection::Format)
+        );
+        assert_eq!(gate("no evidence line"), Err(EvidenceRejection::Format));
+        assert_eq!(
+            gate(&format!("{valid}\n{valid}")),
+            Err(EvidenceRejection::Format)
+        );
+        assert_eq!(
+            gate("Pipeline Evidence: [1, 2]"),
+            Err(EvidenceRejection::Format)
+        );
+    }
+
+    #[test]
+    fn failure_kind_host_close_errors_map_to_kinds() {
+        use super::super::dispatch::{
+            rejected_host_placement, uncertain_host_placement, PhaseFailure,
+        };
+        use dispatch::run::HostAttemptCloseError as Close;
+        let rejected = Close::Placement(rejected_host_placement("bad receipt"));
+        let uncertain = Close::Placement(uncertain_host_placement("prompt write failed"));
+        assert_eq!(
+            host_close_failure(&rejected, "test"),
+            HostCloseFailure::Kind(PhaseFailure::Format)
+        );
+        assert_eq!(
+            host_close_failure(&uncertain, "test"),
+            HostCloseFailure::Kind(PhaseFailure::Unclassified)
+        );
+        assert_eq!(
+            host_close_failure(&Close::NoWriteback, "fix"),
+            HostCloseFailure::Kind(PhaseFailure::Executor)
+        );
+        assert_eq!(
+            host_close_failure(&Close::NoWriteback, "implement"),
+            HostCloseFailure::Kind(PhaseFailure::Unclassified)
+        );
+        for phase in ["test", "audit", "fix"] {
+            assert_eq!(
+                host_close_failure(&Close::WorkdirChanged, phase),
+                HostCloseFailure::BoundaryRoute
+            );
+        }
+        for error in [
+            Close::Session,
+            Close::ModelEvidenceMissing,
+            Close::ModelTierMismatch,
+            Close::Lease,
+            Close::Identity,
+            Close::Claim,
+            Close::Mutex,
+            Close::Log,
+            Close::Receipt,
+            Close::Prompt,
+            Close::Cleanup,
+            Close::PlacedNotPublished,
+            Close::Manifest,
+            Close::Publish,
+        ] {
+            for phase in ["test", "audit", "fix", "implement"] {
+                assert_eq!(
+                    host_close_failure(&error, phase),
+                    HostCloseFailure::Kind(PhaseFailure::Unclassified),
+                    "{error:?} {phase}"
+                );
+            }
+        }
+        // A rejected placement takes the kind of the rejecting step.
+        assert_eq!(
+            host_resume_failure(&rejected, "test", Some(PhaseFailure::Executor)),
+            HostCloseFailure::Kind(PhaseFailure::Executor)
+        );
+        assert_eq!(
+            host_resume_failure(&rejected, "test", None),
+            HostCloseFailure::Kind(PhaseFailure::Format)
+        );
+        assert_eq!(
+            host_resume_failure(&uncertain, "test", Some(PhaseFailure::Format)),
+            HostCloseFailure::Kind(PhaseFailure::Unclassified)
+        );
+    }
+
+    #[test]
+    fn failure_kind_host_placement_step_kinds() {
+        use super::super::dispatch::PhaseFailure;
+        use super::super::format_repair::RepairInvocation;
+        let root = TempDir::new().unwrap();
+        let task = tid(11);
+        let snapshot = format!(
+            "# Plan\n\n## Tasks\n\n- [ ] {task} — step kinds\n\n## Test Results\n\n## Review Results\n"
+        );
+        let mut manifest = guarded_placement_manifest(root.path());
+        manifest.task = task.clone();
+        let step_kind = |repair: Option<u8>, snapshot: &str, receipt: &[u8]| {
+            let mut repair = repair.map(|next_round| RepairInvocation {
+                invocation_id: "step-kinds".into(),
+                next_round,
+            });
+            let kind = std::cell::Cell::new(None);
+            let mut placement =
+                guarded_host_placement(&manifest, snapshot.as_bytes(), &mut repair, &kind);
+            assert!(placement(receipt).is_err());
+            drop(placement);
+            kind.take()
+        };
+        assert_eq!(
+            step_kind(
+                Some(1),
+                &snapshot,
+                b"Command: one\nResult: PASS\nCommand: two\nResult: PASS\n"
+            ),
+            Some(PhaseFailure::Format)
+        );
+        assert_eq!(
+            step_kind(
+                Some(3),
+                &snapshot,
+                b"\xef\xbb\xbfCommand: cargo test\r\nResult: PASS\r\n"
+            ),
+            Some(PhaseFailure::RepairRoundsExhausted)
+        );
+        assert_eq!(
+            step_kind(None, &snapshot, b"invalid receipt"),
+            Some(PhaseFailure::Format)
+        );
+
+        // The observation step keeps the kind of its typed rejection.
+        let raw = host_verdict_audit_receipt(&task, "CLEAR").replace("AUDITOR", "TESTER");
+        let value: Value = serde_json::from_str(
+            raw.lines()
+                .find_map(|line| line.strip_prefix("Pipeline Evidence:"))
+                .unwrap(),
+        )
+        .unwrap();
+        let capture = |attempt: &str| PhaseEvidenceCapture {
+            run_id: "run-1".into(),
+            task: task.clone(),
+            phase: "test".into(),
+            attempt: attempt.into(),
+            prompt_sha256: "a".repeat(64),
+            head_sha: "b".repeat(40),
+            membership: None,
+            snapshots: std::collections::BTreeMap::new(),
+            workdir_observation_store: None,
+        };
+        let kind = |attempt: &str, raw: &str| {
+            capture(attempt)
+                .validate_criteria(&value, raw)
+                .unwrap_err()
+                .kind
+        };
+        assert_eq!(kind("attempt-2", &raw), PhaseFailure::Executor);
+        assert_eq!(kind("attempt-1", &raw), PhaseFailure::Unclassified);
+        assert_eq!(kind("attempt-1", "no evidence"), PhaseFailure::Format);
+    }
+
+    #[test]
+    fn failure_kind_safety_flags_precede_kind() {
+        let task = fixture_task_id();
+        let unmarked = host_verdict_audit_receipt(&task, "CLEAR")
+            .replace("<!-- AUDIT_REVIEW: CLEAR -->\n", "");
+        for (receipt, safety_flag, kind) in [
+            (
+                unmarked.replace("\"security_gate\":\"pass\"", "\"security_gate\":\"fail\""),
+                true,
+                None,
+            ),
+            (
+                unmarked.clone(),
+                false,
+                Some(pipeline::failure_triage::FailureKind::Format),
+            ),
+        ] {
+            let (_root, path, prompt, task) = host_verdict_fixture(&receipt);
+            let mut state = host_verdict_state(&task);
+            let judgment = judge_phase_result(
+                &mut state,
+                &PhaseResultInput {
+                    path: &path,
+                    prompt: &prompt,
+                    task: &task,
+                    phase: "audit",
+                    dispatched: ExitCode::Success,
+                    missing_host_checkpoint: false,
+                    route_digest: None,
+                    mode: AttemptCloseMode::Routed,
+                    attempt_id: "attempt-1",
+                    dispatch_failure: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(judgment.safety_flag, safety_flag, "{receipt}");
+            assert_eq!(judgment.kind, kind, "{receipt}");
+            assert_eq!(
+                judgment.verdict == PhaseVerdict::SecurityOrProtectedPath,
+                safety_flag
+            );
+        }
+    }
+
+    fn format_resend_record<'a>(attempt_id: &'a str, task: &'a str) -> ResendRecord<'a> {
+        ResendRecord {
+            attempt_id,
+            kind: FORMAT_RESEND_KIND,
+            task,
+            phase: "test",
+            attempt_log: None,
+            terminal_state: Some("completed".into()),
+            fix_fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn format_resend_record_count_ignores_payload_files() {
+        let root = TempDir::new().unwrap();
+        let task = fixture_task_id();
+        let dir = root.path().join("archive");
+        write_resend_record(
+            &dir,
+            &format_resend_record("attempt-1", &task),
+            Some(b"one"),
+        )
+        .unwrap();
+        write_resend_record(&dir, &format_resend_record("attempt-1", &task), None).unwrap();
+        write_resend_record(
+            &dir,
+            &format_resend_record("attempt-2", &task),
+            Some(b"two"),
+        )
+        .unwrap();
+        fs::write(dir.join("9.payload"), b"stray payload").unwrap();
+        assert_eq!(resend_record_count(&dir, false), 3);
+        assert_eq!(resend_record_count(&dir, true), 2);
+        assert_eq!(resend_record_count(&root.path().join("missing"), true), 0);
+    }
+
+    #[test]
+    fn format_resend_record_has_the_closed_key_set() {
+        let root = TempDir::new().unwrap();
+        let task = fixture_task_id();
+        let dir = root.path().join("archive");
+        let path = write_resend_record(
+            &dir,
+            &format_resend_record("attempt-1", &task),
+            Some(b"payload"),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let keys: std::collections::BTreeSet<_> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, RESEND_RECORD_KEYS.into_iter().collect());
+        assert_eq!(value["fix_fingerprint"], Value::Null);
+        assert_eq!(value["attempt_log"], Value::Null);
+        assert_eq!(value["kind"], "format-resend");
+        assert_eq!(value["payload_bytes"], 7);
+        assert_eq!(fs::read(dir.join("1.payload")).unwrap(), b"payload");
+        assert_eq!(
+            resend_archive_dir(
+                &root.path().join(".dev/pipeline/scope/coordinator.json"),
+                &task,
+                FORMAT_RESEND_KIND,
+                "test",
+                0
+            ),
+            root.path()
+                .join(".dev/pipeline/scope")
+                .join(&task)
+                .join("format-resend/test/attempt-1")
+        );
+    }
+
+    #[test]
+    fn format_resend_host_rejection_action_is_decided_by_kind() {
+        use super::super::dispatch::PhaseFailure;
+        let format = HostCloseFailure::Kind(PhaseFailure::Format);
+        for count in [0, 1] {
+            assert_eq!(
+                host_rejection_action(&format, count, "test"),
+                HostRejectionAction::WriteRecord
+            );
+        }
+        assert_eq!(
+            host_rejection_action(&format, 2, "test"),
+            HostRejectionAction::Stop("format-repair:test".into())
+        );
+        assert_eq!(
+            host_rejection_action(
+                &HostCloseFailure::Kind(PhaseFailure::RepairRoundsExhausted),
+                0,
+                "audit"
+            ),
+            HostRejectionAction::Stop("format-repair-exhausted:audit".into())
+        );
+        for kind in [
+            HostCloseFailure::Kind(PhaseFailure::Unclassified),
+            HostCloseFailure::BoundaryRoute,
+        ] {
+            assert_eq!(
+                host_rejection_action(&kind, 0, "test"),
+                HostRejectionAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn format_resend_seq_is_count_plus_one() {
+        let root = TempDir::new().unwrap();
+        let task = fixture_task_id();
+        let dir = root.path().join("archive");
+        let first =
+            write_resend_record(&dir, &format_resend_record("attempt-1", &task), None).unwrap();
+        let second =
+            write_resend_record(&dir, &format_resend_record("attempt-2", &task), None).unwrap();
+        assert_eq!(first, dir.join("1.record.json"));
+        assert_eq!(second, dir.join("2.record.json"));
+        // A record whose file name already exists fails and keeps the old bytes.
+        fs::remove_file(&first).unwrap();
+        let kept = fs::read(&second).unwrap();
+        assert!(
+            write_resend_record(&dir, &format_resend_record("attempt-3", &task), None).is_err()
+        );
+        assert_eq!(fs::read(&second).unwrap(), kept);
+    }
+
+    #[test]
+    fn executor_redispatch_backfill_requires_dead_owner_and_no_record() {
+        use AttemptOwnership::{Dead, Live, Unknown};
+        assert!(backfill_applies(Dead, false, false, false));
+        assert!(!backfill_applies(Unknown, false, false, false));
+        assert!(!backfill_applies(Live, false, false, false));
+        assert!(!backfill_applies(Dead, true, false, false));
+        assert!(!backfill_applies(Dead, false, true, false));
+        let root = TempDir::new().unwrap();
+        let task = fixture_task_id();
+        let coordinator = root.path().join("scope/coordinator.json");
+        assert!(!attempt_has_record(
+            &coordinator,
+            &task,
+            "test",
+            0,
+            "attempt-1"
+        ));
+        for kind in [FORMAT_RESEND_KIND, EXECUTOR_REDISPATCH_KIND] {
+            let dir = resend_archive_dir(&coordinator, &task, kind, "test", 0);
+            let id = format!("attempt-{kind}");
+            write_resend_record(&dir, &format_resend_record(&id, &task), None).unwrap();
+            assert!(attempt_has_record(&coordinator, &task, "test", 0, &id));
+        }
+        assert!(!attempt_has_record(
+            &coordinator,
+            &task,
+            "test",
+            0,
+            "attempt-1"
+        ));
+    }
+
+    #[test]
+    fn executor_redispatch_backfill_redispatches_only_with_proof() {
+        for custody in [false, true] {
+            for windows in [false, true] {
+                assert!(backfill_redispatch_allowed(true, custody, windows));
+            }
+        }
+        assert!(backfill_redispatch_allowed(false, true, true));
+        assert!(!backfill_redispatch_allowed(false, false, true));
+        assert!(!backfill_redispatch_allowed(false, true, false));
+        assert!(!backfill_redispatch_allowed(false, false, false));
+    }
+
+    fn backfill_fixture(root: &Path) -> (PathBuf, CoordinatorState) {
+        let task = fixture_task_id();
+        let coordinator = root.join("scope/coordinator.json");
+        fs::create_dir_all(coordinator.parent().unwrap()).unwrap();
+        let mut state = CoordinatorState::new_legacy("scope", "a".repeat(64), task, "test");
+        state.claim_attempt("dead-attempt".into()).unwrap();
+        state.bind_process(999_999, None).unwrap();
+        (coordinator, state)
+    }
+
+    #[test]
+    fn executor_redispatch_backfill_without_proof_records_then_refuses() {
+        let root = TempDir::new().unwrap();
+        let (coordinator, mut state) = backfill_fixture(root.path());
+        let attempt = state.active_attempt.clone().unwrap();
+        let error = backfill_dead_attempt(&coordinator, &mut state, &attempt, None, true, false)
+            .unwrap_err();
+        assert!(error.contains("attempt-owner-unknown"), "{error}");
+        assert!(state.active_attempt.is_some());
+        assert!(!coordinator.exists());
+        let dir = resend_archive_dir(
+            &coordinator,
+            &state.task_id,
+            EXECUTOR_REDISPATCH_KIND,
+            "test",
+            0,
+        );
+        assert_eq!(resend_record_count(&dir, true), 1);
+        let record: Value =
+            serde_json::from_slice(&fs::read(dir.join("1.record.json")).unwrap()).unwrap();
+        assert_eq!(record["terminal_state"], "owner-dead");
+        assert_eq!(record["payload_bytes"], 0);
+    }
+
+    #[test]
+    fn executor_redispatch_completed_log_is_never_backfilled() {
+        assert!(!backfill_applies(
+            AttemptOwnership::Dead,
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn executor_redispatch_backfill_state_without_log_is_owner_dead() {
+        assert_eq!(backfill_terminal_state(None), "owner-dead");
+        assert_eq!(backfill_terminal_state(Some("timeout")), "timeout");
+    }
+
+    #[test]
+    fn executor_redispatch_host_rejection_action_for_executor_kind() {
+        use super::super::dispatch::PhaseFailure;
+        let executor = HostCloseFailure::Kind(PhaseFailure::Executor);
+        for count in [0, 1] {
+            assert_eq!(
+                host_rejection_action(&executor, count, "test"),
+                HostRejectionAction::WriteRecord
+            );
+        }
+        assert_eq!(
+            host_rejection_action(&executor, 2, "test"),
+            HostRejectionAction::Stop("executor-failure:test".into())
+        );
+    }
+
+    #[test]
+    fn executor_redispatch_owner_dead_is_not_redispatchable() {
+        assert!(!super::super::dispatch::REDISPATCHABLE_TERMINAL_STATES
+            .contains(&OWNER_DEAD_TERMINAL_STATE));
+    }
+
+    #[test]
+    fn executor_redispatch_backfill_at_budget_stops() {
+        use pipeline::failure_triage::FailureDisposition;
+        assert_eq!(
+            backfill_disposition(1),
+            FailureDisposition::ExecutorRedispatchSameRole
+        );
+        assert_eq!(
+            backfill_disposition(2),
+            FailureDisposition::ExecutorFailureStop
         );
     }
 }

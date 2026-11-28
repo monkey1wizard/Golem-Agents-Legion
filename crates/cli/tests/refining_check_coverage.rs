@@ -58,6 +58,9 @@ fn write_plan(repo: &Path, name: &str, text: &str) -> PathBuf {
 /// process exit code plus the receipt's contents (empty string if the
 /// receipt was never written).
 fn run(repo: &Path, target: &Path, receipt: &Path) -> (i32, String) {
+    if receipt.exists() {
+        std::fs::remove_file(receipt).unwrap();
+    }
     let output = Command::new(env!("CARGO_BIN_EXE_gal"))
         .current_dir(repo)
         .arg("refining-check")
@@ -70,7 +73,13 @@ fn run(repo: &Path, target: &Path, receipt: &Path) -> (i32, String) {
         .status
         .code()
         .expect("process was not terminated by signal");
-    let receipt_text = std::fs::read_to_string(receipt).unwrap_or_default();
+    let receipt_text = std::fs::read_to_string(receipt).unwrap_or_else(|_| {
+        format!(
+            "missing receipt; stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
     (code, receipt_text)
 }
 
@@ -87,6 +96,548 @@ fn coverage_check(receipt: &str) -> Option<&str> {
     receipt
         .lines()
         .find(|line| line.starts_with("| test-plan-coverage |"))
+}
+
+#[test]
+fn documentation_path_can_have_a_behavior_test() {
+    let fixture = repo();
+    let row = format!("| {} | unit | check behavior | {} |\n", tpid(1), tid(1));
+    let tasks = format!(
+        "- [ ] {} - `docs/example.md` update.\n  - **Files**: `docs/example.md`\n",
+        tid(1)
+    );
+    let target = write_plan(fixture.path(), "behavior", &plan(&row, &tasks));
+    let receipt_path = fixture.path().join("receipt.md");
+    let (_, receipt) = run(fixture.path(), &target, &receipt_path);
+    let check = receipt
+        .lines()
+        .find(|line| line.starts_with("| declared-vs-touched |"));
+    assert!(
+        check.is_some_and(|line| line.contains("| pass |")),
+        "{receipt}"
+    );
+}
+
+fn git_fixture(repo: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "core.hooksPath="])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn documentation_project(paths: &[&str], commands: &[&str]) -> String {
+    format!(
+        "<!-- gal:authoritative-check -->\n```json\n{}\n```\n",
+        serde_json::json!({
+            "command": ["cargo test --workspace"],
+            "documentation": {"paths": paths, "command": commands}
+        })
+    )
+}
+
+fn documentation_fixture() -> TempDir {
+    let fixture = repo();
+    std::fs::create_dir_all(fixture.path().join(".dev")).unwrap();
+    std::fs::write(fixture.path().join("docs/guide.rst"), "Guide\n").unwrap();
+    std::fs::write(
+        fixture.path().join(".dev/project.md"),
+        documentation_project(&["docs/"], &["node check.mjs --required"]),
+    )
+    .unwrap();
+    git_fixture(fixture.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git_fixture(fixture.path(), &["add", "."]);
+    git_fixture(
+        fixture.path(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ],
+    );
+    git_fixture(
+        fixture.path(),
+        &["checkout", "--quiet", "-b", "documentation"],
+    );
+    fixture
+}
+
+fn documentation_plan(path: &str, acceptance: &str, proof: &str) -> String {
+    let id = tid(1);
+    let rows = format!("| {} | documentation | inspect content | {id} |\n", tpid(1));
+    let tasks = format!("- [ ] {id} - Update content.\n  - **Verification Impact**: `{{\"contract_docs\":true,\"code_logic\":false,\"cli_surface\":false,\"cross_boundary\":false}}`\n  - **Files**: `{path}`\n  - **Acceptance**: `{acceptance}`\n");
+    format!("{}\n## Verification Map\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {id} | contract-doc | `{proof}` | exit 0 | IMPLEMENTER | command output |\n", plan(&rows, &tasks))
+}
+
+fn run_documentation_plan(repo: &Path, text: &str) -> (i32, String) {
+    let target = write_plan(repo, "documentation-plan", text);
+    run(repo, &target, &repo.join("receipt.md"))
+}
+
+#[test]
+fn trusted_non_markdown_documentation_selects_commands_without_launching_them() {
+    let fixture = documentation_fixture();
+    let (code, receipt) = run_documentation_plan(
+        fixture.path(),
+        &documentation_plan(
+            "docs/guide.rst",
+            "node check.mjs --required",
+            "node   check.mjs\t--required",
+        ),
+    );
+    assert_eq!(code, 0, "{receipt}");
+    let selection = section_row(&receipt, "baseline-verification");
+    assert!(
+        selection.contains("| pass |") && selection.contains("route: documentation"),
+        "{receipt}"
+    );
+    assert!(
+        section_row(&receipt, "baseline-command-1").contains("node check.mjs --required"),
+        "{receipt}"
+    );
+    assert!(!fixture.path().join("check.mjs").exists());
+}
+
+#[test]
+fn documentation_command_conflicts_block_before_baseline_and_name_the_field() {
+    let fixture = documentation_fixture();
+    for (acceptance, proof, field) in [
+        (
+            "cargo test --workspace",
+            "node check.mjs --required",
+            "Acceptance",
+        ),
+        (
+            "node check.mjs --required",
+            "cargo test --workspace",
+            "Proof Command",
+        ),
+        (
+            "node check.mjs --required && echo unsafe",
+            "node check.mjs --required",
+            "Acceptance",
+        ),
+        (
+            "node check.mjs --required",
+            "node check.mjs --required > output.log",
+            "Proof Command",
+        ),
+        (
+            "node check.mjs --required",
+            "node \"check.mjs\" --required",
+            "Proof Command",
+        ),
+    ] {
+        let (code, receipt) = run_documentation_plan(
+            fixture.path(),
+            &documentation_plan("docs/guide.rst", acceptance, proof),
+        );
+        assert_eq!(code, 1, "{receipt}");
+        let selection = section_row(&receipt, "baseline-verification");
+        assert!(
+            selection.contains("| fail |")
+                && selection.contains(&tid(1))
+                && selection.contains(field),
+            "{receipt}"
+        );
+        assert!(!receipt.contains("| baseline-command-"), "{receipt}");
+    }
+}
+
+#[test]
+fn documentation_scope_cannot_be_widened_by_working_tree_or_branch_config() {
+    let fixture = documentation_fixture();
+    std::fs::write(
+        fixture.path().join(".dev/project.md"),
+        documentation_project(&["docs/", "README.md"], &["node check.mjs --required"]),
+    )
+    .unwrap();
+    let text = documentation_plan(
+        "docs/guide.rst",
+        "node check.mjs --required",
+        "node check.mjs --required",
+    );
+    for committed in [false, true] {
+        if committed {
+            git_fixture(fixture.path(), &["add", ".dev/project.md"]);
+            git_fixture(
+                fixture.path(),
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "change config",
+                ],
+            );
+        }
+        let (code, receipt) = run_documentation_plan(fixture.path(), &text);
+        assert_eq!(code, 0, "{receipt}");
+        assert!(
+            section_row(&receipt, "baseline-verification").contains("route: program"),
+            "{receipt}"
+        );
+        assert!(!receipt.contains("| baseline-command-"), "{receipt}");
+    }
+}
+
+#[test]
+fn integration_config_movement_and_missing_trusted_base_preserve_program_route() {
+    for remove_main in [false, true] {
+        let fixture = documentation_fixture();
+        if remove_main {
+            git_fixture(fixture.path(), &["branch", "-D", "main"]);
+        } else {
+            git_fixture(fixture.path(), &["checkout", "--quiet", "main"]);
+            std::fs::write(
+                fixture.path().join(".dev/project.md"),
+                documentation_project(&["docs/guide.rst"], &["node check.mjs --required"]),
+            )
+            .unwrap();
+            git_fixture(fixture.path(), &["add", ".dev/project.md"]);
+            git_fixture(
+                fixture.path(),
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "change integration config",
+                ],
+            );
+            git_fixture(fixture.path(), &["checkout", "--quiet", "documentation"]);
+        }
+        let (code, receipt) = run_documentation_plan(
+            fixture.path(),
+            &documentation_plan(
+                "docs/guide.rst",
+                "node check.mjs --required",
+                "node check.mjs --required",
+            ),
+        );
+        assert_eq!(code, 0, "{receipt}");
+        assert!(
+            section_row(&receipt, "baseline-verification").contains("route: program"),
+            "{receipt}"
+        );
+    }
+}
+
+#[test]
+fn absent_declarations_and_behavior_tests_preserve_existing_verification() {
+    let fixture = documentation_fixture();
+    let text = documentation_plan(
+        "docs/example.md",
+        "cargo test --workspace",
+        "cargo test --workspace",
+    );
+    // The flag says whether the candidate still carries a parseable Files field.
+    for (candidate, usable_files) in [
+        (
+            text.replace("**Verification Impact**", "**Unspecified Impact**"),
+            true,
+        ),
+        (
+            text.replace("\"code_logic\":false", "\"code_logic\":true")
+                .replace("| documentation |", "| unit |"),
+            true,
+        ),
+        (text.replace("| documentation |", "| integration |"), true),
+        (text.replace("## Verification Map", "## Other Map"), true),
+        (text.replace("**Files**", "**Unspecified Files**"), false),
+        (
+            text.replace("**Acceptance**", "**Unspecified Acceptance**"),
+            true,
+        ),
+        (
+            text.replace("`docs/example.md`", "`docs/example.md`, docs/tool.py"),
+            false,
+        ),
+        (text.replace("`docs/example.md`", "docs/example.md"), false),
+        (
+            text.replace("`docs/example.md`", "`docs/example.md`, `docs/example.md`"),
+            true,
+        ),
+    ] {
+        let (code, receipt) = run_documentation_plan(fixture.path(), &candidate);
+        assert_eq!(code, i32::from(!usable_files), "{receipt}");
+        assert!(
+            section_row(&receipt, "baseline-verification").contains("route: program"),
+            "{receipt}"
+        );
+        let expected = if usable_files { "| pass |" } else { "| fail |" };
+        assert!(
+            section_row(&receipt, "declared-vs-touched").contains(expected),
+            "{receipt}"
+        );
+    }
+}
+
+#[test]
+fn canonical_gate_unusable_files_fail_both_refining_scope_rows() {
+    let fixture = documentation_fixture();
+    let id = tid(1);
+    let text = documentation_plan(
+        "docs/example.md",
+        "cargo test --workspace",
+        "cargo test --workspace",
+    );
+    for candidate in [
+        text.replace("  - **Files**: `docs/example.md`\n", ""),
+        text.replace("**Files**: `docs/example.md`", "**Files**:"),
+        text.replace("**Files**: `docs/example.md`", "**Files**: docs/example.md"),
+    ] {
+        let (code, receipt) = run_documentation_plan(fixture.path(), &candidate);
+        assert_eq!(code, 1, "{receipt}");
+        for name in ["declared-vs-touched", "acceptance-scope"] {
+            let row = section_row(&receipt, name);
+            assert!(row.contains("| fail |"), "{receipt}");
+            assert!(
+                row.contains(&format!("invalid Files field for {id}")),
+                "{receipt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn canonical_gate_description_spans_stay_out_of_refining_scope_rows() {
+    let fixture = documentation_fixture();
+    let rows = format!("| {} | grep | check | {} |\n", tpid(1), tid(1));
+    // `crates/ghost/src/lib.rs` would demand a cargo selection and fail the
+    // grep-only row if either scope row read it.
+    let tasks = format!(
+        "- [ ] {} - Update content.\n  - **Files**: `docs/example.md`: see `crates/ghost/src/lib.rs`\n  - **Change**: Mentions `crates/other/src/lib.rs`.\n",
+        tid(1)
+    );
+    let (_, receipt) = run_documentation_plan(fixture.path(), &plan(&rows, &tasks));
+    for name in ["declared-vs-touched", "acceptance-scope"] {
+        assert!(
+            section_row(&receipt, name).contains("| pass |"),
+            "{receipt}"
+        );
+    }
+}
+
+#[test]
+fn canonical_gate_documentation_route_selects_only_plain_parser_paths() {
+    let fixture = documentation_fixture();
+    let command = "node check.mjs --required";
+    let route = |path: &str| {
+        let text = documentation_plan("docs/guide.rst", command, command)
+            .replace("**Files**: `docs/guide.rst`", &format!("**Files**: {path}"));
+        let (_, receipt) = run_documentation_plan(fixture.path(), &text);
+        section_row(&receipt, "baseline-verification").to_owned()
+    };
+    let selected = route("`docs/guide.rst`, `docs/other.rst`");
+    assert!(selected.contains("route: documentation"), "{selected}");
+    for refused in [
+        "`docs/guide.rst`: the guide",
+        "`docs/guide.rst`, `docs/guide.rst`",
+        "`docs/{guide,other}.rst`",
+        "`docs/guide.rst`, `src/outside.rst`",
+    ] {
+        let row = route(refused);
+        assert!(row.contains("route: program"), "{refused}: {row}");
+    }
+}
+
+#[test]
+fn behavior_proof_or_covering_row_preserves_program_verification() {
+    let fixture = documentation_fixture();
+    let text = documentation_plan(
+        "docs/example.md",
+        "cargo test --workspace",
+        "cargo test --workspace",
+    );
+    for candidate in [
+        format!(
+            "{text}| {} | unit | `cargo test --workspace` | exit 0 | IMPLEMENTER | command output |\n",
+            tid(1)
+        ),
+        text.replace(
+            "## Review Results",
+            &format!(
+                "| {} | unit | check behavior | {} |\n\n## Review Results",
+                tpid(2), tid(1)
+            ),
+        ),
+        text.replace(
+            "## Review Results",
+            &format!(
+                "| {} | unit | check behavior | {}, invalid |\n\n## Review Results",
+                tpid(2), tid(1)
+            ),
+        ),
+    ] {
+        let (code, receipt) = run_documentation_plan(fixture.path(), &candidate);
+        assert_eq!(code, 0, "{receipt}");
+        assert!(
+            section_row(&receipt, "baseline-verification").contains("route: program"),
+            "{receipt}"
+        );
+        assert!(!receipt.contains("| baseline-command-"), "{receipt}");
+    }
+}
+
+#[test]
+fn documentation_prefixes_exclude_known_machine_contracts_and_program_paths() {
+    let fixture = documentation_fixture();
+    for path in [
+        "docs/structure/map.ndjson",
+        "docs/config.json",
+        "docs/tool.py",
+        "docs/commands/SKILL.template.md",
+        "docs/workflows/coding.md",
+        "docs/conventions/task-quality.md",
+        "docs/CLAUDE.md",
+        "docs/glossary.md",
+        "docs-other/guide.rst",
+        "docs/../guide.rst",
+        "/docs/guide.rst",
+        "docs//guide.rst",
+    ] {
+        let (code, receipt) = run_documentation_plan(
+            fixture.path(),
+            &documentation_plan(path, "cargo test --workspace", "cargo test --workspace"),
+        );
+        assert_eq!(code, 0, "{receipt}");
+        assert!(
+            section_row(&receipt, "baseline-verification").contains("route: program"),
+            "{path}: {receipt}"
+        );
+    }
+}
+
+#[test]
+fn exact_documentation_scope_and_multiple_commands_keep_the_complete_command_set() {
+    let fixture = documentation_fixture();
+    git_fixture(fixture.path(), &["checkout", "--quiet", "main"]);
+    std::fs::write(
+        fixture.path().join(".dev/project.md"),
+        documentation_project(
+            &["docs/guide.rst"],
+            &["node check.mjs --required", "node links.mjs"],
+        ),
+    )
+    .unwrap();
+    git_fixture(fixture.path(), &["add", ".dev/project.md"]);
+    git_fixture(
+        fixture.path(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "--quiet",
+            "-m",
+            "configure documentation",
+        ],
+    );
+    git_fixture(fixture.path(), &["checkout", "--quiet", "documentation"]);
+    git_fixture(fixture.path(), &["merge", "--quiet", "main"]);
+    let text = documentation_plan(
+        "docs/guide.rst",
+        "node check.mjs --required`, `node links.mjs",
+        "node check.mjs --required`, `node links.mjs",
+    );
+    let (code, receipt) = run_documentation_plan(fixture.path(), &text);
+    assert_eq!(code, 0, "{receipt}");
+    assert!(
+        section_row(&receipt, "baseline-verification").contains("route: documentation"),
+        "{receipt}"
+    );
+    assert!(
+        section_row(&receipt, "baseline-command-2").contains("node links.mjs"),
+        "{receipt}"
+    );
+    for candidate in [
+        text.replace(
+            "node check.mjs --required`, `node links.mjs",
+            "node links.mjs`, `node check.mjs --required",
+        ),
+        text.replace(
+            "node check.mjs --required`, `node links.mjs",
+            "node check.mjs --required`, `node links.mjs`, `node links.mjs",
+        ),
+    ] {
+        let (code, receipt) = run_documentation_plan(fixture.path(), &candidate);
+        assert_eq!(code, 1, "{receipt}");
+        assert!(
+            section_row(&receipt, "baseline-verification").contains("route: blocked"),
+            "{receipt}"
+        );
+        assert!(!receipt.contains("| baseline-command-"), "{receipt}");
+    }
+    let (_, receipt) = run_documentation_plan(
+        fixture.path(),
+        &text.replace("docs/guide.rst", "docs/example.md"),
+    );
+    assert!(
+        section_row(&receipt, "baseline-verification").contains("route: program"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn main_requires_a_trusted_last_good_configuration() {
+    let fixture = documentation_fixture();
+    git_fixture(fixture.path(), &["checkout", "--quiet", "main"]);
+    let text = documentation_plan(
+        "docs/guide.rst",
+        "node check.mjs --required",
+        "node check.mjs --required",
+    );
+    let (_, receipt) = run_documentation_plan(fixture.path(), &text);
+    assert!(
+        section_row(&receipt, "baseline-verification").contains("route: program"),
+        "{receipt}"
+    );
+    git_fixture(
+        fixture.path(),
+        &["update-ref", "refs/gal/last-good", "HEAD"],
+    );
+    let (code, receipt) = run_documentation_plan(fixture.path(), &text);
+    assert_eq!(code, 0, "{receipt}");
+    assert!(
+        section_row(&receipt, "baseline-verification").contains("route: documentation"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn legacy_and_invalid_documentation_configuration_keep_program_verification() {
+    for project in [
+        "<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"cargo test --workspace\"]}\n```".to_string(),
+        documentation_project(&["docs/"], &["node check.mjs && echo unsafe"]),
+        documentation_project(&["../docs/"], &["node check.mjs --required"]),
+        documentation_project(&["docs/", "docs/"], &["node check.mjs --required"]),
+    ] {
+        let fixture = documentation_fixture();
+        std::fs::write(fixture.path().join(".dev/project.md"), project).unwrap();
+        let (code, receipt) = run_documentation_plan(fixture.path(), &documentation_plan("docs/guide.rst", "cargo test --workspace", "cargo test --workspace"));
+        assert_eq!(code, 0, "{receipt}");
+        assert!(section_row(&receipt, "baseline-verification").contains("route: program"), "{receipt}");
+    }
 }
 
 // A Test Plan row whose `Description` cell carries an unescaped `|` shifts every
@@ -184,7 +735,7 @@ fn one_row_covering_several_tasks_passes_coverage() {
     let fixture = repo();
     let rows = format!("| {} | grep | check | {}, {} |\n", tpid(7), tid(1), tid(2));
     let tasks = format!(
-        "- [ ] {} - `docs/example.md` update.\n- [ ] {} - `docs/glossary.md` update.\n",
+        "- [ ] {} - `docs/example.md` update.\n  - **Files**: `docs/example.md`\n- [ ] {} - `docs/glossary.md` update.\n  - **Files**: `docs/glossary.md`\n",
         tid(1),
         tid(2)
     );
@@ -286,7 +837,7 @@ fn every_row_and_task_resolved_passes_coverage() {
         tid(2)
     );
     let tasks = format!(
-        "- [ ] {} - `docs/example.md` update.\n- [ ] {} - `docs/glossary.md` update.\n",
+        "- [ ] {} - `docs/example.md` update.\n  - **Files**: `docs/example.md`\n- [ ] {} - `docs/glossary.md` update.\n  - **Files**: `docs/glossary.md`\n",
         tid(1),
         tid(2)
     );
@@ -651,6 +1202,75 @@ fn acceptance_row(receipt: &str) -> &str {
 }
 
 #[test]
+fn rust_acceptance_scope_traces_a_planned_child_through_its_declared_parent() {
+    let fixture = rust_fixture();
+    let package = fixture.path().join("crates/fixture");
+    std::fs::create_dir_all(package.join("src/report")).unwrap();
+    std::fs::write(package.join("src/lib.rs"), "pub mod report;\n").unwrap();
+    std::fs::write(package.join("src/report/mod.rs"), "pub fn probe() {}\n").unwrap();
+    std::fs::write(
+        package.join("tests/integration.rs"),
+        "#[test] fn integration_probe() { fixture_pkg::report::probe(); }\n",
+    )
+    .unwrap();
+
+    let receipt_path = fixture.path().join("receipt.md");
+    for (command, declared_parent, passes) in [
+        (
+            "--test integration integration_probe -- --exact",
+            true,
+            true,
+        ),
+        (
+            "--test integration integration_probe -- --exact",
+            false,
+            false,
+        ),
+        ("--bins", true, false),
+    ] {
+        let mut plan = rust_acceptance_plan_for(
+            "crates/fixture/src/report/planned.rs",
+            &format!("cargo test -p fixture-pkg {command}"),
+        )
+        .replace("| unit |", "| integration |");
+        if declared_parent {
+            plan = plan.replace(
+                "`crates/fixture/src/report/planned.rs`",
+                "`crates/fixture/src/report/planned.rs`, `crates/fixture/src/report/mod.rs`",
+            );
+        }
+        let target = write_plan(fixture.path(), "planned-module-acceptance", &plan);
+        let (_, receipt) = run(fixture.path(), &target, &receipt_path);
+        let row = acceptance_row(&receipt);
+        assert_eq!(row.contains("| pass |"), passes, "{command}: {row}");
+    }
+}
+
+#[test]
+fn rust_acceptance_scope_rechecks_pending_tasks_only() {
+    let fixture = rust_fixture();
+    let legacy = rust_acceptance_plan("cargo test -p fixture-pkg --test integration");
+    let completed = legacy.replace("- [ ]", "- [x]");
+    let receipt_path = fixture.path().join("receipt.md");
+
+    let target = write_plan(fixture.path(), "completed-acceptance", &completed);
+    let (_, receipt) = run(fixture.path(), &target, &receipt_path);
+    assert!(acceptance_row(&receipt).contains("| pass |"), "{receipt}");
+    assert!(
+        receipt.contains("| test-plan-coverage | pass |"),
+        "{receipt}"
+    );
+
+    let target = write_plan(fixture.path(), "pending-acceptance", &legacy);
+    let (_, receipt) = run(fixture.path(), &target, &receipt_path);
+    let row = acceptance_row(&receipt);
+    assert!(
+        row.contains("| fail |") && row.contains("missing its unit-test run"),
+        "{row}"
+    );
+}
+
+#[test]
 fn rust_acceptance_scope_requires_unit_coverage_and_rejects_narrowing_flags() {
     let cases = [
         (
@@ -671,23 +1291,15 @@ fn rust_acceptance_scope_requires_unit_coverage_and_rejects_narrowing_flags() {
         (
             "cargo test -p fixture-pkg --bins",
             true,
-            "missing its unit-test run",
+            "selecting package",
         ),
         (
             "cargo test -p fixture-pkg --no-run",
             true,
             "selecting package",
         ),
-        (
-            "cargo test -p fixture-pkg -- --ignored",
-            true,
-            "selecting package",
-        ),
-        (
-            "cargo test -p fixture-pkg -- --skip unit_probe",
-            true,
-            "selecting package",
-        ),
+        ("cargo test -p fixture-pkg -- --ignored", false, ""),
+        ("cargo test -p fixture-pkg -- --skip unit_probe", false, ""),
     ];
     for (index, (command, should_fail, expected)) in cases.iter().enumerate() {
         let fixture = rust_fixture();
@@ -805,4 +1417,201 @@ fn rust_acceptance_scope_allows_direct_bin_root_selection() {
     let (code, receipt) = run(fixture.path(), &target, &receipt_path);
     assert!(acceptance_row(&receipt).contains("| pass |"), "{receipt}");
     assert_eq!(code, 0, "{receipt}");
+}
+
+#[test]
+fn rust_acceptance_scope_checks_selected_bin_module_unit_tests() {
+    let fixture = rust_fixture();
+    let package = fixture.path().join("crates/fixture");
+    std::fs::remove_file(package.join("src/lib.rs")).unwrap();
+    std::fs::create_dir_all(package.join("src/commands")).unwrap();
+    std::fs::write(package.join("src/main.rs"), "mod commands;\nfn main() {}\n").unwrap();
+    std::fs::write(package.join("src/commands/mod.rs"), "mod x;\n").unwrap();
+    std::fs::write(
+        package.join("src/commands/x.rs"),
+        "#[cfg(test)] mod tests { #[test] fn unit_probe() {} }\n",
+    )
+    .unwrap();
+
+    for (command, passes) in [
+        ("cargo test -p fixture-pkg --bins", true),
+        ("cargo test -p fixture-pkg --test integration", false),
+        ("cargo test -p fixture-pkg", true),
+        ("cargo test -p fixture-pkg --lib", false),
+    ] {
+        let target = write_plan(
+            fixture.path(),
+            "bin-module",
+            &rust_acceptance_plan_for("crates/fixture/src/commands/x.rs", command),
+        );
+        let (_, receipt) = run(fixture.path(), &target, &fixture.path().join("receipt.md"));
+        let row = acceptance_row(&receipt);
+        assert_eq!(row.contains("| pass |"), passes, "{command}: {row}");
+    }
+}
+
+#[test]
+fn cargo_acceptance_rejects_invalid_groups_and_accepts_complete_scopes() {
+    let cases = [
+        (
+            "cargo test -p fixture-pkg -p other --locked --no-fail-fast",
+            true,
+        ),
+        ("rtk cargo test --all --all-targets --offline", false),
+        ("cargo test --workspace --lib --bins", false),
+        ("cargo test --workspace --unknown", true),
+        ("cargo test -p", true),
+        ("cargo test --workspace -p fixture-pkg", true),
+        ("cargo test -p fixture-pkg --test", true),
+        ("cargo test -p fixture-pkg filter", false),
+        ("cargo test -p fixture-pkg && echo unsafe", true),
+        ("cargo test -p fixture-pkg --doc --lib", true),
+        ("cargo test -p fixture-pkg --test integration", true),
+        (
+            "cargo test -p fixture-pkg --locked ` and `cargo test --workspace --bogus",
+            true,
+        ),
+    ];
+    for (index, (command, should_fail)) in cases.iter().enumerate() {
+        let fixture = rust_fixture();
+        let target = write_plan(
+            fixture.path(),
+            &format!("cargo-grammar-{index}"),
+            &rust_acceptance_plan(command),
+        );
+        let (_, receipt) = run(fixture.path(), &target, &fixture.path().join("receipt.md"));
+        let row = acceptance_row(&receipt);
+        assert_eq!(row.contains("| fail |"), *should_fail, "{command}: {row}");
+    }
+}
+
+#[test]
+fn bounded_selection_follows_nested_modules_and_rejects_other_targets() {
+    let fixture = rust_fixture();
+    let package = fixture.path().join("crates/fixture");
+    std::fs::create_dir_all(package.join("src/nested")).unwrap();
+    std::fs::write(package.join("src/lib.rs"), "pub mod nested;").unwrap();
+    std::fs::write(package.join("src/nested/mod.rs"), "pub mod logic;").unwrap();
+    std::fs::write(
+        package.join("src/nested/logic.rs"),
+        "#[cfg(test)] mod tests { #[test] fn selected() {} }",
+    )
+    .unwrap();
+    for (index, command, pass) in [
+        (
+            0,
+            "cargo test -p fixture-pkg --lib nested::logic::tests::selected -- --exact",
+            true,
+        ),
+        (
+            1,
+            "cargo test -p fixture-pkg --bin fixture-pkg selected -- --exact",
+            false,
+        ),
+        (
+            2,
+            "cargo test -p fixture-pkg --test integration selected -- --exact",
+            false,
+        ),
+        (
+            3,
+            "cargo test -p fixture-pkg --lib selected -- --unknown",
+            false,
+        ),
+    ] {
+        let target = write_plan(
+            fixture.path(),
+            &format!("bounded-{index}"),
+            &rust_acceptance_plan_for("crates/fixture/src/nested/logic.rs", command),
+        );
+        let (_, receipt) = run(
+            fixture.path(),
+            &target,
+            &fixture.path().join(format!("receipt-{index}.md")),
+        );
+        assert_eq!(
+            acceptance_row(&receipt).contains("| pass |"),
+            pass,
+            "{receipt}"
+        );
+    }
+}
+
+#[test]
+fn bounded_baseline_selection_does_not_include_final_acceptance() {
+    let fixture = rust_fixture();
+    let plan = rust_acceptance_plan("cargo test -p fixture-pkg --lib final_case -- --exact")
+        .replace("  - **Acceptance**:", "  - **Baseline**: rtk cargo test -p fixture-pkg --lib base_case -- --exact\n  - **Acceptance**:");
+    let target = write_plan(fixture.path(), "baseline-role", &plan);
+    let (_, receipt) = run(fixture.path(), &target, &fixture.path().join("receipt.md"));
+    let commands: Vec<_> = receipt
+        .lines()
+        .filter(|line| line.starts_with("| baseline-command-"))
+        .collect();
+    assert_eq!(commands.len(), 1, "{receipt}");
+    assert!(commands[0].contains("base_case"));
+    assert!(!commands[0].contains("final_case"));
+}
+
+#[test]
+fn bounded_selection_ignores_fake_modules_and_resolves_inline_and_crate_roots() {
+    let fixture = rust_fixture();
+    let package = fixture.path().join("crates/fixture");
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(package.join("Cargo.toml"))
+        .unwrap()
+        .write_all(b"\n[[test]]\nname = \"custom\"\npath = \"src/driver.rs\"\n")
+        .unwrap();
+    std::fs::create_dir_all(package.join("src/outer")).unwrap();
+    std::fs::write(
+        package.join("src/lib.rs"),
+        "mod outer { pub mod actual; }\n// mod fake;\n#[cfg(any())] mod fake;\nmacro_rules! unused { () => { mod fake; } }\nconst TEXT: &str = r#\"mod fake;\"#;",
+    )
+    .unwrap();
+    std::fs::write(package.join("src/outer/actual.rs"), "pub fn value() {}").unwrap();
+    std::fs::write(package.join("src/fake.rs"), "pub fn value() {}").unwrap();
+    std::fs::write(
+        package.join("src/driver.rs"),
+        "mod support; #[test] fn case() {}",
+    )
+    .unwrap();
+    std::fs::write(package.join("src/support.rs"), "pub fn value() {}").unwrap();
+    for (index, path, command, pass) in [
+        (
+            0,
+            "crates/fixture/src/outer/actual.rs",
+            "cargo test -p fixture-pkg --lib case -- --exact",
+            true,
+        ),
+        (
+            1,
+            "crates/fixture/src/fake.rs",
+            "cargo test -p fixture-pkg --lib case -- --exact",
+            false,
+        ),
+        (
+            2,
+            "crates/fixture/src/support.rs",
+            "cargo test -p fixture-pkg --test custom case -- --exact",
+            true,
+        ),
+    ] {
+        let target = write_plan(
+            fixture.path(),
+            &format!("lexical-{index}"),
+            &rust_acceptance_plan_for(path, command),
+        );
+        let (_, receipt) = run(
+            fixture.path(),
+            &target,
+            &fixture.path().join(format!("receipt-{index}.md")),
+        );
+        assert_eq!(
+            acceptance_row(&receipt).contains("| pass |"),
+            pass,
+            "{receipt}"
+        );
+    }
 }

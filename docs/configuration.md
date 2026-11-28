@@ -12,6 +12,12 @@ status: stable
 
 # Configuration
 
+## Repository Verification
+
+The optional `documentation` object in the `gal:authoritative-check` JSON block in `.dev/project.md` declares non-empty `paths` and `command` arrays. Each path is repository-relative. A trailing slash selects a directory by path components, while a path without it selects one exact file. Commands are whitespace-separated executable and argument strings without shell syntax. Only confirmed read-only documents belong in this scope. Program sources, configuration, workflow contracts, and other machine-read documents remain ineligible.
+
+For example, GAL's repository declares `"paths": ["README.md"]` and `"command": ["node tools/writing/check.mjs --required"]`. Other repositories can declare eligible documents in any format. The configuration change itself requires full verification. Documentation routing applies only after the same configuration is present in the trusted base and the current revision. The finalize merge step checks it again on the integration branch history that arrives. Missing evidence, mixed or uncovered changes, uncommitted changes, and other unproven cases retain full verification. Quickfix continues to use the full `command` list. A task `Acceptance` names a trusted documentation command only as a standalone code span. GAL recognizes it by the exact full argv from the trusted `command` list, excludes only such spans from path extraction at every consumer, and never treats a line without a code span as a command. Other spans, including a `Files` path with spaces, still count as paths.
+
 ## Machine-Local Settings (`config.json`)
 
 GAL stores machine-local settings in `~/.gal/config/config.json`. Values in this file apply exclusively to the current machine. Never commit machine-local values into version-controlled files, command templates, or source code. Recognized keys include `galSkills`, `memoryHarvest`, `executorRouting`, and `hostSubagentModels`. Working-hours behavior is not a `config.json` object. Agents apply the working-hours values described in [`working-hours.md`](../plugins/gal-core/conventions/working-hours.md) when local configuration enables them, and no crate under `crates/` reads those values. GAL detects plugin registration from each runtime's own configuration. Existing `pluginMode` properties are retired and ignored, and `gal doctor` reports them as stale keys. `schemaVersion` belongs in `plugins.lock.json` rather than `config.json`. `enabledPlugins` is a setting in GitHub Copilot's own `settings.json`, which GAL reads as registration evidence.
@@ -312,7 +318,7 @@ Archiving closes source publication. GAL refuses publication to a closed run. Re
 
 Archive contents redact credentials, authorization headers, and known secret values. They retain the redaction rule version, scope, original lengths, and original hashes. Unknown environment variables and account data are not collected automatically. Archives stay local in the repository's Git common directory, with no automatic remote transfer or Git tracking.
 
-When the preflight receipt has no `run_id:` line, finalize skips archive commands and calls `gal pipeline-clean <plan-or-prompt>` with two arguments. If cleanup returns `refused`, finalize records the result in the report. The owner handles those scopes manually.
+When the preflight receipt has no `run_id:` line and no worktree proof exists, finalize skips archive commands and calls `gal pipeline-clean <plan-or-prompt>` with two arguments. After a worktree archive, main archives with that worktree proof also when main has no `run_id:` line. The two-argument form refuses a scope with a bound or unknown run association. It also refuses when the Git common directory holds a worktree archive or a closure of the same scope, or when that store cannot be read. If cleanup returns `refused`, finalize records the result in the report. The owner handles those scopes manually.
 
 Usage accounting reads two optional per-run files when you run `gal usage collect`. Neither file belongs to `~/.gal/config/config.json`, and neither file carries token or cost counters. The contract is [`usage-accounting.md`](../plugins/gal-core/conventions/usage-accounting.md).
 

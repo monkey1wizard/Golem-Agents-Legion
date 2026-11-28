@@ -11,13 +11,19 @@ permissions:
   contents: read
 
 jobs:
-  source:
-    name: Source (${{ matrix.os }})
+  # The workspace tests, split into four shards per OS. The shard list and
+  # SHARD_TOTAL must agree: crates/cli/tests/release_workflow_ci.rs checks it.
+  test:
+    name: Test (${{ matrix.os }}, shard ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        shard: [0, 1, 2, 3]
+    env:
+      SHARD: ${{ matrix.shard }}
+      SHARD_TOTAL: 4
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,7 +31,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check source tree
+      - name: Test source tree shard
         shell: bash
         run: |
           git config --global user.name "CI"
@@ -42,6 +48,33 @@ jobs:
             done < .github/ci-deferred-tests.txt
           fi
           echo "deferred skips for $os: $(( ${#skips[@]} / 2 ))"
-          cargo test --workspace --locked --no-fail-fast -- --exact "${skips[@]}"
+          # A full workspace test run builds every binary and example. Build
+          # them here too, because a shard selects only some targets.
+          cargo build --locked --workspace --bins --examples
+          status=0
+          node .github/scripts/test-shards.mjs "$SHARD" "$SHARD_TOTAL" -- "${skips[@]}" || status=1
+          if [[ "$SHARD" == 0 ]]; then
+            cargo test --workspace --doc --locked --no-fail-fast -- --exact "${skips[@]}" || status=1
+          fi
+          exit "$status"
+
+  # Clippy runs on both systems because cfg(windows) and cfg(unix) code is
+  # linted only on its own system.
+  lint:
+    name: Lint (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check lints and format
+        shell: bash
+        run: |
           cargo clippy --workspace --locked
           cargo fmt --check

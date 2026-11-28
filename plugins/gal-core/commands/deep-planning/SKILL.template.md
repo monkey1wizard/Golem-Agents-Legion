@@ -51,7 +51,7 @@ Write or update `.dev/plans/<plan-slug>.md` using `templates/plan.md`.
 
 **Phase A is expansion**: surface the full design space — data-flows, state transitions, failure modes, trust boundaries, option space. Do not prune during expansion. Convergence happens in Step 3.
 
-For structural/multi-file/Protected-Path plans, populate the `## Diagrams` section with a Mermaid `flowchart TD` or description that aids comprehension (architecture, data-flow, state, flow). Depth-scaled: obvious local-fix plans may omit diagrams. Use `text-flowcharts` for terminal plain-text diagrams.
+Use Mermaid `flowchart TD`, prose, or delete the `## Diagrams` section. See `coding.md` for diagram rules.
 
 Resolve the source plan language using [Language Policy By Artifact](../../conventions/token-budget.md#language-policy-by-artifact): this call's explicit top-level instruction, then the request language, then `en`. Language strings in quotes or examples are not overrides.
 

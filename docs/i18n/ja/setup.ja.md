@@ -1,8 +1,8 @@
 ---
 source: docs/setup.md
 lang: ja
-source_commit: f859e30e8dab21bc6e8d76f1551939039ef33dae
-translated_at: 2026-10-21
+source_commit: faab8b9228ad4307537845ffb2c8d1cb4a4fd87f
+translated_at: 2026-11-15
 type: Guide
 title: セットアップと初期化
 description: `gal` バイナリのインストール、対応ランタイムへのプラグイン登録、リポジトリアダプターの初期化と保守を説明します。
@@ -489,6 +489,43 @@ GAL はこれらのコマンドの実行にシェルを使用しません。各�
 - `--json` は機械可読な出力を表示し、`--strict` はいずれかの行が合格しなかった場合に終了コード `1` で終了します。CI では両方を使用してください。
 
 ルーティングとモデルの設定については [設定](configuration.ja.md#エグゼキュータールーティングexecutorrouting) を参照してください。実行ワークフローについては [ワークフロー](workflows.ja.md#タスク実行サイクルと各ロール) を参照してください。
+
+### Antigravity CLI のバックグラウンドアップデータの無効化
+
+ホスト所有者は Antigravity CLI のインストールとその更新動作を管理します。起動時にバックグラウンドアップデータを無効化するには、`agy` を起動する環境で `AGY_CLI_DISABLE_AUTO_UPDATE` を正確な値 `true` に設定してください。直接起動、GAL によるローカルディスパッチ、使用時のリモート実行を含め、各起動経路で環境を設定して検証します。
+
+Windows では、PowerShell で現在のユーザー向けに環境変数を設定します。
+
+```powershell
+[Environment]::SetEnvironmentVariable("AGY_CLI_DISABLE_AUTO_UPDATE", "true", "User")
+```
+
+環境変数の変更は新しいプロセスに適用されます。`agy` を起動する前に、新しい PowerShell プロセスを起動して継承された値を確認してください。
+
+```powershell
+$env:AGY_CLI_DISABLE_AUTO_UPDATE
+```
+
+出力は正確に `true` である必要があります。ユーザー環境を変更した時点で既に実行中だったランチャーは再起動してください。値が空または異なる場合は、続行する前にその起動経路の環境を修正してください。
+
+POSIX システムでは、実際のランチャーが読み込む起動設定に export を記述し、新しいプロセスを起動します。
+
+```sh
+export AGY_CLI_DISABLE_AUTO_UPDATE=true
+printenv AGY_CLI_DISABLE_AUTO_UPDATE
+```
+
+出力は正確に `true` である必要があります。非対話型シェルは対話型起動ファイルを読み込まない場合があるため、`agy` の起動に使用するサービス、ランチャー、またはシェルの起動経路を通じて環境を設定してください。値が空または異なる場合は、続行する前にその起動環境を修正してください。
+
+非対話型 SSH 実行では、ディスパッチに使用するのと同じアカウントからリモート環境を確認します。
+
+```sh
+ssh -o BatchMode=yes <target> 'printenv AGY_CLI_DISABLE_AUTO_UPDATE'
+```
+
+このコマンドは正確に `true` を返す必要があります。そうでない場合は、リモートランチャーが使用する環境を更新し、確認を繰り返してから `agy` をディスパッチしてください。その後、検証済みの各環境から通常の `agy` ワークロードを実行します。これらの確認は環境変数の伝搬のみを検証するものです。SSH 設定とエグゼキュータースモークテストについては、上記のオプションを参照してください。アップデータのロックや障害への対処については、[Google CLI トラブルシューティングガイド](https://antigravity.google/docs/cli/troubleshooting#resolve-self-updater-locks-and-failures)を参照してください。
+
+各起動について、アップデータの動作を別途確認してください。Windows では、`~/.gemini/antigravity-cli/log/` に起動時刻およびプロセスと一致する無効化イベントがあるか確認します。インストール済みバージョンがそのイベントを出力しない場合は、更新確認間隔が経過し、かつ更新ロックが存在しない状態で `--bg-updater` プロセスが起動しないか追跡してください。子アップデータが起動した場合はチェック失敗となります。Windows の画面ちらつきを検証する際は、アップデータとウィンドウ動作の両方を記録してください。どちらの証跡経路も利用できない場合は、検証済みの環境変数値のみを別途記録し、アップデータの動作は未検証のままにしてください。
 
 ## ランタイムの呼び出し構文とキャッシュ
 

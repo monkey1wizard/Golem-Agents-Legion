@@ -277,36 +277,15 @@ impl CriterionContract {
             .collect()
     }
 
-    pub(crate) fn files(&self, text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    pub(crate) fn files(&self, text: &str) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
         self.task_ids()
             .into_iter()
             .map(|task| {
-                let block =
-                    pipeline::task_spec::extract_plan_task_goal(text, &task).unwrap_or_default();
-                let mut paths = BTreeSet::new();
-                let mut in_files = false;
-                for line in block.lines().skip(1) {
-                    let trimmed = line.trim();
-                    let content = if let Some(rest) = trimmed.strip_prefix("- **Files**:") {
-                        in_files = true;
-                        rest
-                    } else if trimmed.starts_with("- **") {
-                        in_files = false;
-                        continue;
-                    } else if in_files {
-                        trimmed
-                    } else {
-                        continue;
-                    };
-                    paths.extend(
-                        content
-                            .split('`')
-                            .enumerate()
-                            .filter(|(index, _)| index % 2 == 1)
-                            .map(|(_, path)| path.to_owned()),
-                    );
-                }
-                (task, paths)
+                let paths = pipeline::task_spec::parse_plan_task_files(text, &task)
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .collect();
+                Ok((task, paths))
             })
             .collect()
     }
@@ -522,6 +501,25 @@ mod tests {
     // source (naming-gate provenance rule: plan-task IDs belong only in .dev).
     fn tid(n: u32) -> String {
         format!("T-{n:02}")
+    }
+
+    #[test]
+    fn canonical_freeze_parses_only_files_and_rejects_malformed_fields() {
+        let task = tid(1);
+        let plan = format!("## Tasks\n- [ ] {task} behavior\n  - **Files**: `src/{{one,two}}.rs`: see `notes.txt`\n  - **Change**: mention `other.json`\n## Test Plan\n| ID | Type | Description | Covers | Criteria |\n| --- | --- | --- | --- | --- |\n| probe | unit | probe | {task} | [{{\"criterion_id\":\"probe\",\"requirements\":[\"R1\"],\"gate_id\":\"gate\",\"pass_condition\":\"works\",\"source_kind\":\"test\",\"target\":null,\"security\":null}}] |\n");
+        let plan = format!("## Requirements\n- [ ] R1 behavior\n{plan}")
+            .replace("| probe | unit", &format!("| TP-{:02} | unit", 1));
+        let contract = parse_criterion_contract(&plan).unwrap().unwrap();
+        assert_eq!(
+            contract.files(&plan).unwrap()[&task],
+            BTreeSet::from(["src/one.rs".to_owned(), "src/two.rs".to_owned()])
+        );
+        assert!(contract
+            .files(&plan.replace("- **Files**:", "- **Missing**:"))
+            .is_err());
+        assert!(contract
+            .files(&plan.replace("`src/{one,two}.rs`", "src/one.rs"))
+            .is_err());
     }
 
     #[test]

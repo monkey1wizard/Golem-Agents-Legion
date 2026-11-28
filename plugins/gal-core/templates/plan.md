@@ -21,6 +21,8 @@
   `Architect review: [clear]` requires a standalone HTML comment containing `ARCH_REVIEW: CLEAR` elsewhere in this plan. Either side alone fails.
 -->
 
+<!-- Plan TP before implementation. Use a versioned final-only Acceptance Contract by default. Keep Baseline separate. Differential is opt-in when a TP needs before/after proof. Follow workflows/coding.md#bounded-acceptance-contract. -->
+
 ## Approval
 
 - Human approval: [pending]
@@ -67,8 +69,7 @@
 
 ## Diagrams
 
-<!-- Use a terminal-readable flowchart when branching or relationships need explanation. Mermaid
-     is also accepted in plan files. Remove this section when a diagram does not aid comprehension. -->
+<!-- Use Mermaid `flowchart TD`, prose, or delete the `## Diagrams` section. -->
 
 ```mermaid
 flowchart TD
@@ -92,9 +93,6 @@ flowchart TD
 - **Build**: [Concrete implementation work]
 - **You see**: [Observable result]
 - **Verify**: [How to confirm the slice is complete]
-
-Prefer charts, tables, diagrams, trees, or flow maps when they reduce reread cost. For branchy
-processes, follow the text-flowchart convention.
 
 <!-- Zone: Verification | Diátaxis: how-to | Any producer may fill this zone. | Gate: gal planning-check validates shape; gal refining-check checks Tasks and Test Plan. -->
 ## Preconditions
@@ -126,7 +124,9 @@ The `Criteria` column carries single-line JSON declarations produced during refi
     - **Change**: [Specific change made by this task]
     - **Removed**: [Behavior or structure removed, or None]
     - **Kept**: [Behavior or structure preserved]
-  - **Acceptance**: [Observable pass/fail condition]
+  - **Acceptance Contract**: {"version":1,"mode":"final-only"}
+  - **Baseline**: [Existing bounded command only when baseline evidence is required]
+  - **Acceptance**: [Observable pass/fail condition and bounded command]
 
 <!-- Each task's Change and Acceptance answer applicable questions in conventions/task-quality.md. Use Change for requirement or dependency pointers and follow its two-way traceability and OA/PC rules. -->
 
@@ -134,7 +134,7 @@ The `Criteria` column carries single-line JSON declarations produced during refi
 
 | Task | Layer | Proof Command | Expected | Producer | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| T-NN | unit | `cargo test -p <package>` | [Expected result] | TESTER | [Evidence location] |
+| T-NN | unit | `cargo test -p <package> --test <target> <exact_test_name> -- --exact` | [Expected result] | TESTER | [Evidence location] |
 
 <!-- Each task has exactly one Verification Impact JSON object with four Boolean keys. At least one is true. -->
 <!-- contract_docs requires contract-doc; code_logic requires unit; cli_surface requires cli; cross_boundary requires integration. -->

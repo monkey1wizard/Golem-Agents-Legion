@@ -1,6 +1,10 @@
 use pipeline::{
-    report::{EvidenceRecord, EvidenceStore},
-    usage::digest_bytes,
+    report::{
+        freeze_inputs,
+        metrics::{correction_effectiveness, CorrectionScope, MetricInput},
+        EvidenceRecord, EvidenceStore,
+    },
+    usage::{digest_bytes, store::record_digest},
 };
 use serde_json::{json, Value};
 use std::{
@@ -96,19 +100,25 @@ impl Fixture {
         attempt: Option<&str>,
         parent: Option<&str>,
         time: u64,
-        content: Value,
+        mut content: Value,
     ) -> EvidenceRecord {
+        let source_kind = if attempt.is_some() {
+            content["executor_terminal_state"] = content["status"].clone();
+            "attempt"
+        } else {
+            "operation-end"
+        };
         let record = EvidenceRecord {
             schema_version: 1,
             event_id: id.into(),
             operation_id: operation.into(),
             run_id: "fixture-run".into(),
             plan_generation: None,
-            task_id: None,
+            task_id: Some("fixture-task".into()),
             attempt_id: attempt.map(str::to_owned),
             parent_attempt_id: parent.map(str::to_owned),
             phase: "pipeline".into(),
-            source_kind: "operation-end".into(),
+            source_kind: source_kind.into(),
             source_version: "1".into(),
             recorded_at_unix_ms: time,
             content_hash: digest_bytes(&serde_json::to_vec(&content).unwrap()),
@@ -124,6 +134,136 @@ fn rejected(output: Output, expected: &str) {
     assert!(output.stdout.is_empty());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains(expected), "expected {expected}: {error}");
+}
+
+#[test]
+fn correction_cli_derives_expected_project_associations() {
+    for (alias, expected_ids, expected_status) in [
+        ("legacy-event", vec!["root-attempt"], "known"),
+        ("late-alias", vec![], "unknown"),
+    ] {
+        let mut fixture = Fixture::new();
+        let original = fixture.failure(
+            "legacy-event",
+            "source-op",
+            Some("root-attempt"),
+            None,
+            1500,
+            json!({"status":"failed"}),
+        );
+        fixture.input["incident_ids"] = json!([alias]);
+        fixture.input["rule"]["evidence_refs"] = json!([{
+            "evidence_id": original.event_id, "sha256": record_digest(&original).unwrap()
+        }]);
+        let cli = fixture.register();
+        let correction = fixture.corrections().pop().unwrap();
+        let common = fixture.repo.path().join(".git");
+        let record_path = common
+            .join("gal/evidence/v1")
+            .join(&correction.run_id)
+            .join("evidence")
+            .join(format!("{}.record.json", correction.event_id));
+        let bytes = fs::read(&record_path).unwrap();
+        let cutoff = correction.recorded_at_unix_ms;
+        assert_eq!(cli["operation_id"], correction.operation_id);
+
+        let late = fixture.failure(
+            "late-alias",
+            "late-op",
+            Some("late-attempt"),
+            None,
+            cutoff + 1,
+            json!({"status":"failed","rule_id":"protect-source"}),
+        );
+        assert_eq!(
+            fixture.store().read(&late.run_id, &late.event_id).unwrap(),
+            late
+        );
+        let replay = fixture.register();
+
+        let mut frozen = freeze_inputs(&common, &correction.run_id).unwrap();
+        assert!(frozen.cutoff_unix_ms >= cutoff);
+        frozen.cutoff_unix_ms = cutoff;
+        let entry_end = format!("{}-end", correction.operation_id);
+        frozen
+            .records
+            .retain(|record| record.recorded_at_unix_ms <= cutoff && record.event_id != entry_end);
+        frozen.scoped_evidence.retain(|source| {
+            frozen
+                .records
+                .iter()
+                .any(|record| source.scope == record.run_id && source.event_id == record.event_id)
+        });
+        frozen.evidence_ids.remove(&entry_end);
+        frozen.missing_references.clear();
+        let input = MetricInput::from_frozen(&frozen).unwrap();
+        let project_sources = |scope: &str| {
+            fixture
+                .store()
+                .list_page(scope, None, 256)
+                .unwrap()
+                .entries
+                .into_iter()
+                .filter(|entry| {
+                    let record = fixture.store().read(scope, &entry.record_id).unwrap();
+                    record.recorded_at_unix_ms <= cutoff && record.event_id != entry_end
+                })
+                .map(|entry| (scope.to_owned(), entry.record_id, entry.digest))
+                .collect::<Vec<_>>()
+        };
+        let mut expected_sources = project_sources(&correction.run_id);
+        expected_sources.extend(project_sources(&original.run_id));
+        expected_sources.sort();
+        assert_eq!(expected_sources.len(), 3);
+
+        let report = correction_effectiveness(&input, "actual", CorrectionScope::Project).unwrap();
+        let assessment = &report.corrections[0];
+        assert_eq!(report.scope, CorrectionScope::Project);
+        assert_eq!(assessment.recurrence.scope(), "project");
+        assert_eq!(assessment.recurrence.cutoff_unix_ms(), cutoff);
+        assert_eq!(
+            assessment
+                .recurrence
+                .sources()
+                .iter()
+                .map(|source| (
+                    source.scope.clone(),
+                    source.event_id.clone(),
+                    source.digest.clone()
+                ))
+                .collect::<Vec<_>>(),
+            expected_sources
+        );
+        eprintln!("project cutoff {cutoff} and scoped evidence {expected_sources:?}");
+
+        let pure_ids: Vec<_> = assessment
+            .canonical_incident_ids
+            .iter()
+            .map(|incident| incident.incident_id())
+            .collect();
+        assert_eq!(pure_ids, expected_ids);
+        assert_eq!(assessment.confirmed_count, 0);
+        if expected_ids.is_empty() {
+            assert_eq!(assessment.candidates.len(), 1);
+            assert_eq!(assessment.candidates[0].reference, alias);
+            assert!(assessment.candidates[0].incident.is_none());
+        }
+        assert_eq!(
+            cli["association"],
+            json!({
+                "source_incident_ids": expected_ids, "source_association": expected_status,
+                "incidents": [], "recurrence_count": 0, "recurrence_denominator": "unavailable"
+            })
+        );
+        assert_eq!(cli["association"]["source_incident_ids"], json!(pure_ids));
+        assert_eq!(
+            cli["association"]["recurrence_count"],
+            assessment.confirmed_count
+        );
+        assert_eq!(replay, cli);
+        assert_eq!(fs::read(record_path).unwrap(), bytes);
+        assert_eq!(fixture.corrections(), vec![correction]);
+    }
 }
 
 #[test]
@@ -312,8 +452,7 @@ fn later_failures_associate_once_across_retries_and_translation_copies() {
         1500,
         json!({"status":"failed","rule_id":"protect-source"}),
     );
-    assert_eq!(fixture.register()["association"]["recurrence_count"], 0);
-    fixture.failure(
+    let mut copy = fixture.failure(
         "later-failure",
         "later-op",
         Some("first-attempt"),
@@ -321,6 +460,8 @@ fn later_failures_associate_once_across_retries_and_translation_copies() {
         2000,
         json!({"status":"failed","rule_id":"protect-source","error":"same error"}),
     );
+    copy.run_id = "translation-copy".into();
+    fixture.store().publish(&copy).unwrap();
     fixture.failure(
         "retry-failure",
         "later-op",
@@ -361,15 +502,21 @@ fn later_failures_associate_once_across_retries_and_translation_copies() {
         2000,
         json!({"status":"completed","rule_id":"protect-source"}),
     );
-    fixture.failure("referenced-rule", "reference-op", None, None, 1000,
-        json!({"status":"failed","incident_id":"explicit-incident","evidence_refs":[{"rule_id":"protect-source"}]}));
+    fixture.failure(
+        "referenced-rule",
+        "reference-op",
+        Some("reference-attempt"),
+        None,
+        1000,
+        json!({"status":"failed","evidence_refs":[{"rule_id":"protect-source"}]}),
+    );
     let result = fixture.register();
-    assert_eq!(result["association"]["recurrence_count"], 2);
+    assert_eq!(result["association"]["recurrence_count"], 0);
     assert_eq!(
         result["association"]["incidents"],
         json!([
-            {"incident_id":"explicit-incident","status":"recurrence"},
-            {"incident_id":"later-failure","status":"recurrence"}
+            {"incident_id":"first-attempt","status":"unknown"},
+            {"incident_id":"reference-attempt","status":"unknown"}
         ])
     );
     for translation in ["zh-TW", "ja-JP"] {
@@ -426,12 +573,14 @@ fn source_aliases_and_pre_effect_incidents_stay_out_of_recurrence() {
         3000,
         json!({"status":"failed","rule_id":"protect-source"}),
     );
-    fixture.input["incident_ids"] = json!(["source-retry", "source-failure", "source-incident"]);
+    fixture.input["incident_ids"] = json!(["source-retry", "source-failure", "source-first"]);
     let result = fixture.register();
     assert_eq!(
         result["association"]["source_incident_ids"],
-        json!(["source-incident"])
+        json!(["source-first"])
     );
+    assert_eq!(result["association"]["source_association"], "known");
+    assert_eq!(result["association"]["incidents"], json!([]));
     assert_eq!(result["association"]["recurrence_count"], 0);
     assert_eq!(
         result["association"]["recurrence_denominator"],
@@ -450,7 +599,7 @@ fn unknown_rule_metadata_keeps_association_unknown() {
         fixture.failure(
             "named-failure",
             "named-op",
-            None,
+            Some("named-attempt"),
             None,
             2000,
             json!({"status":"failed","rule_id":"protect-source"}),
@@ -458,7 +607,7 @@ fn unknown_rule_metadata_keeps_association_unknown() {
         fixture.failure(
             "unnamed-failure",
             "unnamed-op",
-            None,
+            Some("unnamed-attempt"),
             None,
             2000,
             json!({"status":"failed"}),
@@ -467,7 +616,7 @@ fn unknown_rule_metadata_keeps_association_unknown() {
         assert_eq!(result["association"]["source_association"], "unknown");
         assert_eq!(
             result["association"]["incidents"],
-            json!([{"incident_id":"named-failure","status":"unknown"}])
+            json!([{"incident_id":"named-attempt","status":"unknown"}])
         );
         assert_eq!(result["association"]["recurrence_count"], 0);
         assert_eq!(
@@ -479,8 +628,16 @@ fn unknown_rule_metadata_keeps_association_unknown() {
 
 #[test]
 fn attempt_names_do_not_link_different_operations_and_explicit_ids_dedupe() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.input["incident_ids"] = json!(["first"]);
     for (id, operation, attempt, parent, content) in [
+        (
+            "ambiguous-parent-failure",
+            "ambiguous-parent-op",
+            "first",
+            None,
+            json!({"status":"failed"}),
+        ),
         (
             "first-failure",
             "first-op",
@@ -506,13 +663,24 @@ fn attempt_names_do_not_link_different_operations_and_explicit_ids_dedupe() {
             "explicit-second",
             "explicit-op",
             "explicit-two",
-            None,
+            Some("explicit-one"),
             json!({"status":"failed","incident_id":"shared-incident","rule_id":"protect-source"}),
         ),
     ] {
         fixture.failure(id, operation, Some(attempt), parent, 2000, content);
     }
-    assert_eq!(fixture.register()["association"]["recurrence_count"], 3);
+    let result = fixture.register();
+    assert_eq!(result["association"]["source_incident_ids"], json!([]));
+    assert_eq!(result["association"]["source_association"], "unknown");
+    assert_eq!(result["association"]["recurrence_count"], 0);
+    assert_eq!(
+        result["association"]["incidents"],
+        json!([
+            {"incident_id":"explicit-one","status":"unknown"},
+            {"incident_id":"first","status":"unknown"},
+            {"incident_id":"second","status":"unknown"}
+        ])
+    );
 }
 
 #[test]
@@ -526,7 +694,7 @@ fn published_evidence_references_are_digest_checked() {
         900,
         json!({"status":"failed"}),
     );
-    let reference = json!({"evidence_id":record.event_id,"sha256":pipeline::usage::store::record_digest(&record).unwrap()});
+    let reference = json!({"evidence_id":record.event_id,"sha256":record_digest(&record).unwrap()});
     fixture.input["rule"]["evidence_refs"] = json!([reference.clone()]);
     fixture.input["verification"]["evidence_refs"] = json!([reference]);
     fixture.register();
@@ -556,7 +724,7 @@ fn effective_time_accepts_utc_and_offset_timestamps_at_the_inclusive_boundary() 
         fixture.failure(
             "before-effect",
             "before-op",
-            None,
+            Some("before-effect-attempt"),
             None,
             boundary - 1,
             json!({"status":"failed","rule_id":"protect-source"}),
@@ -564,14 +732,14 @@ fn effective_time_accepts_utc_and_offset_timestamps_at_the_inclusive_boundary() 
         fixture.failure(
             "at-effect",
             "at-op",
-            None,
+            Some("at-effect-attempt"),
             None,
             boundary,
             json!({"status":"failed","rule_id":"protect-source"}),
         );
         assert_eq!(
             fixture.register()["association"]["incidents"],
-            json!([{"incident_id":"at-effect","status":"recurrence"}])
+            json!([{"incident_id":"at-effect-attempt","status":"unknown"}])
         );
     }
     let fixture = Fixture::new();

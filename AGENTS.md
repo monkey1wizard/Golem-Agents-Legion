@@ -107,7 +107,15 @@ GAL is a document-driven AI working system for solo developers who want a stable
     "cargo fmt --check",
     "node tools/writing/check.mjs --required",
     "node tools/writing/check-recurring.mjs"
-  ]
+  ],
+  "documentation": {
+    "paths": ["README.md", "docs/"],
+    "command": [
+      "node tools/writing/check.mjs --required",
+      "node tools/writing/check.mjs --locale en-US --files .dev/mistake-register.md",
+      "node tools/writing/check-recurring.mjs"
+    ]
+  }
 }
 ```
 
@@ -132,8 +140,10 @@ Portable source-of-truth repository. Tracked contracts live in `plugins/gal-core
 - Treat repo-owned Markdown files as the durable workflow state — temporary runtime output must not replace `.dev/` or plan files.
 - Generated adapters must come from tracked templates and the `gal` binary, not hand-edited machine-local outputs.
 - Use only plain `git` merge / commit / branch — never propose or run squash, rebase, `--ff-only`, or `--no-ff`. Concurrent work is isolated in separate worktrees, not by rewriting history.
-- Create every git worktree under `C:\Code\Golem-Agents-Legion\.dev\worktree` (repo-relative `.dev/worktree/`). Do not create worktrees in `.claude\worktrees` or in sibling directories outside the repository.
 - Never re-present a scope the owner has already set as a smaller phased option. Sequence large work internally, but do not offer scope reduction ("phase 2", deferred deletion, an unasked KEEP list) as a choice.
+- Iterate with `cargo check -p <crate> --message-format=short`. Run `cargo build` only when a binary is needed, and never before `cargo test` or `cargo clippy`.
+- Run only the test targets for the change with `cargo test -p <crate>`, set `RUST_TEST_THREADS=8`, and keep each unit at most 300 s. Full `cargo test --workspace` is only for release and merge checks.
+- Run clippy once before commit, not after every edit.
 
 ### Response Style
 

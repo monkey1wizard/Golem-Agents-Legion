@@ -10,6 +10,8 @@ Lock the implementation contract for a reviewed source plan before human approva
 
 The readiness review, rollback, invalidation, and delivery rules are defined in [STAGE 3.5 of the coding workflow](../../workflows/coding.md#stage-35--definition-of-ready-gate-refine-lock-loop). Apply them to the current candidate.
 
+Follow the [bounded acceptance contract](../../workflows/coding.md#bounded-acceptance-contract). Plan TP first, implement first, then verify. Use final-only by default. Reuse valid results and add tests or rerun only for concrete coverage gaps. Differential retains the existing red-proof rules. Unversioned prompts retain their prior semantics until explicit migration.
+
 ## Role
 
 One available implementation-contract producer. Read the source plan, derive a concrete task breakdown and test matrix using `plugins/gal-core/templates/plan.md`, record the STAGE 3.5 dual-lens verdict in the Engineering Review section, and emit the CLEAR marker when the plan is sound.
@@ -74,11 +76,53 @@ completeness and divergent-implementer rules in
 Apply the consumer matrix, allowlist, and symbol and evidence-field existence
 verification rules in [`conventions/task-quality.md`](../../conventions/task-quality.md#shared-contract-consumer-mapping), including recording commands and results in Engineering Review.
 
-For every existing acceptance command named in `## Tasks`, run it once against
-the base revision in read-only mode and record the command, result, and evidence
-in `### Engineering Review`. If an acceptance suite already fails at the base,
-state its pass rule relative to that recorded baseline: the change must
-introduce no new failures against the recorded set.
+Draft the current candidate's `## Tasks`, `Verification Impact`, `## Test Plan`,
+and `## Verification Map` before running any baseline command. Run
+`gal refining-check .dev/plans/<slug>.md --receipt .dev/pipeline/<plan-scope-key>/refining-baseline.receipt.md`
+and inspect its `baseline-verification` row first. This selects commands without
+executing them. A preliminary receipt may still lack `ENG_REVIEW: CLEAR`.
+It does not replace the final refining receipt. Keep it under the git-ignored
+`.dev/pipeline/` directory and never write it next to the source plan.
+
+If the row fails with `route: blocked`, run no baseline command. Resolve the
+named task and field conflict in the candidate, then repeat selection.
+If it passes with `route: documentation`, reuse valid results for the selected
+`baseline-command-*` commands. Run only missing or invalid selected commands
+against the fixed base in read-only mode, using bounded units. Record each
+command, exit code, output, evidence location, and reuse decision in
+`### Engineering Review`.
+Selection alone never counts as successful command execution.
+
+Documentation selection requires matching configuration at the trusted
+integration base, integration branch, `HEAD`, and working tree. In the optional
+`documentation` object of the `gal:authoritative-check` JSON, `paths` and
+`command` are non-empty string arrays. A trailing slash selects a directory
+prefix by path component. Other paths match exactly. Known program paths,
+configuration, workflow contracts, and machine-read documents remain excluded.
+Each task must declare only `contract_docs` impact, list eligible `Files`, and
+have covering `documentation`, `grep`, or `manual` test rows. Its `Acceptance`
+commands and `contract-doc` Proof Command must match the configured commands.
+Preserve command order and list each command once. Write every `Files` path
+in its own backticked span, separated by commas or list bullets. Ambiguous or
+duplicate path declarations preserve program verification.
+If a covering test row or Verification Map layer requires behavior verification,
+preserve the program baseline.
+Write each command in its own backticked span using portable arguments separated
+by whitespace. Quotes, redirection, expansion, escapes, and shell operators are
+not allowed. Environment assignments and shell control words are not commands.
+Keep explicit behavior tests for documents that affect behavior.
+
+If the row passes with `route: program`, select only explicit `Baseline`
+commands whose planned comparison requires base evidence. `Acceptance` declares
+final verification and is never implicitly a baseline command. Reuse valid
+results for the same fixed base and actual inputs across tasks. Run only missing
+or invalid baseline units with the bounded runner, and record the command,
+result, named failures, timing, and evidence in `### Engineering Review`.
+A final-only task without a declared baseline needs no base checkout or run.
+When a declared baseline fails, require no new failures against its recorded
+failure set. Missing or untrusted documentation configuration keeps program
+verification, but does not create extra baseline obligations. Re-run selection
+when the candidate or configuration changes.
 
 Every task's `Acceptance` text and each covering `TP-NN` row must name where
 its evidence is produced: the implementer executor host, the dispatched tester
@@ -125,9 +169,9 @@ At refining / STAGE 3.5 you define the **test contract**, not test code:
 | Stage | Output | Form |
 | --- | --- | --- |
 | refining / 3.5 (planning) | the `TP-NN` oracle: behavior to observe, evidence shape, minimal scope | prose / one-line spec — NO `assert`, fixture, or test fn |
-| implementation (pipeline) | the actual runnable test code | real code, written by `golem-tester` (≠ implementer model) from spec + public API |
+| implementation (pipeline) | the actual runnable test code | real code after implementation, added only where the planned TP lacks valid coverage |
 
-This is ATDD / Specification-by-Example / BDD ("define acceptance first, code later") — **not** "write the unit tests early". The planning stage emits no test code, so the implementer never sees pre-written tests (independence preserved).
+This is ATDD / Specification-by-Example / BDD ("define acceptance first, code later") — **not** "write the unit tests early". The planning stage emits no test code. The implementer builds the behavior first, and the independent tester evaluates the planned TP and applicable evidence.
 
 **~1-line probe guard:** every task's acceptance probe must be describable in ~1 line of spec. **If you cannot state the probe without first writing real test code, that is a "not-ready" signal** — split the task or return to `/deep-planning`. It is NOT a license to start writing a test suite inside refining.
 
@@ -232,7 +276,7 @@ Apply the tester lens:
 - Is the probe end-to-end observable (not just "exit 0" — an observable write-back, grep, or behavioral signal)? Ref `workflows/coding.md` honest-pass-bar: exit 0 alone ≠ PASS.
 - Does the test contract specify the evidence shape (file written, output contains, binary exit) the orchestrator can verify without trusting a self-report?
 - Does the task name who produces each required baseline and acceptance evidence, and does it require the implementer executor log to end in `completed`? Documentation tasks skip TESTER dispatch under the existing contract. Do not invent a tester receipt.
-- For every existing acceptance command named in `## Tasks`, was it run once on the base in read-only mode, with its result recorded in `### Engineering Review`? Is any already-failing suite's acceptance rule expressed as no new failures against that baseline?
+- Does each explicit `Baseline` have a necessary comparison, a fixed input identity, and applicable evidence in `### Engineering Review`? Are repeated task references served by one valid result? Are named existing failures preserved without adding baseline work to final-only tasks?
 - Does every task `Acceptance` and covering `TP-NN` row name an evidence producer, and is evidence outside executor, dispatched tester inputs, or named CI routed to `## Owner Acceptance` or `## Preconditions` before lock? Does acceptance avoid behavior introduced only by a later task?
 
 For every applicable `TP-NN`, the orchestrator records the writing-command
@@ -244,7 +288,7 @@ Verdict: **APPROVE** or **REVISE** (with specific TP-NN entries to strengthen). 
 
 ### Diagram Sync Check
 
-Confirm the plan's `## Diagrams` section (if present) is in sync with the finalized `## Tasks` scope. If the diagram is now stale after task refinement, update it before emitting CLEAR. Depth-scaled: no diagram for local-fix plans.
+Confirm the plan's `## Diagrams` section (if present) is in sync with the finalized `## Tasks` scope. If the diagram is now stale after task refinement, update it before emitting CLEAR and keep Mermaid `flowchart TD`. Depth-scaled: no diagram for local-fix plans.
 
 ### Emit Verdict
 
@@ -272,4 +316,4 @@ If either lens returns REVISE or any blocker remains:
 
 ## Scope Guard
 
-This command may update placeholder source-plan `## Tasks`, `## Test Plan`, and `## Review Results > ### Engineering Review` sections. Any producer may complete these sections by following `plugins/gal-core/templates/plan.md` and the same STAGE 3.5 dual-lens review contract. It may run existing read-only baseline commands to record current-state evidence, including each existing acceptance command named in `## Tasks` once on the base. It must not implement feature code, write new test code, run newly authored feature tests, create or mutate an execution prompt, close Open Questions, or change `## Status`. A baseline result is evidence only and grants no authority to write feature code or resolve an owner decision. The planning and refining checks and receipt verification required above remain in scope.
+This command may update placeholder source-plan `## Tasks`, `## Test Plan`, and `## Review Results > ### Engineering Review` sections. Any producer may complete these sections by following `plugins/gal-core/templates/plan.md` and the same STAGE 3.5 dual-lens review contract. It may run existing read-only baseline commands to record current-state evidence, limited to necessary explicit `Baseline` commands, with valid results reused across consumers. It must not implement feature code, write new test code, run newly authored feature tests, create or mutate an execution prompt, close Open Questions, or change `## Status`. A baseline result is evidence only and grants no authority to write feature code or resolve an owner decision. The planning and refining checks and receipt verification required above remain in scope.

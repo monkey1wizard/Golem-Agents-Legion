@@ -683,6 +683,13 @@ fn cmd_doctor_with_paths(args: &[String], paths: &DoctorPathContext) -> ExitCode
     }
 }
 
+/// The plan scope the caller expects. A standalone expectation names no plan.
+fn expected_plan_scope(binding_scope: &str) -> Option<&str> {
+    binding_scope
+        .strip_prefix("coordinator:")
+        .filter(|scope| !scope.is_empty())
+}
+
 fn run_receipt_verifier(args: &[String]) -> ExitCode {
     let mut receipt = None;
     let mut scope = None;
@@ -711,6 +718,7 @@ fn run_receipt_verifier(args: &[String]) -> ExitCode {
         "doctor",
         &receipt,
         serde_json::json!({"binding_scope":scope}),
+        expected_plan_scope(&scope),
     );
     let result: Result<(), String> = (|| {
         let text = std::fs::read_to_string(&receipt)
@@ -962,6 +970,16 @@ fn current_gal_checkout_head() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_target_policy() {
+        assert_eq!(
+            super::expected_plan_scope("coordinator:plan-a"),
+            Some("plan-a")
+        );
+        for unbound in ["standalone", "coordinator:", "plan-a"] {
+            assert_eq!(super::expected_plan_scope(unbound), None, "{unbound}");
+        }
+    }
     use super::*;
     use gal_foundation::health::DoctorReport;
 

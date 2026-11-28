@@ -729,6 +729,105 @@ fn test_no_duplicate_dispatch() {
 }
 
 #[test]
+fn documentation_checkpoint_survives_restart_and_consumes_once() {
+    let mut state = CoordinatorState::new_legacy("plan", "prompt", "task", "test");
+    state.activate_codex_stop_v1("token".into()).unwrap();
+    bind(&mut state);
+    let revision = state
+        .checkpoint(
+            "docs".into(),
+            CheckpointKind::DocumentationVerification,
+            Some("commit".into()),
+        )
+        .unwrap();
+    let json = serde_json::to_string(&state).unwrap();
+    assert!(json.contains("documentation_verification"));
+    let mut state: CoordinatorState = serde_json::from_str(&json).unwrap();
+    let receipt = CheckpointReceipt {
+        receipt_id: "receipt".into(),
+        checkpoint_id: "docs".into(),
+        revision,
+        prompt_sha256: "prompt".into(),
+        execution_binding_sha256: state.execution_binding.as_ref().unwrap().digest().unwrap(),
+        commit: Some("commit".into()),
+        accepted: true,
+    };
+    let before = state.clone();
+    let mut wrong = receipt.clone();
+    wrong.commit = Some("other".into());
+    assert!(state.consume_checkpoint_receipt(wrong).is_err());
+    assert_eq!(state, before);
+    let mut stale = state.clone();
+    stale.revision += 1;
+    let stale_before = stale.clone();
+    assert!(stale.consume_checkpoint_receipt(receipt.clone()).is_err());
+    assert_eq!(stale, stale_before);
+    assert_eq!(
+        state.consume_checkpoint_receipt(receipt.clone()),
+        Ok(revision + 1)
+    );
+    assert_eq!(state.phase, "audit");
+    assert_eq!(
+        state.next_action,
+        NextAction::ResumeTask {
+            task_id: "task".into(),
+            phase: "audit".into()
+        }
+    );
+    let checkpoint = state.checkpoint.as_ref().unwrap();
+    assert_eq!(checkpoint.commit.as_deref(), Some("commit"));
+    assert_eq!(checkpoint.consumed_receipt_id.as_deref(), Some("receipt"));
+    let consumed = state.clone();
+    assert_eq!(
+        state.consume_checkpoint_receipt(receipt),
+        Err(CoordinatorError::ReceiptReplay)
+    );
+    assert_eq!(state, consumed);
+}
+
+#[test]
+fn documentation_checkpoint_rejects_changed_state_and_failed_evidence() {
+    let mut state = CoordinatorState::new_legacy("plan", "prompt", "task", "test");
+    state.activate_codex_stop_v1("token".into()).unwrap();
+    bind(&mut state);
+    let revision = state
+        .checkpoint(
+            "docs".into(),
+            CheckpointKind::DocumentationVerification,
+            Some("commit".into()),
+        )
+        .unwrap();
+    let receipt = CheckpointReceipt {
+        receipt_id: "receipt".into(),
+        checkpoint_id: "docs".into(),
+        revision,
+        prompt_sha256: "prompt".into(),
+        execution_binding_sha256: state.execution_binding.as_ref().unwrap().digest().unwrap(),
+        commit: Some("commit".into()),
+        accepted: true,
+    };
+    for change in 0..5 {
+        let mut changed = state.clone();
+        match change {
+            0 => changed.task_id = "other".into(),
+            1 => changed.phase = "other".into(),
+            2 => changed.prompt_sha256 = "other".into(),
+            3 => changed.next_action = NextAction::Complete,
+            _ => changed.checkpoint.as_mut().unwrap().commit = None,
+        }
+        let before = changed.clone();
+        assert!(changed.consume_checkpoint_receipt(receipt.clone()).is_err());
+        assert_eq!(changed, before);
+    }
+    let mut failed = receipt;
+    failed.accepted = false;
+    state.consume_checkpoint_receipt(failed).unwrap();
+    assert_eq!(state.phase, "test");
+    assert!(matches!(state.next_action, NextAction::RetryTask { .. }));
+    assert!(state.last_verified_evidence.is_none());
+}
+
+#[test]
 fn test_checkpoint_replay_rejection_and_binding_validation() {
     let mut state = CoordinatorState::new_legacy("plan-1", "sha256-prompt-val", "T-EV", "audit");
 
@@ -1131,4 +1230,220 @@ fn accounting_run_rejects_invalid_identity_before_recording_it() {
     );
     assert_eq!(state, before);
     assert_eq!(state.accounting_run_id(), None);
+}
+#[test]
+fn operation_recovery_checks_bindings_and_preserves_state_on_refusal() {
+    use pipeline::coordinator::{
+        OperationRecoveryFacts, OperationRecoveryRequest, RecoveryTerminalFact,
+    };
+    let mut state = CoordinatorState::new_legacy("plan", "a".repeat(64), "task", "test");
+    state.activate_codex_stop_v1("activation".into()).unwrap();
+    let digest = state
+        .guarded_entry(ExecutionBinding {
+            version: ExecutionBinding::VERSION,
+            binding_scope: "scope".into(),
+            worktree_root: "root".into(),
+            executable_path: "exe".into(),
+            executable_sha256: "digest".into(),
+        })
+        .unwrap();
+    state.claim_attempt("driver".into()).unwrap();
+    let request: OperationRecoveryRequest = serde_json::from_value(serde_json::json!({
+        "expected_revision": state.revision, "operation": "regression", "plan_scope": "plan",
+        "run_id": "run", "task_id": "task", "phase": "test", "predecessor_attempt_id": "original",
+        "operation_key": "b".repeat(64), "prompt_sha256": "a".repeat(64),
+        "execution_binding_sha256": digest, "commit": "commit", "recovery_evidence_sha256": "c".repeat(64)
+    })).unwrap();
+    let facts = |binding: OperationRecoveryRequest,
+                 lineage: &str,
+                 successor,
+                 terminal,
+                 driver,
+                 provider| {
+        OperationRecoveryFacts::new(
+            binding,
+            lineage.into(),
+            successor,
+            terminal,
+            driver,
+            provider,
+        )
+    };
+    let original = serde_json::to_vec(&state).unwrap();
+    let driver = state.active_attempt.clone();
+    let mut mutations = Vec::new();
+    let value = serde_json::to_value(&request).unwrap();
+    for field in [
+        "plan_scope",
+        "run_id",
+        "task_id",
+        "phase",
+        "predecessor_attempt_id",
+        "operation_key",
+        "prompt_sha256",
+        "execution_binding_sha256",
+        "commit",
+        "recovery_evidence_sha256",
+    ] {
+        let mut changed = value.clone();
+        changed[field] = serde_json::json!("different");
+        mutations.push(serde_json::from_value(changed).unwrap());
+    }
+    let mut stale = request.clone();
+    stale.expected_revision += 1;
+    mutations.push(stale);
+    for binding in mutations {
+        assert!(state
+            .accept_operation_recovery(
+                &request,
+                &facts(
+                    binding,
+                    "original",
+                    false,
+                    RecoveryTerminalFact::NotStarted,
+                    driver.clone(),
+                    true
+                )
+            )
+            .is_err());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), original);
+    }
+    for (lineage, successor, supplied_driver, provider) in [
+        ("other", false, driver.clone(), true),
+        ("original", true, driver.clone(), true),
+        ("original", false, None, true),
+        ("original", false, driver.clone(), false),
+    ] {
+        assert!(state
+            .accept_operation_recovery(
+                &request,
+                &facts(
+                    request.clone(),
+                    lineage,
+                    successor,
+                    RecoveryTerminalFact::NotStarted,
+                    supplied_driver,
+                    provider
+                )
+            )
+            .is_err());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), original);
+    }
+    let expected = state.revision + 1;
+    assert_eq!(
+        state
+            .accept_operation_recovery(
+                &request,
+                &facts(
+                    request.clone(),
+                    "original",
+                    false,
+                    RecoveryTerminalFact::RegressionTerminatedAndCleaned,
+                    driver,
+                    true
+                )
+            )
+            .unwrap(),
+        expected
+    );
+    assert!(state.active_attempt.is_none());
+    assert_eq!(
+        state.next_action,
+        NextAction::ResumeTask {
+            task_id: "task".into(),
+            phase: "test".into()
+        }
+    );
+    let mut before: CoordinatorState = serde_json::from_slice(&original).unwrap();
+    before.active_attempt = None;
+    before.revision = expected;
+    assert_eq!(state, before);
+    let roundtrip: CoordinatorState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(state, roundtrip);
+}
+
+#[test]
+fn operation_recovery_respects_stops_checkpoints_and_terminal_kind() {
+    use pipeline::coordinator::{
+        OperationRecoveryFacts, OperationRecoveryRequest, RecoveryOperationKind,
+        RecoveryTerminalFact,
+    };
+    let mut base = CoordinatorState::new_legacy("plan", "a".repeat(64), "task", "implement");
+    base.activate_codex_stop_v1("activation".into()).unwrap();
+    let digest = base
+        .guarded_entry(ExecutionBinding {
+            version: ExecutionBinding::VERSION,
+            binding_scope: "scope".into(),
+            worktree_root: "root".into(),
+            executable_path: "exe".into(),
+            executable_sha256: "digest".into(),
+        })
+        .unwrap();
+    base.claim_attempt("driver".into()).unwrap();
+    let request = OperationRecoveryRequest {
+        expected_revision: base.revision,
+        operation: RecoveryOperationKind::Fix,
+        plan_scope: "plan".into(),
+        run_id: "run".into(),
+        task_id: "task".into(),
+        phase: "implement".into(),
+        predecessor_attempt_id: "original".into(),
+        operation_key: "b".repeat(64),
+        prompt_sha256: "a".repeat(64),
+        execution_binding_sha256: digest,
+        commit: "commit".into(),
+        recovery_evidence_sha256: "c".repeat(64),
+    };
+    let fact = |state: &CoordinatorState, terminal| {
+        OperationRecoveryFacts::new(
+            request.clone(),
+            "original".into(),
+            false,
+            terminal,
+            state.active_attempt.clone(),
+            true,
+        )
+    };
+    let mut cases = Vec::new();
+    let mut stopped = base.clone();
+    stopped.next_action = NextAction::Blocked {
+        reason: "manual".into(),
+    };
+    cases.push(stopped);
+    let mut exhausted = base.clone();
+    exhausted.retry.max_attempts = 2;
+    exhausted.retry.attempt = 2;
+    cases.push(exhausted);
+    let mut pending = base.clone();
+    pending.pending_projection_id = Some("projection".into());
+    cases.push(pending);
+    let mut checkpoint = base.clone();
+    checkpoint
+        .checkpoint(
+            "documentation".into(),
+            CheckpointKind::DocumentationVerification,
+            None,
+        )
+        .unwrap();
+    checkpoint.revision = base.revision;
+    checkpoint.next_action = base.next_action.clone();
+    cases.push(checkpoint);
+    let mut stopped = base.clone();
+    let event = stopped.bind_design_stop("design").unwrap();
+    stopped.record_design_stop(event).unwrap();
+    stopped.revision = base.revision;
+    cases.push(stopped);
+    for mut state in cases {
+        let original = serde_json::to_vec(&state).unwrap();
+        let facts = fact(&state, RecoveryTerminalFact::NotStarted);
+        assert!(state.accept_operation_recovery(&request, &facts).is_err());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), original);
+    }
+    let original = serde_json::to_vec(&base).unwrap();
+    let facts = fact(&base, RecoveryTerminalFact::RegressionTerminatedAndCleaned);
+    assert!(base.accept_operation_recovery(&request, &facts).is_err());
+    assert_eq!(serde_json::to_vec(&base).unwrap(), original);
+    let facts = fact(&base, RecoveryTerminalFact::NotStarted);
+    assert!(base.accept_operation_recovery(&request, &facts).is_ok());
 }

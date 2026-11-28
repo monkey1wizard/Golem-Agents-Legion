@@ -146,11 +146,14 @@ pub enum CommandKind {
     /// `gal quickfix-hook` — internal quickfix Stop-hook command projected to
     /// Claude Code and Codex. Not a public `/gal` command.
     QuickfixHook,
+    /// `gal test-run` — the single test-engine entry: selects, builds and runs
+    /// tests, then writes one run record.
+    TestRun,
 }
 
 impl CommandKind {
     /// Every known subcommand, in help/display order.
-    pub const ALL: [CommandKind; 37] = [
+    pub const ALL: [CommandKind; 38] = [
         CommandKind::Update,
         CommandKind::Doctor,
         CommandKind::Dispatch,
@@ -188,6 +191,7 @@ impl CommandKind {
         CommandKind::QuickfixCheck,
         CommandKind::QuickfixRun,
         CommandKind::QuickfixHook,
+        CommandKind::TestRun,
     ];
 
     /// The canonical CLI spelling of this subcommand.
@@ -230,6 +234,7 @@ impl CommandKind {
             CommandKind::QuickfixCheck => "quickfix-check",
             CommandKind::QuickfixRun => "quickfix-run",
             CommandKind::QuickfixHook => "quickfix-hook",
+            CommandKind::TestRun => "test-run",
         }
     }
 
@@ -273,6 +278,7 @@ impl CommandKind {
             "quickfix-check" => Some(CommandKind::QuickfixCheck),
             "quickfix-run" => Some(CommandKind::QuickfixRun),
             "quickfix-hook" => Some(CommandKind::QuickfixHook),
+            "test-run" => Some(CommandKind::TestRun),
             _ => None,
         }
     }
@@ -333,7 +339,7 @@ mod tests {
 
     #[test]
     fn all_count_matches_variant_count() {
-        assert_eq!(CommandKind::ALL.len(), 37);
+        assert_eq!(CommandKind::ALL.len(), 38);
         assert_eq!(CommandKind::StateMerge.as_str(), "state-merge");
         assert_eq!(
             CommandKind::parse("state-merge"),

@@ -94,7 +94,7 @@ pub enum TierError {
 
 fn accepted_tier(evidence: Option<&PrerequisiteEvidence>) -> Result<(ModelTier, bool), TierError> {
     let e = evidence
-        .filter(|e| e.accepted)
+        .filter(|e| e.accepted && e.mode != "documentation")
         .ok_or(TierError::MissingPrerequisite)?;
     Ok(match e.tier {
         Some(tier) => (tier, false),
@@ -121,7 +121,12 @@ pub fn compute_tier(signals: &TaskSignals) -> Result<TierDecision, TierError> {
         }
         Phase::Audit => {
             let (imp, imp_unknown) = accepted_tier(signals.implement.as_ref())?;
-            let (test, test_unknown) = accepted_tier(signals.test.as_ref())?;
+            let (test, test_unknown) = match signals.test.as_ref() {
+                Some(e) if e.accepted && e.mode == "documentation" && e.tier.is_none() => {
+                    (Standard, false)
+                }
+                evidence => accepted_tier(evidence)?,
+            };
             (
                 Standard.max(imp).max(test),
                 if imp_unknown || test_unknown {
@@ -698,6 +703,44 @@ mod tests {
         let d = compute_tier(&s).unwrap();
         assert_eq!(d.tier, ModelTier::Standard);
         assert_eq!(d.source, TierSource::Prerequisite);
+    }
+    #[test]
+    fn model_tier_audit_accepts_tierless_documentation_test_evidence() {
+        for (implement, expected) in [
+            (ModelTier::Light, ModelTier::Standard),
+            (ModelTier::Standard, ModelTier::Standard),
+            (ModelTier::Deep, ModelTier::Deep),
+        ] {
+            let mut s = signals(Phase::Audit);
+            s.implement = evidence(Some(implement), "host-subagent");
+            s.test = evidence(None, "documentation");
+            let decision = compute_tier(&s).unwrap();
+            assert_eq!(decision.tier, expected);
+            assert_eq!(decision.source, TierSource::Prerequisite);
+        }
+    }
+
+    #[test]
+    fn model_tier_documentation_evidence_is_restricted_to_accepted_tierless_audit_test() {
+        let mut s = signals(Phase::Audit);
+        s.implement = evidence(Some(ModelTier::Light), "host-subagent");
+        s.test = evidence(None, "documentation");
+        s.test.as_mut().unwrap().accepted = false;
+        assert_eq!(compute_tier(&s), Err(TierError::MissingPrerequisite));
+        s.test = evidence(Some(ModelTier::Light), "documentation");
+        assert_eq!(compute_tier(&s), Err(TierError::MissingPrerequisite));
+        for phase in [Phase::Test, Phase::Audit] {
+            s.phase = phase;
+            s.implement = evidence(None, "documentation");
+            s.test = evidence(Some(ModelTier::Light), "host-subagent");
+            assert_eq!(compute_tier(&s), Err(TierError::MissingPrerequisite));
+            s.implement = evidence(Some(ModelTier::Light), "documentation");
+            assert_eq!(compute_tier(&s), Err(TierError::MissingPrerequisite));
+        }
+        s.phase = Phase::Audit;
+        s.implement = evidence(Some(ModelTier::Light), "host-subagent");
+        s.test = evidence(None, "unproven");
+        assert_eq!(compute_tier(&s), Err(TierError::MissingPrerequisite));
     }
     #[test]
     fn model_tier_audit_deep_prerequisite_stays_deep() {

@@ -160,6 +160,31 @@ fn valid_plan() -> String {
     plan(&row(1, &task(1), &cell(vec![declaration("behavior")])), 1)
 }
 
+#[test]
+fn canonical_freeze_limits_manifest_to_files_and_refuses_bad_fields() {
+    let original = valid_plan();
+    let fixture = Fixture::new(&original);
+    let text = original
+        .replace("`product.json`", "`product.json`: related `helper`")
+        .replace("Verify behavior.", "Verify `unrelated.bin`.");
+    assert_eq!(
+        pipeline::task_spec::parse_plan_task_files(&text, &task(1)).unwrap(),
+        vec!["product.json".to_owned()]
+    );
+    fixture.write(&text, &text);
+    let (_, manifest) = fixture.freeze();
+    assert_eq!(manifest["files"][task(1)], json!(["product.json"]));
+    for invalid in [
+        original.replace("  - **Files**: `product.json`\n", ""),
+        original.replace("`product.json`", "product.json"),
+    ] {
+        let fixture = Fixture::new(&invalid);
+        let (passed, receipt) = fixture.run("pipeline-preflight", false);
+        assert!(!passed, "{receipt}");
+        assert!(!receipt.contains("criterion_manifest_sha256:"), "{receipt}");
+    }
+}
+
 fn check_row<'a>(receipt: &'a str, name: &str) -> &'a str {
     receipt
         .lines()
@@ -540,19 +565,24 @@ fn revisions_keep_old_manifests_and_evidence_readable() {
 }
 
 #[test]
-fn artifact_freeze_refuses_fallbacks_invalid_paths_and_extractor_disagreement() {
+fn canonical_freeze_artifact_refuses_illegal_files_and_leaves_change_paths_out() {
     let original = valid_plan();
     let fixture = Fixture::new(&original);
-    assert!(pipeline::task_spec::extract_plan_affected_file_paths(
+    assert!(pipeline::task_spec::parse_plan_task_files(
         &original.replace("product.json", "product.bin"),
         &task(1)
     )
-    .is_empty());
+    .is_err());
     let incidental = original.replace("Verify behavior.", "Verify `unrelated.json`.");
-    assert!(
-        pipeline::task_spec::extract_plan_affected_file_paths(&incidental, &task(1))
-            .contains(&"unrelated.json".to_owned())
+    assert_eq!(
+        pipeline::task_spec::parse_plan_task_files(&incidental, &task(1)).unwrap(),
+        ["product.json"]
     );
+    // Its own repository, so the refusals below never meet an existing freeze.
+    let accepted = Fixture::new(&incidental);
+    let (_, manifest) = accepted.freeze();
+    assert_eq!(manifest["files"][task(1)], json!(["product.json"]));
+    assert!(!manifest["files"].to_string().contains("unrelated.json"));
     for text in [
         original.replace("  - **Files**: `product.json`\n", "")
             + "\n## Files to Create or Modify\n- `product.json`\n",
@@ -561,12 +591,27 @@ fn artifact_freeze_refuses_fallbacks_invalid_paths_and_extractor_disagreement() 
         original.replace("product.json", "folder/*.json"),
         original.replace("product.json", "new-directory/"),
         original.replace("product.json", "product.bin"),
-        original.replace("Verify behavior.", "Verify `unrelated.json`."),
     ] {
         fixture.write(&text, &text);
         let (passed, receipt) = fixture.run("pipeline-preflight", false);
         assert!(!passed, "{receipt}");
-        assert!(check_row(&receipt, "criterion-membership-freeze").contains("| fail |"));
+        // A Files field the parser refuses gets one row, from source parity.
+        // The freeze row reports what the parser accepts but freeze refuses.
+        match pipeline::task_spec::parse_plan_task_files(&text, &task(1)) {
+            Err(error) => {
+                let parity = check_row(&receipt, "criterion-source-parity");
+                assert!(parity.contains("| fail |"), "{receipt}");
+                assert!(parity.contains(&error.to_string()), "{receipt}");
+                assert!(
+                    !receipt.contains("| criterion-membership-freeze |"),
+                    "{receipt}"
+                );
+            }
+            Ok(_) => assert!(
+                check_row(&receipt, "criterion-membership-freeze").contains("| fail |"),
+                "{receipt}"
+            ),
+        }
         assert!(!receipt.contains("criterion_manifest_sha256:"));
     }
 }

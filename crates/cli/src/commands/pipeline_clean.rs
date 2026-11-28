@@ -1,7 +1,9 @@
 //! `gal pipeline-clean` — remove one closed plan runtime directory.
 
 use super::dispatch::resolve_scope;
-use super::report_capture::{resolve_run, RunAssociation};
+use super::report_capture::{
+    linked_metadata, read_link_node, refuse_proofless_cleanup, resolve_run, RunAssociation,
+};
 use gal_engine::ExitCode;
 use gal_foundation::validated_repo_path::{ValidatedRepoPath, ValidatedRepoPathMode};
 use std::path::{Path, PathBuf};
@@ -82,7 +84,11 @@ fn pipeline_clean_impl(
     };
     let receipt = target.join("preflight.receipt.md");
     match (resolve_run(&common, &receipt), proof) {
-        (RunAssociation::None, None) => {}
+        (RunAssociation::None, None) => {
+            if let Err(reason) = refuse_proofless_cleanup(&common, &scope) {
+                return refuse(err, &target, reason);
+            }
+        }
         (_, Some((run, proof))) => {
             let outcome = super::report_capture::consume_cleanup_archive(
                 &common,
@@ -158,14 +164,87 @@ fn clean_scope(top: &Path, scope: &str, target: &Path) -> Result<&'static str, S
     if let Err(error) = binding.recheck() {
         return Err(error.to_string());
     }
+    unlink_scope_links(binding.full_path())?;
     if let Err(error) = std::fs::remove_dir_all(binding.full_path()) {
         return Err(error.to_string());
     }
     Ok("removed")
 }
 
+/// Removes every link node under the scope before the plain directories are cleared. All nodes
+/// are classified first, so an unsupported node refuses before anything is removed.
+fn unlink_scope_links(scope: &Path) -> Result<(), String> {
+    let mut pending = vec![scope.to_path_buf()];
+    let mut links = Vec::new();
+    while let Some(directory) = pending.pop() {
+        let failed = |error: std::io::Error| format!("{}: {error}", directory.display());
+        for entry in std::fs::read_dir(&directory).map_err(failed)? {
+            let path = entry.map_err(failed)?.path();
+            let metadata = std::fs::symlink_metadata(&path).map_err(failed)?;
+            if linked_metadata(&metadata) {
+                let node = read_link_node(&path).map_err(|error| error.to_string())?;
+                links.push((path, node));
+            } else if metadata.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    for (path, node) in links {
+        node.remove(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prior_proof_validation() {
+        let tmp = TempDir::new().unwrap();
+        let repo = init_test_repo(&tmp);
+        let scope = repo.join(".dev").join("pipeline").join("archived");
+        fs::create_dir_all(&scope).unwrap();
+        let _cwd = CwdGuard::enter(&repo);
+        let archive = repo.join(".git").join("gal").join("archive").join("v1");
+        let clean = || {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = pipeline_clean_impl(
+                &[
+                    "pipeline-clean".into(),
+                    ".dev/plans/archived.prompt.md".into(),
+                ],
+                &mut out,
+                &mut err,
+            );
+            (code, String::from_utf8_lossy(&err).into_owned())
+        };
+        for (directory, bytes) in [
+            (
+                "closures",
+                serde_json::json!({"scope":"archived"}).to_string(),
+            ),
+            ("closures", "damaged".to_string()),
+            ("proofs", "damaged".to_string()),
+        ] {
+            let directory = archive.join(directory);
+            fs::create_dir_all(&directory).unwrap();
+            let file = directory.join(format!("{}.json", "0".repeat(64)));
+            fs::write(&file, bytes).unwrap();
+            let (code, err) = clean();
+            assert_ne!(code, ExitCode::Success, "{err}");
+            assert!(scope.exists());
+            fs::remove_file(file).unwrap();
+        }
+        fs::write(
+            archive.join("closures").join("other.json"),
+            serde_json::json!({"scope":"another"}).to_string(),
+        )
+        .unwrap();
+        let (code, err) = clean();
+        assert_eq!(code, ExitCode::Success, "{err}");
+        assert!(!scope.exists());
+    }
     use super::*;
     use gal_foundation::platform::{create_dir_link, remove_dir_link};
     use std::fs;
@@ -229,6 +308,34 @@ mod tests {
         assert!(sibling_file.exists(), "sibling file must exist");
         let actual = fs::read(sibling_file).expect("read sibling file");
         assert_eq!(actual, expected, "sibling scope must be byte-identical");
+    }
+
+    #[test]
+    fn link_descriptor_compatibility() {
+        let tmp = TempDir::new().unwrap();
+        let external = TempDir::new().unwrap();
+        let repo = init_test_repo(&tmp);
+        let sentinel = external.path().join("sentinel.txt");
+        fs::write(&sentinel, "sentinel\n").unwrap();
+        let (sibling, sibling_content) = setup_sibling_scope(&repo);
+        let scope = repo.join(".dev").join("pipeline").join("linked");
+        let proof = scope.join("task").join("red-proof");
+        fs::create_dir_all(&proof).unwrap();
+        fs::write(proof.join("probe.txt"), "probe\n").unwrap();
+        let gone = external.path().join("gone");
+        fs::create_dir(&gone).unwrap();
+        create_dir_link(&gone, &proof.join("current")).unwrap();
+        fs::remove_dir(&gone).unwrap();
+        create_dir_link(external.path(), &proof.join("external")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sentinel, proof.join("file")).unwrap();
+        #[cfg(windows)]
+        let _unprivileged = std::os::windows::fs::symlink_file(&sentinel, proof.join("file"));
+
+        assert_eq!(clean_scope(&repo, "linked", &scope), Ok("removed"));
+        assert!(!scope.exists());
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "sentinel\n");
+        assert_sibling_unchanged(&sibling, &sibling_content);
     }
 
     #[test]

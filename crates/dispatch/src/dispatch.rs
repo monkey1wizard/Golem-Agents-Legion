@@ -457,6 +457,23 @@ pub struct ReceiptSnapshot {
     pub sha256: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeObservationStatus {
+    ObservedChange,
+    Unchanged,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeObservation {
+    pub status: WorktreeObservationStatus,
+    pub sampled_before: String,
+    pub sampled_after: String,
+    pub before_paths_sha256: Option<String>,
+    pub after_paths_sha256: Option<String>,
+    pub changed_paths: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AttemptEvidence {
     pub provider_started: Option<bool>,
@@ -471,6 +488,36 @@ pub struct AttemptEvidence {
     pub process: Option<ProcessBirthIdentity>,
     pub ownership: OwnershipVerdict,
     pub provider_session: Option<ProviderSessionProvenance>,
+    pub(crate) worktree_observation: Option<WorktreeObservation>,
+}
+
+impl AttemptEvidence {
+    /// Evidence of an attempt that was refused before any provider started.
+    /// Nothing is bound and no worktree was observed.
+    pub fn refused_before_launch(
+        availability: crate::availability::Availability,
+        evidence_contract: EvidenceContract,
+    ) -> Self {
+        Self {
+            provider_started: Some(false),
+            availability,
+            receipt_snapshot: None,
+            cleanup: CleanupDisposition::Unknown,
+            evidence_contract,
+            attempt_id: None,
+            prompt_sha256: None,
+            spec_sha256: None,
+            commit: None,
+            process: None,
+            ownership: OwnershipVerdict::Unknown,
+            provider_session: None,
+            worktree_observation: None,
+        }
+    }
+
+    pub fn worktree_observation(&self) -> Option<&WorktreeObservation> {
+        self.worktree_observation.as_ref()
+    }
 }
 
 pub struct PromptWriterLease {
@@ -712,10 +759,7 @@ impl PromptWriterLease {
         let body = std::fs::read_to_string(&self.lock_path).map_err(|e| {
             DispatchError::ReceiptCleanup(format!("'{}': {e}", self.lock_path.display()))
         })?;
-        if !body
-            .lines()
-            .any(|line| line == format!("owner_token={}", self.owner_token))
-        {
+        if body.lines().next() != Some(format!("owner_token={}", self.owner_token).as_str()) {
             return Err(DispatchError::ReceiptCleanup(format!(
                 "prompt lease ownership changed for '{}'",
                 self.lock_path.display()
@@ -787,6 +831,148 @@ pub fn acquire_prompt_writer_lease(
         retained: false,
         released: false,
     })
+}
+
+impl PromptWriterLease {
+    pub(crate) fn acquire_or_reattach_same_owner(
+        workdir: &Path,
+        prompt: &Path,
+        receipt: Option<&Path>,
+        owner_token: &str,
+    ) -> Result<(Self, bool), DispatchError> {
+        let canonical_workdir = workdir.canonicalize().map_err(|e| {
+            DispatchError::ReceiptPrepare(format!("cannot canonicalize workdir: {e}"))
+        })?;
+        let prompt_absolute =
+            absolute_lexical(prompt).map_err(|e| DispatchError::ReceiptPrepare(e.to_string()))?;
+        reject_link_components_absolute(&prompt_absolute)?;
+        let canonical_prompt = prompt_absolute.canonicalize().map_err(|e| {
+            DispatchError::ReceiptPrepare(format!("cannot canonicalize prompt: {e}"))
+        })?;
+        let lease_root = canonical_workdir.join(LEASE_ROOT);
+        reject_link_components_absolute(&lease_root)?;
+        let root = lease_root.join("prompt-writers");
+        std::fs::create_dir_all(&root).map_err(|e| {
+            DispatchError::ReceiptPrepare(format!("cannot create prompt lease root: {e}"))
+        })?;
+        reject_link_components_absolute(&root)?;
+        let hash = receipt_lock_hash(&canonical_prompt);
+        let lock_path = root.join(format!("{hash:016x}.lock"));
+        reject_link_components_absolute(&lock_path)?;
+        let owner_token = sanitize_header_value(owner_token);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let identity = format!("{}:{}", std::process::id(), utc_now_iso8601());
+                let body = format!(
+                    "owner_token={owner_token}\nprompt={}\nworkdir={}\nreceipt={}\ndispatcher_pid={}\nstart_identity={}\n",
+                    canonical_prompt.display(),
+                    canonical_workdir.display(),
+                    receipt.map(|p| p.display().to_string()).unwrap_or_default(),
+                    std::process::id(),
+                    identity
+                );
+                if let Err(e) = file.write_all(body.as_bytes()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&lock_path);
+                    return Err(DispatchError::ReceiptPrepare(format!(
+                        "cannot initialize prompt lease: {e}"
+                    )));
+                }
+                Ok((
+                    Self {
+                        lock_path,
+                        owner_token,
+                        retained: false,
+                        released: false,
+                    },
+                    true,
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                reject_link_components_absolute(&lock_path)?;
+                let metadata = std::fs::symlink_metadata(&lock_path)
+                    .map_err(|_| DispatchError::LeaseOwnerMismatch)?;
+                if metadata_is_link_like(&metadata) || !metadata.is_file() {
+                    return Err(DispatchError::LeaseOwnerMismatch);
+                }
+                let body = std::fs::read_to_string(&lock_path).map_err(|read_err| {
+                    if read_err.kind() == std::io::ErrorKind::NotFound {
+                        DispatchError::LeaseMissing
+                    } else {
+                        DispatchError::ReceiptPrepare(read_err.to_string())
+                    }
+                })?;
+                if body.lines().next() != Some(format!("owner_token={owner_token}").as_str()) {
+                    return Err(DispatchError::LeaseOwnerMismatch);
+                }
+                let record = exact_lease_record(
+                    &body,
+                    &[
+                        "owner_token",
+                        "prompt",
+                        "workdir",
+                        "receipt",
+                        "dispatcher_pid",
+                        "start_identity",
+                    ],
+                )?;
+                let resolve_against_workdir = |raw: &Path| {
+                    if raw.is_absolute() {
+                        normalize_lexical(raw)
+                    } else {
+                        normalize_lexical(&canonical_workdir.join(raw))
+                    }
+                };
+                let receipt_matches = match (receipt, record.get("receipt").map(String::as_str)) {
+                    (Some(expected), Some(recorded)) if !recorded.is_empty() => {
+                        recovery_path_matches(
+                            Some(&resolve_against_workdir(Path::new(recorded)).to_string_lossy()),
+                            &resolve_against_workdir(expected),
+                        )
+                    }
+                    (None, Some(recorded)) => recorded.is_empty(),
+                    _ => false,
+                };
+                if record.get("owner_token") != Some(&owner_token)
+                    || !recovery_path_matches(
+                        record.get("prompt").map(String::as_str),
+                        &canonical_prompt,
+                    )
+                    || !recovery_path_matches(
+                        record.get("workdir").map(String::as_str),
+                        &canonical_workdir,
+                    )
+                    || !receipt_matches
+                    || record
+                        .get("dispatcher_pid")
+                        .and_then(|pid| pid.parse::<u32>().ok())
+                        .is_none_or(|pid| pid == 0)
+                    || record
+                        .get("start_identity")
+                        .is_none_or(|identity| identity.is_empty())
+                {
+                    return Err(DispatchError::LeaseOwnerMismatch);
+                }
+                Ok((
+                    Self {
+                        lock_path,
+                        owner_token,
+                        retained: false,
+                        released: false,
+                    },
+                    false,
+                ))
+            }
+            Err(e) => Err(DispatchError::ReceiptPrepare(format!(
+                "prompt writer lease conflict '{}': {e}",
+                lock_path.display()
+            ))),
+        }
+    }
 }
 
 /// Coupled contract-provenance value: the control-node absolute path a phase
@@ -1304,6 +1490,7 @@ fn spawn_executor_with_availability_and_counts(
         process: None,
         ownership: OwnershipVerdict::Unknown,
         provider_session: None,
+        worktree_observation: None,
     };
     let dispatch_diff_sha256 = working_tree_diff_sha256(&cfg.workdir);
     let snapshot_limit = receipt_snapshot_limit()?;
@@ -1428,6 +1615,7 @@ fn spawn_executor_with_availability_and_counts(
 
     let compare_test_audit_workdir =
         context.is_some() && matches!(cfg.phase.as_str(), "test" | "audit");
+    let workdir_before_sampled_at = compare_test_audit_workdir.then(utc_now_iso8601);
     let workdir_before_changes = if compare_test_audit_workdir {
         Some(crate::run::worktree_change_set(
             &cfg.workdir,
@@ -1467,11 +1655,9 @@ fn spawn_executor_with_availability_and_counts(
                 && context.canonical_prompt.is_some()
         })
     {
-        let workdir = std::fs::canonicalize(&cfg.workdir).unwrap_or_else(|_| cfg.workdir.clone());
-        command.env(
-            "CARGO_TARGET_DIR",
-            workdir.join(".dev/pipeline/.cargo-target"),
-        );
+        if let Some(prompt) = context.and_then(|context| context.canonical_prompt.as_deref()) {
+            apply_routed_cargo_target_dir(&mut command, &cfg.workdir, prompt);
+        }
     }
     command
         .current_dir(&cfg.workdir)
@@ -1688,6 +1874,7 @@ fn spawn_executor_with_availability_and_counts(
                 } else {
                     worktree_status_snapshot(&cfg.workdir)
                 };
+                let workdir_after_sampled_at = compare_test_audit_workdir.then(utc_now_iso8601);
                 let workdir_after_changes = if compare_test_audit_workdir {
                     Some(crate::run::worktree_change_set(
                         &cfg.workdir,
@@ -1876,6 +2063,61 @@ fn spawn_executor_with_availability_and_counts(
                     state = TerminalState::NoWriteback;
                 }
                 if state == TerminalState::Completed && compare_test_audit_workdir {
+                    let receipt_is_valid = prepared_receipt.as_ref().is_some_and(|prepared| {
+                        validated_receipt_snapshot(prepared, snapshot_limit)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    });
+                    if receipt_is_valid {
+                        let sampled_before = workdir_before_sampled_at
+                            .clone()
+                            .unwrap_or_else(utc_now_iso8601);
+                        let sampled_after = workdir_after_sampled_at
+                            .clone()
+                            .unwrap_or_else(utc_now_iso8601);
+                        let before = workdir_before_changes.as_ref().and_then(Option::as_ref);
+                        let after = workdir_after_changes.as_ref().and_then(Option::as_ref);
+                        let (status, before_paths_sha256, after_paths_sha256, changed_paths) =
+                            match (before, after) {
+                                (Some(before), Some(after)) => {
+                                    let before_json =
+                                        serde_json::to_vec(&before.iter().collect::<Vec<_>>())
+                                            .unwrap_or_default();
+                                    let after_json =
+                                        serde_json::to_vec(&after.iter().collect::<Vec<_>>())
+                                            .unwrap_or_default();
+                                    let changed = before
+                                        .symmetric_difference(after)
+                                        .cloned()
+                                        .collect::<Vec<_>>();
+                                    if changed.is_empty() {
+                                        (
+                                            WorktreeObservationStatus::Unchanged,
+                                            Some(format!("{:x}", Sha256::digest(before_json))),
+                                            Some(format!("{:x}", Sha256::digest(after_json))),
+                                            None,
+                                        )
+                                    } else {
+                                        (
+                                            WorktreeObservationStatus::ObservedChange,
+                                            Some(format!("{:x}", Sha256::digest(before_json))),
+                                            Some(format!("{:x}", Sha256::digest(after_json))),
+                                            Some(changed),
+                                        )
+                                    }
+                                }
+                                _ => (WorktreeObservationStatus::Unavailable, None, None, None),
+                            };
+                        evidence.worktree_observation = Some(WorktreeObservation {
+                            status,
+                            sampled_before,
+                            sampled_after,
+                            before_paths_sha256,
+                            after_paths_sha256,
+                            changed_paths,
+                        });
+                    }
                     let change_evidence = match (
                         workdir_before_changes.as_ref().and_then(Option::as_ref),
                         workdir_after_changes.as_ref().and_then(Option::as_ref),
@@ -2571,6 +2813,170 @@ impl PreparedReceipt {
         self.release_on_drop = true;
         self.release_checked()
     }
+
+    pub(crate) fn release_owned_checked(&mut self, owner_token: &str) -> Result<(), DispatchError> {
+        self.release_on_drop = false;
+        reject_link_components_absolute(&self.lock_path)?;
+        let metadata = std::fs::symlink_metadata(&self.lock_path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                DispatchError::LeaseMissing
+            } else {
+                DispatchError::ReceiptCleanup(format!("'{}': {error}", self.lock_path.display()))
+            }
+        })?;
+        if metadata_is_link_like(&metadata) || !metadata.is_file() {
+            return Err(DispatchError::LeaseOwnerMismatch);
+        }
+        let body = std::fs::read_to_string(&self.lock_path).map_err(|error| {
+            DispatchError::ReceiptCleanup(format!("'{}': {error}", self.lock_path.display()))
+        })?;
+        let record = exact_lease_record(&body, &["receipt", "owner_token"])?;
+        let expected_owner = sanitize_header_value(owner_token);
+        if record.get("owner_token") != Some(&expected_owner)
+            || !recovery_path_matches(record.get("receipt").map(String::as_str), &self.path)
+        {
+            return Err(DispatchError::LeaseOwnerMismatch);
+        }
+        std::fs::remove_file(&self.lock_path).map_err(|error| {
+            DispatchError::ReceiptCleanup(format!("'{}': {error}", self.lock_path.display()))
+        })
+    }
+
+    pub(crate) fn acquire_or_reattach_same_owner(
+        configured_workdir: &Path,
+        configured: &Path,
+        owner_token: &str,
+    ) -> Result<(Self, bool), DispatchError> {
+        let workdir = absolute_lexical(configured_workdir)?;
+        let receipt = if configured.is_absolute() {
+            normalize_lexical(configured)
+        } else {
+            normalize_lexical(&workdir.join(configured))
+        };
+        let managed_root = normalize_lexical(&workdir.join(PIPELINE_ROOT));
+        let lock_root = normalize_lexical(&workdir.join(LEASE_ROOT));
+
+        reject_link_components_absolute(&managed_root)?;
+        std::fs::create_dir_all(&lock_root).map_err(|error| {
+            DispatchError::ReceiptPrepare(format!(
+                "failed to create receipt lease directory '{}': {error}",
+                lock_root.display()
+            ))
+        })?;
+        reject_link_components_absolute(&lock_root)?;
+        if receipt.starts_with(&lock_root) {
+            return Err(DispatchError::ReceiptPrepare(format!(
+                "receipt '{}' targets reserved dispatcher lease directory '{}'",
+                receipt.display(),
+                lock_root.display()
+            )));
+        }
+        let lock_path = lock_root.join(format!("{:016x}.lock", receipt_lock_hash(&receipt)));
+        reject_link_components_absolute(&lock_path)?;
+        let expected_owner = sanitize_header_value(owner_token);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut lock_file) => {
+                if let Err(error) = writeln!(
+                    lock_file,
+                    "receipt={}\nowner_token={}",
+                    receipt.display(),
+                    expected_owner
+                ) {
+                    drop(lock_file);
+                    let _ = std::fs::remove_file(&lock_path);
+                    return Err(DispatchError::ReceiptPrepare(format!(
+                        "failed to initialize receipt lease '{}': {error}",
+                        lock_path.display()
+                    )));
+                }
+                Ok((
+                    Self {
+                        path: receipt,
+                        lock_path,
+                        release_on_drop: false,
+                    },
+                    true,
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                reject_link_components_absolute(&lock_path)?;
+                let metadata = std::fs::symlink_metadata(&lock_path)
+                    .map_err(|_| DispatchError::LeaseOwnerMismatch)?;
+                if metadata_is_link_like(&metadata) || !metadata.is_file() {
+                    return Err(DispatchError::LeaseOwnerMismatch);
+                }
+                let body = std::fs::read_to_string(&lock_path).map_err(|read_err| {
+                    if read_err.kind() == std::io::ErrorKind::NotFound {
+                        DispatchError::LeaseMissing
+                    } else {
+                        DispatchError::ReceiptPrepare(read_err.to_string())
+                    }
+                })?;
+                let record = exact_lease_record(&body, &["receipt", "owner_token"])?;
+                if record.get("owner_token") != Some(&expected_owner)
+                    || !recovery_path_matches(record.get("receipt").map(String::as_str), &receipt)
+                {
+                    return Err(DispatchError::LeaseOwnerMismatch);
+                }
+                Ok((
+                    Self {
+                        path: receipt,
+                        lock_path,
+                        release_on_drop: false,
+                    },
+                    false,
+                ))
+            }
+            Err(error) => Err(DispatchError::ReceiptPrepare(format!(
+                "failed to acquire receipt lease '{}' for '{}': {error}",
+                lock_path.display(),
+                receipt.display()
+            ))),
+        }
+    }
+}
+
+pub(crate) struct AcquiredOrphanLeases {
+    pub(crate) prompt: PromptWriterLease,
+    pub(crate) prompt_created: bool,
+    pub(crate) receipt: PreparedReceipt,
+    pub(crate) receipt_created: bool,
+    pub(crate) owner_token: String,
+}
+
+pub(crate) fn acquire_orphan_host_leases_same_owner(
+    workdir: &Path,
+    prompt: &Path,
+    receipt: &Path,
+    owner_token: &str,
+) -> Result<AcquiredOrphanLeases, DispatchError> {
+    let (mut prompt_lease, prompt_created) = PromptWriterLease::acquire_or_reattach_same_owner(
+        workdir,
+        prompt,
+        Some(receipt),
+        owner_token,
+    )?;
+    let (receipt_lease, receipt_created) =
+        match PreparedReceipt::acquire_or_reattach_same_owner(workdir, receipt, owner_token) {
+            Ok(pair) => pair,
+            Err(error) => {
+                if prompt_created {
+                    let _ = prompt_lease.release_confirmed();
+                }
+                return Err(error);
+            }
+        };
+    Ok(AcquiredOrphanLeases {
+        prompt: prompt_lease,
+        prompt_created,
+        receipt: receipt_lease,
+        receipt_created,
+        owner_token: sanitize_header_value(owner_token),
+    })
 }
 
 pub(crate) fn receipt_snapshot_limit() -> Result<u64, DispatchError> {
@@ -3282,6 +3688,131 @@ fn copilot_readiness_from(has_token: bool, has_local_state: bool) -> Readiness {
 /// then `.ps1`) and wraps shim scripts through their interpreter so stdin is
 /// still piped through to the underlying tool. On non-Windows it is a direct
 /// `Command::new(executor)`.
+/// Converts a Windows verbatim path text to its plain absolute form.
+/// `\\?\C:\x` becomes `C:\x`, `\\?\UNC\srv\share` becomes `\\srv\share`, other text is unchanged.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn plain_windows_path_text(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// Sanitizes a plan slug into a filesystem-safe directory component. Letters, digits, `.`, `_`
+/// and `-` pass through, everything else becomes `-`, and an empty or all-dot result becomes
+/// `unknown-plan`.
+pub fn sanitize_scope_component(slug: &str) -> String {
+    let sanitized: String = slug
+        .chars()
+        .map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-' => c,
+            _ => '-',
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '.') {
+        "unknown-plan".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Plan scope of a prompt or source plan path: the file name without its `.prompt.md` or `.md`
+/// suffix, sanitized. A scope that starts with `.` or is exactly eight digits is refused.
+pub fn plan_scope_from_prompt(path: &Path) -> Result<String, String> {
+    let slug = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| {
+            name.strip_suffix(".prompt.md")
+                .or_else(|| name.strip_suffix(".md"))
+        })
+        .filter(|stem| !stem.is_empty())
+        .ok_or_else(|| format!("cannot derive a plan scope from '{}'", path.display()))?;
+    let scope = sanitize_scope_component(slug);
+    if scope.starts_with('.') || (scope.len() == 8 && scope.chars().all(|c| c.is_ascii_digit())) {
+        return Err(format!("refused plan scope '{scope}'"));
+    }
+    Ok(scope)
+}
+
+const SLOT_TARGET_PATH_LIMIT: usize = 100;
+const SLOT_POINTER_FILE: &str = "test-slot.current.json";
+
+fn slot_directory_name(slot: usize) -> &'static str {
+    if slot == 0 {
+        "base"
+    } else {
+        "head"
+    }
+}
+
+pub(crate) fn plan_slot_relative_dir(scope: &str, slot: usize) -> String {
+    format!(
+        "{PIPELINE_ROOT}/{scope}/cargo-target-{}",
+        slot_directory_name(slot)
+    )
+}
+
+/// Cargo target directory of one build slot of a plan. Slot 0 is the base build and slot 1 is
+/// the head build. The directory lives under the plan pipeline directory while its absolute
+/// path stays within the MSVC linker limit. A longer path moves under `temp_root` at a name
+/// derived from the normalized workdir and the slot. The workdir is canonicalized and, on
+/// Windows, kept in its plain form.
+pub fn plan_slot_cargo_target_dir(
+    workdir: &Path,
+    scope: &str,
+    slot: usize,
+    temp_root: &Path,
+) -> PathBuf {
+    use sha2::Digest;
+    let root = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    #[cfg(windows)]
+    let root = PathBuf::from(plain_windows_path_text(&root.to_string_lossy()));
+    let preferred = root.join(plan_slot_relative_dir(scope, slot));
+    if preferred.as_os_str().to_string_lossy().chars().count() <= SLOT_TARGET_PATH_LIMIT {
+        return preferred;
+    }
+    let digest = format!(
+        "{:x}",
+        sha2::Sha256::digest(
+            format!("{}|{}", root.display(), slot_directory_name(slot)).as_bytes()
+        )
+    );
+    temp_root.join("gal-t").join(&digest[..16])
+}
+
+fn head_slot_number_from_pointer(workdir: &Path, scope: &str) -> usize {
+    std::fs::read(
+        workdir
+            .join(PIPELINE_ROOT)
+            .join(scope)
+            .join(SLOT_POINTER_FILE),
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    .and_then(|record| record["slot"].as_u64())
+    .filter(|slot| *slot <= 1)
+    .map_or(0, |slot| slot as usize)
+}
+
+fn apply_routed_cargo_target_dir(command: &mut Command, workdir: &Path, prompt: &Path) {
+    let Ok(scope) = plan_scope_from_prompt(prompt) else {
+        return;
+    };
+    let slot = head_slot_number_from_pointer(workdir, &scope);
+    command.env(
+        "CARGO_TARGET_DIR",
+        plan_slot_cargo_target_dir(workdir, &scope, slot, &std::env::temp_dir()),
+    );
+}
+
 fn build_command(resolved: &Path, args: &[String]) -> Command {
     #[cfg(target_os = "windows")]
     {
@@ -3380,6 +3911,756 @@ pub(crate) fn spawn_contained(
     }
 }
 
+/// A contained invocation. Callers authorize executable provenance and argv before construction.
+/// Bounded invocations provide a complete environment and immutable executable digest.
+pub struct RegressionProcessRequest<'a> {
+    program: Option<(&'a Path, &'a str)>,
+    environment: Option<&'a [(std::ffi::OsString, std::ffi::OsString)]>,
+    deadlines: Option<(Instant, Instant, Instant)>,
+    cancellation: Option<&'a std::sync::atomic::AtomicBool>,
+    workdir: &'a Path,
+    argv: &'a [String],
+    stdout: &'a std::fs::File,
+    stderr: &'a std::fs::File,
+}
+
+impl<'a> RegressionProcessRequest<'a> {
+    pub fn new(
+        workdir: &'a Path,
+        argv: &'a [String],
+        stdout: &'a std::fs::File,
+        stderr: &'a std::fs::File,
+    ) -> Self {
+        Self {
+            program: None,
+            environment: None,
+            deadlines: None,
+            cancellation: None,
+            workdir,
+            argv,
+            stdout,
+            stderr,
+        }
+    }
+
+    /// Use only a selected Cargo artifact or an executable authorized by trusted configuration.
+    /// The digest is checked again before launch. Shell interpretation is never added.
+    pub fn with_program(mut self, path: &'a Path, sha256: &'a str) -> Self {
+        self.program = Some((path, sha256));
+        self
+    }
+
+    pub fn with_environment(
+        mut self,
+        environment: &'a [(std::ffi::OsString, std::ffi::OsString)],
+    ) -> Self {
+        self.environment = Some(environment);
+        self
+    }
+
+    /// All setup, execution and cleanup share this monotonic budget, at most 300 seconds.
+    pub fn with_deadlines(
+        mut self,
+        started: Instant,
+        stop_at: Instant,
+        cleanup_at: Instant,
+    ) -> Self {
+        self.deadlines = Some((started, stop_at, cleanup_at));
+        self
+    }
+
+    pub fn with_cancellation(mut self, cancellation: &'a std::sync::atomic::AtomicBool) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+}
+
+#[derive(Debug)]
+pub struct RegressionProcessIdentity {
+    pid: u32,
+    process_birth: Option<String>,
+}
+impl RegressionProcessIdentity {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+    pub fn process_birth(&self) -> Option<&str> {
+        self.process_birth.as_deref()
+    }
+}
+
+#[derive(Debug)]
+pub struct RegressionProcessResult {
+    process: Option<RegressionProcessIdentity>,
+    outcome: RegressionProcessOutcome,
+    duration_ms: u64,
+}
+impl RegressionProcessResult {
+    pub fn process(&self) -> Option<&RegressionProcessIdentity> {
+        self.process.as_ref()
+    }
+    pub fn outcome(&self) -> &RegressionProcessOutcome {
+        &self.outcome
+    }
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegressionTerminationReason {
+    StartEvidenceRejected,
+    Deadline,
+    Cancelled,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegressionFailureStage {
+    Spawn,
+    StartEvidence,
+    Wait,
+    Cleanup,
+}
+#[derive(Debug)]
+pub enum RegressionProcessOutcome {
+    NotStarted {
+        error: String,
+    },
+    Exited {
+        code: Option<i32>,
+    },
+    Terminated {
+        reason: RegressionTerminationReason,
+    },
+    Unconfirmed {
+        stage: RegressionFailureStage,
+        error: String,
+    },
+}
+impl RegressionProcessOutcome {
+    pub fn is_not_started(&self) -> bool {
+        matches!(self, Self::NotStarted { .. })
+    }
+    pub fn exit_code(&self) -> Option<Option<i32>> {
+        if let Self::Exited { code } = self {
+            Some(*code)
+        } else {
+            None
+        }
+    }
+    pub fn termination_reason(&self) -> Option<RegressionTerminationReason> {
+        if let Self::Terminated { reason } = self {
+            Some(*reason)
+        } else {
+            None
+        }
+    }
+    pub fn failure_stage(&self) -> Option<RegressionFailureStage> {
+        if let Self::Unconfirmed { stage, .. } = self {
+            Some(*stage)
+        } else {
+            None
+        }
+    }
+}
+
+fn regression_identity(pid: u32) -> RegressionProcessIdentity {
+    RegressionProcessIdentity {
+        pid,
+        process_birth: process_birth_identity(pid),
+    }
+}
+
+#[cfg(test)]
+mod regression_process_tests {
+    use super::*;
+
+    fn run(fault: u8, reject: bool) -> RegressionProcessResult {
+        REGRESSION_FAULT.with(|value| value.set(fault));
+        REGRESSION_REACHED.with(|value| value.set(0));
+        let dir = tempfile::tempdir().unwrap();
+        let stdout = std::fs::File::create(dir.path().join("out")).unwrap();
+        let stderr = std::fs::File::create(dir.path().join("err")).unwrap();
+        let args = vec!["test".to_owned(), "--help".to_owned()];
+        let request = RegressionProcessRequest::new(dir.path(), &args, &stdout, &stderr);
+        let result = run_contained_regression(&request, &mut |_| {
+            if reject {
+                Err(std::io::Error::other("rejected"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(REGRESSION_REACHED.with(|value| value.get()) & fault, fault);
+        if fault == 16 {
+            assert!(std::fs::read(dir.path().join("out")).unwrap().is_empty());
+        }
+        REGRESSION_FAULT.with(|value| value.set(0));
+        result
+    }
+
+    #[test]
+    fn wait_failure_retains_identity() {
+        let result = run(4, false);
+        assert!(result.process().is_some());
+        assert_eq!(
+            result.outcome().failure_stage(),
+            Some(RegressionFailureStage::Wait)
+        );
+    }
+
+    #[test]
+    fn cleanup_uncertainty_retains_identity() {
+        let result = run(8, true);
+        assert!(result.process().is_some());
+        assert_eq!(
+            result.outcome().failure_stage(),
+            Some(RegressionFailureStage::Cleanup)
+        );
+    }
+
+    #[test]
+    fn wait_and_cleanup_uncertainty_retains_identity() {
+        let result = run(4 | 8, false);
+        assert!(result.process().is_some());
+        assert_eq!(
+            result.outcome().failure_stage(),
+            Some(RegressionFailureStage::Cleanup)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_time_unix_custody_failure_retains_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let stdout = std::fs::File::create(dir.path().join("out")).unwrap();
+        let stderr = std::fs::File::create(dir.path().join("err")).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let digest = format!("{:x}", Sha256::digest(std::fs::read(&executable).unwrap()));
+        let args = vec!["--help".to_owned()];
+        let environment: Vec<_> = std::env::vars_os().collect();
+        let start = Instant::now();
+        let request = RegressionProcessRequest::new(dir.path(), &args, &stdout, &stderr)
+            .with_program(&executable, &digest)
+            .with_environment(&environment)
+            .with_deadlines(
+                start,
+                start + Duration::from_secs(2),
+                start + Duration::from_secs(4),
+            );
+        for (fault, stage) in [
+            (32, RegressionFailureStage::Cleanup),
+            (4, RegressionFailureStage::Wait),
+            (8, RegressionFailureStage::Cleanup),
+        ] {
+            REGRESSION_FAULT.with(|value| value.set(fault));
+            let result = run_contained_regression(&request, &mut |_| Ok(()));
+            REGRESSION_FAULT.with(|value| value.set(0));
+            assert!(result.process().is_some());
+            assert_eq!(result.outcome().failure_stage(), Some(stage));
+            assert!(result.outcome().exit_code().is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pre_resume_cancellation_retains_identity_without_running() {
+        let result = run(16, false);
+        assert!(result.process().is_some());
+        assert_eq!(
+            result.outcome().termination_reason(),
+            Some(RegressionTerminationReason::Cancelled)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn suspended_child_failures_retain_identity() {
+        for stage in [1, 2] {
+            let result = run(stage, false);
+            assert!(result.process().is_some());
+            assert!(result.outcome().is_not_started());
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REGRESSION_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static REGRESSION_REACHED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn regression_fault(stage: u8) -> bool {
+    REGRESSION_REACHED.with(|reached| reached.set(reached.get() | stage));
+    REGRESSION_FAULT.with(|fault| fault.get() & stage != 0)
+}
+
+fn regression_cleanup(
+    child: &mut std::process::Child,
+    termination: &PrimaryTermination,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let pid = child.id();
+    termination.terminate(pid);
+    #[cfg(test)]
+    if regression_fault(8) {
+        return Err(std::io::Error::other("injected cleanup uncertainty"));
+    }
+    let mut reaped = false;
+    loop {
+        if !reaped {
+            reaped = child.try_wait()?.is_some();
+        }
+        if reaped && regression_containment_empty(termination, pid)? && Instant::now() <= deadline {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "containment cleanup was not confirmed",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn regression_containment_empty(
+    termination: &PrimaryTermination,
+    pid: u32,
+) -> std::io::Result<bool> {
+    match termination {
+        #[cfg(target_os = "windows")]
+        PrimaryTermination::WindowsJob(job) => windows_containment::job_empty(*job),
+        #[cfg(unix)]
+        PrimaryTermination::ProcessTree => {
+            let result = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
+            if result == 0 {
+                Ok(false)
+            } else {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    Ok(true)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        PrimaryTermination::ProcessTree => {
+            let _ = pid;
+            Err(std::io::Error::other("containment cannot be confirmed"))
+        }
+    }
+}
+
+fn regression_observe_exit(
+    child: &mut std::process::Child,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        // Keep the group leader unreaped until cleanup has signalled its group.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { info.si_pid() } == 0 {
+            return Ok(None);
+        }
+        let status = unsafe { info.si_status() };
+        let raw = if info.si_code == libc::CLD_EXITED {
+            status << 8
+        } else {
+            status
+        };
+        Ok(Some(std::process::ExitStatus::from_raw(raw)))
+    }
+    #[cfg(not(unix))]
+    {
+        child.try_wait()
+    }
+}
+
+#[cfg(unix)]
+fn regression_group_custody(pid: u32, birth: Option<&str>) -> std::io::Result<()> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if waited != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+    if pgid != pid as libc::pid_t {
+        #[cfg(target_os = "macos")]
+        let exited_leader = pgid == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            && unsafe { info.si_pid() } == pid as libc::pid_t;
+        #[cfg(not(target_os = "macos"))]
+        let exited_leader = false;
+        if !exited_leader {
+            return Err(std::io::Error::other("owned process group not retained"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if birth.is_none() || process_birth_identity(pid).as_deref() != birth {
+        return Err(std::io::Error::other("leader birth identity not retained"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = birth;
+    Ok(())
+}
+
+pub fn run_contained_regression(
+    request: &RegressionProcessRequest<'_>,
+    on_started: &mut dyn FnMut(&RegressionProcessIdentity) -> std::io::Result<()>,
+) -> RegressionProcessResult {
+    let started = request.deadlines.map_or_else(Instant::now, |d| d.0);
+    let cleanup_deadline = || {
+        request
+            .deadlines
+            .map_or_else(|| Instant::now() + CLEANUP_GRACE_PERIOD, |d| d.2)
+    };
+    let stop_reason = || {
+        if request
+            .cancellation
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+        {
+            Some(RegressionTerminationReason::Cancelled)
+        } else if request.deadlines.is_some_and(|d| Instant::now() >= d.1) {
+            Some(RegressionTerminationReason::Deadline)
+        } else {
+            None
+        }
+    };
+    let mut process = None;
+    let outcome = (|| {
+        #[cfg(not(any(windows, unix)))]
+        if request.deadlines.is_some() || request.program.is_some() {
+            return RegressionProcessOutcome::NotStarted {
+                error: "scope-gap: bounded containment is unavailable".into(),
+            };
+        }
+        if let Some(reason) = stop_reason() {
+            return RegressionProcessOutcome::Terminated { reason };
+        }
+        if let Some((begin, stop, cleanup)) = request.deadlines {
+            if begin > Instant::now()
+                || stop < begin
+                || cleanup < stop
+                || cleanup.duration_since(begin) > Duration::from_secs(300)
+            {
+                return RegressionProcessOutcome::NotStarted {
+                    error: "invalid monotonic regression budget".into(),
+                };
+            }
+        }
+        if request.deadlines.is_some()
+            && (request.program.is_none() || request.environment.is_none())
+        {
+            return RegressionProcessOutcome::NotStarted {
+                error:
+                    "bounded regressions require an authorized executable and complete environment"
+                        .into(),
+            };
+        }
+        let prepared = (|| -> std::io::Result<Command> {
+            let mut command = if let Some((path, expected)) = request.program {
+                if request.deadlines.is_none() || request.environment.is_none() {
+                    return Err(std::io::Error::other(
+                        "explicit programs require deadlines and a complete environment",
+                    ));
+                }
+                if !path.is_absolute() || !path.is_file() || expected.len() != 64 {
+                    return Err(std::io::Error::other(
+                        "invalid authorized executable identity",
+                    ));
+                }
+                let canonical = std::fs::canonicalize(path)?;
+                let path = canonical.as_path();
+                let name = path
+                    .file_stem()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "cmd" | "powershell" | "pwsh" | "sh" | "bash" | "zsh"
+                ) || path
+                    .extension()
+                    .is_some_and(|v| matches!(v.to_str(), Some("cmd" | "bat" | "ps1")))
+                {
+                    return Err(std::io::Error::other(
+                        "shell programs are not regression entry points",
+                    ));
+                }
+                #[cfg(windows)]
+                {
+                    if !path
+                        .extension()
+                        .is_some_and(|v| v.to_string_lossy().eq_ignore_ascii_case("exe"))
+                    {
+                        return Err(std::io::Error::other(
+                            "bounded programs require a native executable",
+                        ));
+                    }
+                }
+                let actual = format!("{:x}", Sha256::digest(std::fs::read(path)?));
+                if actual != expected {
+                    return Err(std::io::Error::other(
+                        "authorized executable digest changed",
+                    ));
+                }
+                Command::new(path)
+            } else {
+                if request.argv.first().map(String::as_str) != Some("test") {
+                    return Err(std::io::Error::other(
+                        "Cargo arguments must begin with test",
+                    ));
+                }
+                Command::new("cargo")
+            };
+            if let Some(environment) = request.environment {
+                command
+                    .env_clear()
+                    .envs(environment.iter().map(|(key, value)| (key, value)));
+            }
+            command
+                .args(request.argv)
+                .current_dir(request.workdir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(request.stdout.try_clone()?))
+                .stderr(Stdio::from(request.stderr.try_clone()?));
+            Ok(command)
+        })();
+        let mut command = match prepared {
+            Ok(command) => command,
+            Err(error) => {
+                return RegressionProcessOutcome::NotStarted {
+                    error: error.to_string(),
+                }
+            }
+        };
+        if let Some(reason) = stop_reason() {
+            return RegressionProcessOutcome::Terminated { reason };
+        }
+        #[cfg(target_os = "windows")]
+        let spawned = windows_containment::spawn_regression(
+            &mut command,
+            request.deadlines.map(|d| d.1),
+            request.deadlines.map(|d| d.2),
+            request.cancellation,
+        );
+        #[cfg(not(target_os = "windows"))]
+        let spawned = spawn_contained(&mut command).map_err(|e| {
+            (
+                None,
+                RegressionProcessOutcome::NotStarted {
+                    error: e.to_string(),
+                },
+            )
+        });
+        let (mut child, termination) = match spawned {
+            Ok(pair) => pair,
+            Err((identity, outcome)) => {
+                process = identity;
+                return outcome;
+            }
+        };
+        let identity = regression_identity(child.id());
+        process = Some(identity);
+        #[cfg(unix)]
+        if request.deadlines.is_some() {
+            #[cfg(test)]
+            let custody_failed = regression_fault(32);
+            #[cfg(not(test))]
+            let custody_failed = false;
+            let custody = regression_group_custody(
+                child.id(),
+                process.as_ref().and_then(|p| p.process_birth()),
+            );
+            if custody_failed || custody.is_err() {
+                let cleanup = if custody.is_ok() {
+                    regression_cleanup(&mut child, &termination, cleanup_deadline())
+                } else {
+                    Err(std::io::Error::other("group custody unavailable"))
+                };
+                return RegressionProcessOutcome::Unconfirmed {
+                    stage: RegressionFailureStage::Cleanup,
+                    error: format!("owned process group not confirmed; cleanup: {cleanup:?}"),
+                };
+            }
+        }
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        #[cfg(unix)]
+        let birth = process
+            .as_ref()
+            .and_then(|p| p.process_birth())
+            .map(str::to_owned);
+        #[cfg(unix)]
+        let custody_lost = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // The watchdog uses the same containment handle while startup evidence is written.
+            // It is joined before reaping or dropping that handle, so it cannot target a reused PID.
+            #[cfg(windows)]
+            let job = match &termination {
+                PrimaryTermination::WindowsJob(job) => *job as usize,
+                PrimaryTermination::ProcessTree => 0,
+            };
+            #[cfg(unix)]
+            let pgid = child.id();
+            let mut watchdog = if request.deadlines.is_some() {
+                let spawned = std::thread::Builder::new()
+                    .name("regression-cutoff".into())
+                    .spawn_scoped(scope, {
+                        let finished = &finished;
+                        let stop_reason = &stop_reason;
+                        #[cfg(unix)]
+                        let birth = &birth;
+                        #[cfg(unix)]
+                        let custody_lost = &custody_lost;
+                        move || {
+                            while !finished.load(Ordering::Acquire) {
+                                if stop_reason().is_some() {
+                                    #[cfg(windows)]
+                                    if job != 0 {
+                                        windows_containment::terminate_job(
+                                            job as windows_containment::JobHandle,
+                                        );
+                                    }
+                                    #[cfg(unix)]
+                                    if regression_group_custody(pgid, birth.as_deref()).is_ok() {
+                                        kill_process_tree(pgid);
+                                    } else {
+                                        custody_lost.store(true, Ordering::Release);
+                                    }
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                    });
+                match spawned {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        return match regression_cleanup(
+                            &mut child,
+                            &termination,
+                            cleanup_deadline(),
+                        ) {
+                            Ok(()) => RegressionProcessOutcome::Unconfirmed {
+                                stage: RegressionFailureStage::Spawn,
+                                error: format!("cutoff monitor could not start: {error}"),
+                            },
+                            Err(cleanup) => RegressionProcessOutcome::Unconfirmed {
+                                stage: RegressionFailureStage::Cleanup,
+                                error: format!("cutoff monitor: {error}; cleanup: {cleanup}"),
+                            },
+                        };
+                    }
+                }
+            } else {
+                None
+            };
+            let evidence = match process.as_ref() {
+                Some(identity) if request.deadlines.is_some() => {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_started(identity)))
+                        .unwrap_or_else(|_| {
+                            Err(std::io::Error::other("start evidence callback panicked"))
+                        })
+                }
+                Some(identity) => on_started(identity),
+                None => Err(std::io::Error::other("missing spawned identity")),
+            };
+            let mut finish = |child: &mut std::process::Child, outcome| {
+                finished.store(true, Ordering::Release);
+                if watchdog.take().is_some_and(|handle| handle.join().is_err()) {
+                    return RegressionProcessOutcome::Unconfirmed {
+                        stage: RegressionFailureStage::Cleanup,
+                        error: "containment watchdog failed".into(),
+                    };
+                }
+                #[cfg(unix)]
+                if request.deadlines.is_some()
+                    && (custody_lost.load(Ordering::Acquire)
+                        || regression_group_custody(child.id(), birth.as_deref()).is_err())
+                {
+                    return RegressionProcessOutcome::Unconfirmed {
+                        stage: RegressionFailureStage::Cleanup,
+                        error: "owned process group custody lost".into(),
+                    };
+                }
+                match regression_cleanup(child, &termination, cleanup_deadline()) {
+                    Ok(()) => outcome,
+                    Err(error) => RegressionProcessOutcome::Unconfirmed {
+                        stage: RegressionFailureStage::Cleanup,
+                        error: error.to_string(),
+                    },
+                }
+            };
+            if evidence.is_err() {
+                return finish(
+                    &mut child,
+                    RegressionProcessOutcome::Terminated {
+                        reason: RegressionTerminationReason::StartEvidenceRejected,
+                    },
+                );
+            }
+            loop {
+                if let Some(reason) = stop_reason() {
+                    return finish(&mut child, RegressionProcessOutcome::Terminated { reason });
+                }
+                #[cfg(test)]
+                let waited = if regression_fault(4) {
+                    Err(std::io::Error::other("injected wait failure"))
+                } else {
+                    regression_observe_exit(&mut child)
+                };
+                #[cfg(not(test))]
+                let waited = regression_observe_exit(&mut child);
+                match waited {
+                    Ok(Some(status)) => {
+                        let outcome = match stop_reason() {
+                            Some(reason) => RegressionProcessOutcome::Terminated { reason },
+                            None => RegressionProcessOutcome::Exited {
+                                code: status.code(),
+                            },
+                        };
+                        return finish(&mut child, outcome);
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => {
+                        return finish(
+                            &mut child,
+                            RegressionProcessOutcome::Unconfirmed {
+                                stage: RegressionFailureStage::Wait,
+                                error: error.to_string(),
+                            },
+                        )
+                    }
+                }
+            }
+        })
+    })();
+    RegressionProcessResult {
+        process,
+        outcome,
+        duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+    }
+}
+
 /// Place each spawned executor in its own dedicated process group before
 /// execution, so [`kill_process_tree`] can target the whole group via a
 /// negative PGID instead of only the direct child. Deliberate session/process-
@@ -3465,6 +4746,166 @@ mod windows_containment {
         Ok((child, job))
     }
 
+    pub(super) fn spawn_regression(
+        command: &mut Command,
+        stop_at: Option<std::time::Instant>,
+        cleanup_at: Option<std::time::Instant>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        (Child, super::PrimaryTermination),
+        (
+            Option<super::RegressionProcessIdentity>,
+            super::RegressionProcessOutcome,
+        ),
+    > {
+        use super::{RegressionFailureStage, RegressionProcessOutcome};
+        let before_child = |e: std::io::Error| {
+            (
+                None,
+                RegressionProcessOutcome::NotStarted {
+                    error: e.to_string(),
+                },
+            )
+        };
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(before_child(std::io::Error::last_os_error()));
+        }
+        if let Err(e) = set_kill_on_close(job) {
+            unsafe { CloseHandle(job) };
+            return Err(before_child(e));
+        }
+        let mut child = match command.creation_flags(CREATE_SUSPENDED).spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                unsafe { CloseHandle(job) };
+                return Err(before_child(e));
+            }
+        };
+        let identity = super::regression_identity(child.id());
+        #[cfg(test)]
+        let assign_fault = super::regression_fault(1);
+        #[cfg(not(test))]
+        let assign_fault = false;
+        let assigned = !assign_fault
+            && unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) } != 0;
+        let mut stopped = None;
+        let failure = if assigned {
+            #[cfg(test)]
+            let resume_fault = super::regression_fault(2);
+            #[cfg(not(test))]
+            let resume_fault = false;
+            if resume_fault {
+                Some(std::io::Error::other("injected resume failure"))
+            } else {
+                resume_initial_thread_checked(child.id(), &mut || {
+                    #[cfg(test)]
+                    let forced_cancel = super::regression_fault(16);
+                    #[cfg(not(test))]
+                    let forced_cancel = false;
+                    stopped = if forced_cancel
+                        || cancellation
+                            .is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        Some(super::RegressionTerminationReason::Cancelled)
+                    } else if stop_at.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                    {
+                        Some(super::RegressionTerminationReason::Deadline)
+                    } else {
+                        None
+                    };
+                    match stopped {
+                        Some(reason) => Err(std::io::Error::other(format!(
+                            "regression stopped before resume: {reason:?}"
+                        ))),
+                        None => Ok(()),
+                    }
+                })
+                .err()
+            }
+        } else {
+            Some(if assign_fault {
+                std::io::Error::other("injected assignment failure")
+            } else {
+                std::io::Error::last_os_error()
+            })
+        };
+        if let Some(error) = failure {
+            let _ = child.kill();
+            let termination = super::PrimaryTermination::WindowsJob(job);
+            let cleanup = if assigned {
+                super::regression_cleanup(
+                    &mut child,
+                    &termination,
+                    cleanup_at
+                        .unwrap_or_else(|| std::time::Instant::now() + super::CLEANUP_GRACE_PERIOD),
+                )
+            } else {
+                let deadline = cleanup_at
+                    .unwrap_or_else(|| std::time::Instant::now() + super::CLEANUP_GRACE_PERIOD);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            break job_empty(job).and_then(|empty| {
+                                if empty && std::time::Instant::now() <= deadline {
+                                    Ok(())
+                                } else {
+                                    Err(std::io::Error::other(
+                                        "job cleanup was not confirmed within deadline",
+                                    ))
+                                }
+                            })
+                        }
+                        Err(e) => break Err(e),
+                        Ok(None) if std::time::Instant::now() >= deadline => {
+                            break Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "child cleanup was not confirmed",
+                            ))
+                        }
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    }
+                }
+            };
+            let outcome = match cleanup {
+                Ok(()) if stopped.is_some() => RegressionProcessOutcome::Terminated {
+                    reason: stopped.unwrap_or(super::RegressionTerminationReason::Deadline),
+                },
+                Ok(()) => RegressionProcessOutcome::NotStarted {
+                    error: error.to_string(),
+                },
+                Err(cleanup) => RegressionProcessOutcome::Unconfirmed {
+                    stage: RegressionFailureStage::Cleanup,
+                    error: format!("spawn: {error}; cleanup: {cleanup}"),
+                },
+            };
+            return Err((Some(identity), outcome));
+        }
+        Ok((child, super::PrimaryTermination::WindowsJob(job)))
+    }
+
+    pub(super) fn job_empty(job: JobHandle) -> std::io::Result<bool> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut _,
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(info.ActiveProcesses == 0)
+        }
+    }
+
     /// Primary timeout termination: kill every process in the Job immediately
     /// (does not require closing the handle, unlike relying on kill-on-close).
     /// Best-effort — the caller confirms exit via the child's own wait channel.
@@ -3510,6 +4951,13 @@ mod windows_containment {
     /// until it resumes, so the first (and only) `TH32CS_SNAPTHREAD` entry
     /// owned by `pid` is always the right one.
     fn resume_initial_thread(pid: u32) -> std::io::Result<()> {
+        resume_initial_thread_checked(pid, &mut || Ok(()))
+    }
+
+    fn resume_initial_thread_checked(
+        pid: u32,
+        before_resume: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
@@ -3538,6 +4986,10 @@ mod windows_containment {
         let thread_handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, tid) };
         if thread_handle.is_null() {
             return Err(std::io::Error::last_os_error());
+        }
+        if let Err(error) = before_resume() {
+            unsafe { CloseHandle(thread_handle) };
+            return Err(error);
         }
         let resumed = unsafe { ResumeThread(thread_handle) };
         unsafe { CloseHandle(thread_handle) };
@@ -4353,6 +5805,142 @@ mod unix_containment_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn cargo_target_dir_text_converts_drive_verbatim_path() {
+        assert_eq!(
+            super::plain_windows_path_text(r"\\?\C:\Code\repo"),
+            r"C:\Code\repo"
+        );
+    }
+
+    #[test]
+    fn cargo_target_dir_text_converts_verbatim_unc_path() {
+        assert_eq!(
+            super::plain_windows_path_text(r"\\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+    }
+
+    #[test]
+    fn cargo_target_dir_text_keeps_plain_absolute_paths() {
+        assert_eq!(
+            super::plain_windows_path_text(r"C:\Code\repo"),
+            r"C:\Code\repo"
+        );
+        assert_eq!(
+            super::plain_windows_path_text("/home/u/repo"),
+            "/home/u/repo"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cargo_target_dir_command_env_is_plain_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new("cmd");
+        let prompt = std::path::Path::new(".dev/plans/feat-one.prompt.md");
+        super::apply_routed_cargo_target_dir(&mut command, dir.path(), prompt);
+        let value = routed_target_dir_value(&command).unwrap();
+        assert!(!value.starts_with(r"\\?\"), "{value}");
+        assert!(std::path::Path::new(&value).is_absolute(), "{value}");
+        let expected =
+            super::plan_slot_cargo_target_dir(dir.path(), "feat-one", 0, &std::env::temp_dir());
+        assert_eq!(std::path::PathBuf::from(&value), expected);
+    }
+
+    fn routed_target_dir_value(command: &std::process::Command) -> Option<String> {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == "CARGO_TARGET_DIR")
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_string_lossy().into_owned())
+    }
+
+    fn write_slot_pointer_file(workdir: &std::path::Path, scope: &str, text: &str) {
+        let scope_dir = workdir.join(".dev/pipeline").join(scope);
+        std::fs::create_dir_all(&scope_dir).unwrap();
+        std::fs::write(scope_dir.join("test-slot.current.json"), text).unwrap();
+    }
+
+    #[test]
+    fn routed_shared_target_follows_the_pointer_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        write_slot_pointer_file(dir.path(), "feat-one", r#"{"slot":1}"#);
+        let mut command = std::process::Command::new("cmd");
+        let prompt = std::path::Path::new(".dev/plans/feat-one.prompt.md");
+        super::apply_routed_cargo_target_dir(&mut command, dir.path(), prompt);
+        let value = routed_target_dir_value(&command).unwrap();
+        let expected =
+            super::plan_slot_cargo_target_dir(dir.path(), "feat-one", 1, &std::env::temp_dir());
+        assert_eq!(std::path::PathBuf::from(&value), expected);
+        assert!(value.ends_with("cargo-target-head"), "{value}");
+        assert!(!value.contains(".cargo-target"), "{value}");
+    }
+
+    #[test]
+    fn routed_shared_target_uses_slot_zero_for_a_missing_or_unparsable_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = std::path::Path::new(".dev/plans/feat-one.md");
+        let mut missing = std::process::Command::new("cmd");
+        super::apply_routed_cargo_target_dir(&mut missing, dir.path(), prompt);
+        let value = routed_target_dir_value(&missing).unwrap();
+        assert!(value.ends_with("cargo-target-base"), "{value}");
+        for text in ["not json", r#"{"slot":"1"}"#, r#"{"slot":7}"#, "{}"] {
+            write_slot_pointer_file(dir.path(), "feat-one", text);
+            let mut command = std::process::Command::new("cmd");
+            super::apply_routed_cargo_target_dir(&mut command, dir.path(), prompt);
+            assert_eq!(
+                routed_target_dir_value(&command),
+                Some(value.clone()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn routed_shared_target_is_not_injected_for_a_refused_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [".hidden.prompt.md", "12345678.prompt.md", ".md"] {
+            let mut command = std::process::Command::new("cmd");
+            let prompt = std::path::Path::new(".dev/plans").join(name);
+            super::apply_routed_cargo_target_dir(&mut command, dir.path(), &prompt);
+            assert_eq!(routed_target_dir_value(&command), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn routed_shared_target_scope_sanitizes_slugs_and_accepts_md_sources() {
+        let from_prompt = std::path::Path::new(".dev/plans/feat one!.prompt.md");
+        let from_source = std::path::Path::new(".dev/plans/feat one!.md");
+        assert_eq!(
+            super::plan_scope_from_prompt(from_prompt).unwrap(),
+            "feat-one"
+        );
+        assert_eq!(
+            super::plan_scope_from_prompt(from_prompt),
+            super::plan_scope_from_prompt(from_source)
+        );
+        assert_eq!(super::sanitize_scope_component("..."), "unknown-plan");
+        assert_eq!(super::sanitize_scope_component(""), "unknown-plan");
+        assert_eq!(super::sanitize_scope_component("a/b c"), "a-b-c");
+    }
+
+    #[test]
+    fn routed_shared_target_slot_path_uses_plain_names_and_moves_long_roots_to_temp() {
+        let root = std::path::PathBuf::from("/").join("w".repeat(150));
+        let temp = std::path::Path::new("/tmp");
+        let base = super::plan_slot_cargo_target_dir(&root, "feat-one", 0, temp);
+        let head = super::plan_slot_cargo_target_dir(&root, "feat-one", 1, temp);
+        assert!(base.starts_with(temp.join("gal-t")));
+        assert_ne!(base, head);
+        assert_eq!(base.file_name().unwrap().len(), 16);
+        let short = std::path::PathBuf::from("/r");
+        assert_eq!(
+            super::plan_slot_cargo_target_dir(&short, "feat-one", 1, temp),
+            short.join(".dev/pipeline/feat-one/cargo-target-head")
+        );
+    }
+
+    #[test]
     fn attempt_context_keeps_the_resolved_route_and_its_digest_together() {
         let request = crate::routing::OneShotRouteRequest {
             executor: Some("codex".into()),
@@ -4681,25 +6269,29 @@ mod tests {
         let big_spec = "x".repeat(8 * 1024 * 1024);
         let timeout_secs = 1;
         let cfg = test_config(&tmp, exe, args, &big_spec, timeout_secs);
-        let start = std::time::Instant::now();
         let result = spawn_executor(&cfg).unwrap();
-        let elapsed = start.elapsed();
 
-        let ceiling =
-            Duration::from_secs(timeout_secs) + 2 * CLEANUP_GRACE_PERIOD + Duration::from_secs(5);
-        assert!(
-            elapsed < ceiling,
-            "timeout with an 8MB spec to a stdin-blind child took {elapsed:?}, \
-             expected under {ceiling:?} — a hang here means the stdin writer \
-             thread is blocking the timeout clock"
-        );
+        // No wall-clock bound here: setup hashes the 8 MB spec before the
+        // timeout clock starts, and under load that alone can take seconds.
+        // The terminal state is the load-independent oracle. If the stdin
+        // write blocked the main path, the clock could only start after the
+        // child exited on its own, and the run would end with an exit status
+        // instead of a timeout-* state.
         assert!(
             matches!(
                 result.terminal_state,
                 TerminalState::TimeoutNoOutput | TerminalState::TimeoutMidrun
             ),
-            "expected a timeout-* state, got {:?}",
+            "expected a timeout-* state; any other state means the stdin \
+             writer blocked the timeout clock: {:?}",
             result.terminal_state
+        );
+        // The child never reads stdin, so the writer cannot have delivered
+        // the whole spec. This proves the blocked-writer case really ran.
+        assert!(
+            !result.stderr.contains("stdin_delivery=complete"),
+            "the stdin writer must still be blocked or failed at timeout, got: {}",
+            result.stderr
         );
         assert!(
             result.stderr.contains("spec_bytes=8388608"),
@@ -5978,11 +7570,32 @@ mod tests {
         std::fs::write(&prompt, "prompt").unwrap();
         for phase in ["test", "audit"] {
             let changed = repo.join(format!("{phase}.txt"));
-            let args = receipt_writer_args(&changed, phase);
+            let receipt = repo
+                .join(".dev/pipeline")
+                .join(format!("{phase}.receipt.md"));
+            std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
             #[cfg(target_os = "windows")]
             let executor = "cmd";
             #[cfg(not(target_os = "windows"))]
             let executor = "sh";
+            #[cfg(target_os = "windows")]
+            let args = [
+                "/C".to_owned(),
+                format!(
+                    "echo valid>{} && echo changed>{}",
+                    receipt.display(),
+                    changed.display()
+                ),
+            ];
+            #[cfg(not(target_os = "windows"))]
+            let args = [
+                "-c".to_owned(),
+                format!(
+                    "printf valid > '{}' && printf changed > '{}'",
+                    receipt.display(),
+                    changed.display()
+                ),
+            ];
             let mut cfg = test_config(
                 &tmp,
                 executor,
@@ -5992,13 +7605,14 @@ mod tests {
             );
             cfg.workdir = repo.clone();
             cfg.phase = phase.to_owned();
+            cfg.receipt_path = Some(receipt);
             let context = AttemptContext {
                 attempt_token: Some(format!("attempt-{phase}")),
                 canonical_prompt: (phase == "test").then(|| prompt.clone()),
                 evidence_contract: EvidenceContract::V1,
                 ..AttemptContext::default()
             };
-            let (result, _) = spawn_executor_with_context(&cfg, Some(&context)).unwrap();
+            let (result, evidence) = spawn_executor_with_context(&cfg, Some(&context)).unwrap();
             assert_eq!(
                 result.terminal_state,
                 TerminalState::WorkdirChanged,
@@ -6009,7 +7623,135 @@ mod tests {
                 "{}",
                 result.stderr
             );
+            let observation = evidence
+                .worktree_observation()
+                .expect("valid receipt is required for observation");
+            assert_eq!(
+                observation.status,
+                WorktreeObservationStatus::ObservedChange
+            );
+            let (before_paths, after_paths): (Vec<String>, Vec<String>) = if phase == "test" {
+                (vec![], vec!["test.txt".into()])
+            } else {
+                (
+                    vec!["plan.prompt.md".into(), "test.txt".into()],
+                    vec![
+                        "audit.txt".into(),
+                        "plan.prompt.md".into(),
+                        "test.txt".into(),
+                    ],
+                )
+            };
+            let expected_before_digest = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&before_paths).unwrap())
+            );
+            let expected_after_digest = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&after_paths).unwrap())
+            );
+            assert_eq!(
+                observation.before_paths_sha256.as_deref(),
+                Some(expected_before_digest.as_str()),
+                "phase={phase}"
+            );
+            assert_eq!(
+                observation.after_paths_sha256.as_deref(),
+                Some(expected_after_digest.as_str()),
+                "phase={phase}"
+            );
+            assert_eq!(
+                observation.changed_paths.as_deref(),
+                Some(&[format!("{phase}.txt")][..])
+            );
+            let parse_sample = |sample: &str| {
+                sample
+                    .strip_prefix("epoch+")
+                    .and_then(|value| value.strip_suffix('s'))
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .expect("sampling time must use the dispatch timestamp format")
+            };
+            assert!(
+                parse_sample(&observation.sampled_before)
+                    <= parse_sample(&observation.sampled_after)
+            );
         }
+
+        let unchanged_repo = tmp.path().join("unchanged-repo");
+        std::fs::create_dir_all(&unchanged_repo).unwrap();
+        init_git_repo_with_commit(&unchanged_repo);
+        let receipt = unchanged_repo.join(".dev/pipeline/unchanged.receipt.md");
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        #[cfg(target_os = "windows")]
+        let (executor, command) = ("cmd", format!("echo valid>{}", receipt.display()));
+        #[cfg(not(target_os = "windows"))]
+        let (executor, command) = ("sh", format!("printf valid > '{}'", receipt.display()));
+        #[cfg(target_os = "windows")]
+        let args = vec!["/C", command.as_str()];
+        #[cfg(not(target_os = "windows"))]
+        let args = vec!["-c", command.as_str()];
+        let mut cfg = test_config(&tmp, executor, args, "test", 30);
+        cfg.workdir = unchanged_repo;
+        cfg.phase = "test".to_owned();
+        cfg.receipt_path = Some(receipt);
+        let context = AttemptContext {
+            attempt_token: Some("attempt-unchanged".into()),
+            evidence_contract: EvidenceContract::V1,
+            ..AttemptContext::default()
+        };
+        let (result, evidence) = spawn_executor_with_context(&cfg, Some(&context)).unwrap();
+        assert_eq!(result.terminal_state, TerminalState::Completed);
+        let observation = evidence.worktree_observation().unwrap();
+        assert_eq!(observation.status, WorktreeObservationStatus::Unchanged);
+        let clean_paths: Vec<String> = vec![];
+        let clean_digest = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&clean_paths).unwrap())
+        );
+        assert_eq!(
+            observation.before_paths_sha256.as_deref(),
+            Some(clean_digest.as_str())
+        );
+        assert_eq!(
+            observation.after_paths_sha256.as_deref(),
+            Some(clean_digest.as_str())
+        );
+        assert!(observation.changed_paths.is_none());
+        assert!(!observation.sampled_before.is_empty());
+        assert!(!observation.sampled_after.is_empty());
+
+        let non_git = tmp.path().join("non-git");
+        std::fs::create_dir_all(&non_git).unwrap();
+        let receipt = non_git.join("unavailable.receipt.md");
+        #[cfg(target_os = "windows")]
+        let (executor, command) = ("cmd", format!("echo valid>{}", receipt.display()));
+        #[cfg(not(target_os = "windows"))]
+        let (executor, command) = ("sh", format!("printf valid > '{}'", receipt.display()));
+        #[cfg(target_os = "windows")]
+        let args = vec!["/C", command.as_str()];
+        #[cfg(not(target_os = "windows"))]
+        let args = vec!["-c", command.as_str()];
+        let mut cfg = test_config(&tmp, executor, args, "audit", 30);
+        cfg.workdir = non_git;
+        cfg.phase = "audit".to_owned();
+        cfg.receipt_path = Some(receipt);
+        let context = AttemptContext {
+            attempt_token: Some("attempt-unavailable".into()),
+            evidence_contract: EvidenceContract::V1,
+            ..AttemptContext::default()
+        };
+        let (result, evidence) = spawn_executor_with_context(&cfg, Some(&context)).unwrap();
+        assert_eq!(result.terminal_state, TerminalState::WorkdirChanged);
+        assert_eq!(
+            evidence.worktree_observation().unwrap().status,
+            WorktreeObservationStatus::Unavailable
+        );
+        let observation = evidence.worktree_observation().unwrap();
+        assert!(observation.before_paths_sha256.is_none());
+        assert!(observation.after_paths_sha256.is_none());
+        assert!(observation.changed_paths.is_none());
+        assert!(!observation.sampled_before.is_empty());
+        assert!(!observation.sampled_after.is_empty());
     }
 
     #[test]
@@ -6844,6 +8586,7 @@ mod tests {
                 provider: "test-provider".into(),
                 session_id: "test-session".into(),
             }),
+            worktree_observation: None,
         };
         assert_eq!(evidence.ownership, OwnershipVerdict::Unknown);
         assert_eq!(evidence.provider_started, Some(true));

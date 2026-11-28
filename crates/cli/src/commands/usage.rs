@@ -79,6 +79,8 @@ pub(crate) fn is_stop_reason(reason: &str) -> bool {
         "stop-at",
         "preflight-rejected",
         "task-quality-unanswered",
+        "format-repair",
+        "gal-defect",
     ]
     .contains(&reason)
         || super::pipeline_handback_check::HUMAN_REASONS.contains(&reason)
@@ -97,6 +99,8 @@ mod stop_reason_tests {
             "stop-at",
             "preflight-rejected",
             "task-quality-unanswered",
+            "format-repair",
+            "gal-defect",
         ]
         .into_iter()
         .chain(super::super::pipeline_handback_check::HUMAN_REASONS)
@@ -434,8 +438,22 @@ pub(crate) fn cmd_usage(args: &[String]) -> ExitCode {
     )
 }
 
+fn valid_capture_input_args(args: &[String]) -> bool {
+    args.len() == 4 && args[2] == "--input" && !args[3].is_empty() && !args[3].starts_with("--")
+}
+
+pub(crate) fn usage_requires_handoff(args: &[String]) -> bool {
+    match args.get(1).map(String::as_str) {
+        Some("begin" | "end") => parse_operation_args(args).is_some(),
+        Some("criterion-result" | "correction") => valid_capture_input_args(args),
+        Some("collect") => parse_collect_request(args).is_ok(),
+        Some("assess") => parse_assess_request(args).is_ok(),
+        _ => false,
+    }
+}
+
 fn cmd_criterion_result(args: &[String]) -> ExitCode {
-    if args.len() != 4 || args[2] != "--input" || args[3].is_empty() || args[3].starts_with("--") {
+    if !valid_capture_input_args(args) {
         eprintln!("usage: gal usage criterion-result --input <json-path>");
         return ExitCode::Usage;
     }
@@ -465,7 +483,7 @@ fn cmd_criterion_result(args: &[String]) -> ExitCode {
 }
 
 fn cmd_correction(args: &[String]) -> ExitCode {
-    if args.len() != 4 || args[2] != "--input" || args[3].is_empty() || args[3].starts_with("--") {
+    if !valid_capture_input_args(args) {
         eprintln!("usage: gal usage correction --input <json-path>");
         return ExitCode::Usage;
     }
@@ -504,21 +522,22 @@ fn cmd_correction(args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_operation(args: &[String]) -> ExitCode {
+fn parse_operation_args(args: &[String]) -> Option<BTreeMap<&str, &str>> {
+    if !matches!(args.get(1).map(String::as_str), Some("begin" | "end")) {
+        return None;
+    }
     let mut flags = BTreeMap::new();
     let mut iter = args[2..].iter();
     while let Some(flag) = iter.next() {
         let Some(value) = iter.next() else {
-            eprintln!("{BEGIN_USAGE}\n{END_USAGE}");
-            return ExitCode::Usage;
+            return None;
         };
         if !flag.starts_with("--")
             || value.starts_with("--")
             || value.is_empty()
             || flags.insert(flag.as_str(), value.as_str()).is_some()
         {
-            eprintln!("{BEGIN_USAGE}\n{END_USAGE}");
-            return ExitCode::Usage;
+            return None;
         }
     }
     let get = |key| flags.get(key).copied();
@@ -559,10 +578,35 @@ fn cmd_operation(args: &[String]) -> ExitCode {
                 _ => false,
             }
     };
-    if !valid {
+    valid.then_some(flags)
+}
+
+/// The operation input of a validated `usage begin`. The command names no plan, so the operation
+/// is associated with none.
+fn operation_begin_input(
+    flags: &BTreeMap<&str, &str>,
+    invocation: String,
+) -> super::report_capture::BeginInput {
+    let get = |key| flags.get(key).copied();
+    super::report_capture::BeginInput {
+        phase: get("--phase").unwrap_or_default().into(),
+        invocation_id: invocation,
+        run_id: get("--run").map(str::to_owned),
+        worktree: PathBuf::from(get("--worktree").unwrap_or_default()),
+        host: get("--host").unwrap_or_default().into(),
+        host_session: get("--host-session").map(str::to_owned),
+        owner_pid: None,
+        plan_scope: None,
+    }
+}
+
+fn cmd_operation(args: &[String]) -> ExitCode {
+    let Some(flags) = parse_operation_args(args) else {
         eprintln!("{BEGIN_USAGE}\n{END_USAGE}");
         return ExitCode::Usage;
-    }
+    };
+    let get = |key| flags.get(key).copied();
+    let is_begin = args[1] == "begin";
     let common = if is_begin {
         git_common_dir_in(Path::new(get("--worktree").unwrap()))
     } else {
@@ -587,15 +631,7 @@ fn cmd_operation(args: &[String]) -> ExitCode {
                     .as_nanos()
             )
         });
-        let input = super::report_capture::BeginInput {
-            phase: phase.into(),
-            invocation_id: invocation,
-            run_id: get("--run").map(str::to_owned),
-            worktree: PathBuf::from(get("--worktree").unwrap()),
-            host: get("--host").unwrap().into(),
-            host_session: get("--host-session").map(str::to_owned),
-            owner_pid: None,
-        };
+        let input = operation_begin_input(&flags, invocation);
         match super::report_capture::begin(&common, input) {
             Ok(outcome) => {
                 let binding_digest =
@@ -3385,6 +3421,72 @@ mod tests {
     };
     use pipeline::usage::binding::RUN_MANIFEST_VERSION;
 
+    #[test]
+    fn usage_requires_handoff_only_for_valid_write_grammar() {
+        let worktree = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let cases: Vec<Vec<&str>> = vec![
+            vec![
+                "usage",
+                "begin",
+                "--phase",
+                "planning",
+                "--invocation",
+                "i",
+                "--worktree",
+                &worktree,
+                "--host",
+                "h",
+            ],
+            vec![
+                "usage",
+                "end",
+                "--operation",
+                "op-0123456789abcdef",
+                "--status",
+                "completed",
+            ],
+            vec!["usage", "criterion-result", "--input", "missing.json"],
+            vec!["usage", "correction", "--input", "missing.json"],
+            vec!["usage", "collect", "--run", "r"],
+            vec![
+                "usage",
+                "assess",
+                "--run",
+                "r",
+                "--snapshot",
+                "s",
+                "--input",
+                "missing.json",
+            ],
+        ];
+        for case in cases {
+            assert!(
+                usage_requires_handoff(&case.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+                "{case:?}"
+            );
+        }
+        for case in [
+            vec![],
+            vec!["usage"],
+            vec!["usage", "report"],
+            vec!["usage", "unknown"],
+            vec!["usage", "begin"],
+            vec!["usage", "end", "--status", "completed"],
+            vec!["usage", "criterion-result", "--input"],
+            vec!["usage", "correction", "--input", "--bad"],
+            vec!["usage", "collect"],
+            vec!["usage", "assess", "--run", "r"],
+        ] {
+            assert!(
+                !usage_requires_handoff(&case.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+                "{case:?}"
+            );
+        }
+    }
+
     const FIXTURES: &str = include_str!("../../../pipeline/tests/fixtures/usage_accounting.json");
 
     /// Finds one named entry of the shared accounting fixture.
@@ -4342,6 +4444,32 @@ mod tests {
         assert_eq!(child_row.task_id.as_deref(), Some("task-a"));
         assert_eq!(child_row.phase.as_deref(), Some("implement"));
         assert_eq!(child_row.plan_id.as_deref(), Some("plan-a"));
+    }
+
+    #[test]
+    fn capture_target_policy() {
+        let worktree = std::env::current_dir().unwrap();
+        let worktree = worktree.to_str().unwrap();
+        for phase in [["planning", "--invocation"], ["finalize", "--run"]] {
+            let args: Vec<String> = [
+                "usage",
+                "begin",
+                "--phase",
+                phase[0],
+                phase[1],
+                "identity",
+                "--worktree",
+                worktree,
+                "--host",
+                "claude",
+            ]
+            .map(str::to_owned)
+            .into();
+            let flags = parse_operation_args(&args).unwrap();
+            let input = operation_begin_input(&flags, "invocation".into());
+            assert_eq!(input.phase, phase[0]);
+            assert_eq!(input.plan_scope, None, "{}", phase[0]);
+        }
     }
 
     /// A child binding whose plan scope differs is refused, and the store keeps its rows.

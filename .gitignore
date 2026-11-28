@@ -33,6 +33,7 @@ openclaw.json
 # Private release runbook. publish-public.sh strips .dev/ from public snapshots.
 !.dev/release.md
 !.dev/release.zh-Hant.md
+!.dev/golem-agents-legion-c4-architecture.html
 
 # Private notes
 *.private.md
@@ -41,3 +42,6 @@ openclaw.json
 .codegraph
 .agents/rules/*-rtk-rules.md
 /.playwright-mcp/
+
+# Claude Code hook logs
+.claude/hooks/cargo-guard.log

@@ -1,9 +1,15 @@
 use super::pipeline_preflight::{bind_orchestrator, OrchestratorRecord};
 use fs2::FileExt;
 use pipeline::coordinator::AttemptOwnership;
+#[cfg(not(test))]
+use pipeline::report::metrics::correction_effectiveness;
 use pipeline::{
-    report::{read_design_roster_version, EvidenceRecord, EvidenceStore},
-    usage::{digest_bytes, StoreError},
+    report::{
+        metrics::{CorrectionScope, MetricInput},
+        read_design_roster_version, EvidenceMembership, EvidenceRecord, EvidenceStore,
+        FrozenInputs, ScopedEvidence,
+    },
+    usage::{digest_bytes, store::record_digest, StoreError},
 };
 use serde_json::{json, Value};
 use std::{
@@ -12,6 +18,9 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(test)]
+use tests::observe_correction_effectiveness as correction_effectiveness;
 
 #[derive(Debug)]
 pub(crate) struct CaptureError(pub(crate) String);
@@ -39,6 +48,9 @@ pub(crate) struct BeginInput {
     pub host: String,
     pub host_session: Option<String>,
     pub owner_pid: Option<u32>,
+    /// Plan scope the caller verified. `None` associates the operation with no plan, so only a
+    /// whole-worktree closure refuses it.
+    pub plan_scope: Option<String>,
 }
 pub(crate) struct BeginOutcome {
     pub operation_id: String,
@@ -174,7 +186,13 @@ fn envelope_value(envelope: &super::finalize_check::ReceiptEnvelope) -> Value {
 }
 
 impl ReceiptObservation {
-    pub(crate) fn start(consumer: &str, path: &Path, expected: Value) -> Self {
+    /// `plan_scope` is the scope the caller verified. The receipt path never supplies it.
+    pub(crate) fn start(
+        consumer: &str,
+        path: &Path,
+        expected: Value,
+        plan_scope: Option<&str>,
+    ) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let worktree = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -196,6 +214,7 @@ impl ReceiptObservation {
                     host: "gal".into(),
                     host_session: None,
                     owner_pid: Some(std::process::id()),
+                    plan_scope: plan_scope.map(str::to_owned),
                 },
             )
             .map_err(|e| e.to_string())
@@ -346,11 +365,14 @@ impl ReceiptObservation {
     }
 }
 
+/// Writes a gate receipt and captures it for the plan scope of the gate's resolved target, never
+/// for the receipt path. A capture failure is reported and never changes the write result.
 pub(crate) fn write_gate_receipt<F, E>(
     gate: &str,
     mode: &str,
     path: &Path,
     text: &str,
+    plan_scope: Option<&str>,
     write: F,
 ) -> Result<(), E>
 where
@@ -378,6 +400,7 @@ where
                 host: "gal".into(),
                 host_session: None,
                 owner_pid: Some(std::process::id()),
+                plan_scope: plan_scope.map(str::to_owned),
             },
         )?
         .operation_id;
@@ -746,121 +769,113 @@ fn correction_records(
     Ok(records)
 }
 
-fn failed_operation(record: &EvidenceRecord) -> bool {
-    matches!(
-        record.source_kind.as_str(),
-        "operation" | "operation-end" | "operation-terminal" | "operation-interrupted"
-    ) && (matches!(
-        record.content["status"].as_str(),
-        Some("fail" | "failed" | "error" | "interrupted")
-    ) || record.content["exit_code"]
-        .as_i64()
-        .is_some_and(|code| code != 0))
-}
-
-fn correction_incident(
-    record: &EvidenceRecord,
-    records: &[EvidenceRecord],
-) -> Result<String, CaptureError> {
-    let mut current = record;
-    let mut visited = BTreeSet::new();
-    let mut first_failure = record;
-    loop {
-        if let Some(id) = current.content["incident_id"].as_str() {
-            return Ok(correction_store_id(&json!(id))?.to_owned());
+fn correction_metric_input(
+    correction: &EvidenceRecord,
+    mut records: Vec<EvidenceRecord>,
+) -> Result<MetricInput, CaptureError> {
+    records.retain(|record| {
+        record.recorded_at_unix_ms <= correction.recorded_at_unix_ms
+            && !(record.run_id == correction.run_id
+                && record.operation_id == correction.operation_id
+                && record.source_kind == "operation-end")
+            && !(record.source_kind == "correction"
+                && record.content["correction_id"] == correction.content["correction_id"]
+                && record.content["revision"].as_u64() > correction.content["revision"].as_u64())
+    });
+    let mut scoped_evidence = Vec::new();
+    let mut evidence_ids = BTreeMap::new();
+    for record in &records {
+        let digest = record_digest(record)?;
+        let in_entry = record.run_id == correction.run_id;
+        if in_entry {
+            evidence_ids.insert(record.event_id.clone(), digest.clone());
         }
-        if failed_operation(current) {
-            first_failure = current;
-        }
-        let Some(parent) = current.parent_attempt_id.as_deref() else {
-            break;
+        let (membership, association_basis) = match (record.source_kind.as_str(), in_entry) {
+            ("correction", _) => (EvidenceMembership::Context, "committed-correction"),
+            (_, true) => (EvidenceMembership::Run, "run-scope"),
+            _ => (EvidenceMembership::Context, "project-scope"),
         };
-        if !visited.insert(parent) {
-            return Err(CaptureError("cyclic incident attempt chain".into()));
-        }
-        let parent_record = records
-            .iter()
-            .filter(|candidate| {
-                candidate.operation_id == record.operation_id
-                    && candidate.attempt_id.as_deref() == Some(parent)
-            })
-            .min_by_key(|candidate| {
-                (
-                    !failed_operation(candidate),
-                    candidate.recorded_at_unix_ms,
-                    &candidate.event_id,
-                )
-            });
-        let Some(parent_record) = parent_record else {
-            break;
-        };
-        current = parent_record;
+        scoped_evidence.push(ScopedEvidence {
+            scope: record.run_id.clone(),
+            event_id: record.event_id.clone(),
+            digest,
+            membership,
+            association_basis: association_basis.into(),
+        });
     }
-    Ok(first_failure.event_id.clone())
+    MetricInput::from_frozen(&FrozenInputs {
+        run_id: correction.run_id.clone(),
+        cutoff_unix_ms: correction.recorded_at_unix_ms,
+        scoped_evidence,
+        records,
+        missing_references: Vec::new(),
+        evidence_ids,
+        usage_evidence_ids: BTreeMap::new(),
+        snapshot_ids: BTreeMap::new(),
+        observations: Vec::new(),
+        intervals: Vec::new(),
+    })
+    .map_err(|error| CaptureError(error.to_string()))
 }
 
 fn correction_associations(
-    input: &Value,
-    records: &[EvidenceRecord],
+    correction: &EvidenceRecord,
+    records: Vec<EvidenceRecord>,
 ) -> Result<Value, CaptureError> {
-    let mut identities = BTreeMap::new();
-    for record in records.iter().filter(|record| failed_operation(record)) {
-        identities.insert(
-            record.event_id.clone(),
-            correction_incident(record, records)?,
-        );
-    }
-    let sources: BTreeSet<String> = input["incident_ids"]
+    let input = correction_metric_input(correction, records)?;
+    let report = correction_effectiveness(&input, "actual", CorrectionScope::Project)
+        .map_err(|error| CaptureError(error.to_string()))?;
+    let assessment = report
+        .corrections
+        .iter()
+        .find(|assessment| {
+            correction.content["correction_id"] == assessment.correction_id.as_str()
+                && correction.content["revision"].as_u64() == Some(assessment.revision)
+        })
+        .ok_or_else(|| CaptureError(format!("missing assessment for `{}`", correction.event_id)))?;
+    let mut sources = BTreeSet::new();
+    let mut unresolved = false;
+    for reference in correction.content["incident_ids"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|id| identities.get(id).cloned().unwrap_or_else(|| id.to_owned()))
-        .collect();
-    let rule = &input["rule"];
-    let effective_at = correction_effective_time(&rule["effective_at"])?;
-    let known_rule = !rule["version"].is_null() && effective_at.is_some();
-    let mut incident_times: BTreeMap<&str, u64> = BTreeMap::new();
-    for record in records.iter().filter(|record| failed_operation(record)) {
-        let incident = identities[&record.event_id].as_str();
-        incident_times
-            .entry(incident)
-            .and_modify(|time| *time = (*time).min(record.recorded_at_unix_ms))
-            .or_insert(record.recorded_at_unix_ms);
-    }
-    let mut associations: BTreeMap<String, &str> = BTreeMap::new();
-    for record in records.iter().filter(|record| failed_operation(record)) {
-        let incident = &identities[&record.event_id];
-        if sources.contains(incident) {
-            continue;
-        }
-        let matches_rule = record.content["rule_id"] == rule["rule_id"]
-            || record.content["evidence_refs"]
-                .as_array()
-                .is_some_and(|refs| {
-                    refs.iter()
-                        .any(|reference| reference["rule_id"] == rule["rule_id"])
-                });
-        if !matches_rule {
-            continue;
-        }
-        let status = if !known_rule {
-            "unknown"
-        } else if incident_times[incident.as_str()] >= effective_at.unwrap_or(u64::MAX) {
-            "recurrence"
+    {
+        let candidates: BTreeSet<_> = report
+            .catalog
+            .aliases()
+            .iter()
+            .filter(|((_, alias), _)| alias == reference)
+            .flat_map(|(_, incidents)| incidents)
+            .collect();
+        if candidates.len() == 1 {
+            sources.extend(candidates);
         } else {
-            continue;
-        };
-        associations.insert(incident.clone(), status);
+            unresolved = true;
+        }
     }
-    let count = associations
-        .values()
-        .filter(|status| **status == "recurrence")
-        .count();
+    let associations: BTreeMap<_, _> = assessment
+        .candidates
+        .iter()
+        .filter_map(|candidate| candidate.incident.as_ref())
+        .map(|incident| (incident, "unknown"))
+        .chain(
+            assessment
+                .confirmed
+                .iter()
+                .map(|incident| (incident, "recurrence")),
+        )
+        .filter(|(incident, _)| !sources.contains(incident))
+        .map(|(incident, status)| (incident.incident_id(), status))
+        .collect();
+    let source_ids: BTreeSet<_> = sources
+        .iter()
+        .map(|incident| incident.incident_id())
+        .collect();
     Ok(
-        json!({"source_incident_ids":sources,"source_association":if sources.is_empty() {"unknown"} else {"known"},
+        json!({"source_incident_ids":source_ids,"source_association":if sources.is_empty() || unresolved {"unknown"} else {"known"},
         "incidents":associations.into_iter().map(|(id,status)| json!({"incident_id":id,"status":status})).collect::<Vec<_>>(),
-        "recurrence_count":count,"recurrence_denominator":"unavailable"}),
+        "recurrence_count":assessment.confirmed_count,"recurrence_denominator":"unavailable"}),
     )
 }
 
@@ -1072,7 +1087,7 @@ pub(crate) fn criterion_target_digest(
             if target.trim().is_empty() {
                 return None;
             }
-            let files = contract.files(&text);
+            let files = contract.files(&text).ok()?;
             let paths = payload
                 .mappings
                 .iter()
@@ -1144,7 +1159,9 @@ pub(crate) fn criterion_result_validity(
     let Some(payload) = contract.criteria.get(&binding.criterion_id) else {
         return CriterionStatus::Superseded;
     };
-    let files = contract.files(&text);
+    let Ok(files) = contract.files(&text) else {
+        return CriterionStatus::Unverified;
+    };
     let paths: BTreeSet<_> = payload
         .mappings
         .iter()
@@ -1236,7 +1253,6 @@ pub(crate) fn register_criterion_result(
 ) -> Result<Value, CaptureError> {
     let store = EvidenceStore::open(common)?;
     let _lock = lock(common)?;
-    refuse_closed_worktree(common, repo, None)?;
     let prompt = repo
         .join(input["prompt_path"].as_str().unwrap_or_default())
         .canonicalize()?;
@@ -1253,6 +1269,8 @@ pub(crate) fn register_criterion_result(
     if resolve_run(common, &receipt) != RunAssociation::Bound(run.to_owned()) {
         return Err(CaptureError("criterion run binding mismatch".into()));
     }
+    let scope = super::dispatch::resolve_scope(&prompt).map_err(CaptureError)?;
+    refuse_closed_worktree(common, repo, Some(&scope))?;
     let task = correction_text(&input["task_id"], "task_id")?;
     let membership = super::dispatch::load_criterion_membership(repo, &prompt, task)
         .map_err(CaptureError)?
@@ -1304,7 +1322,7 @@ pub(crate) fn register_criterion_result(
     }) {
         return Err(CaptureError("frozen criterion mapping mismatch".into()));
     }
-    let files = contract.files(&text);
+    let files = contract.files(&text).map_err(CaptureError)?;
     let paths: BTreeSet<_> = payload
         .mappings
         .iter()
@@ -1423,13 +1441,14 @@ pub(crate) fn register_correction(
             host: "gal".into(),
             host_session: None,
             owner_pid: Some(std::process::id()),
+            plan_scope: None,
         },
     )?
     .operation_id;
     let store = EvidenceStore::open(common)?;
     let result = (|| -> Result<Value, CaptureError> {
         let _lock = lock(common)?;
-        let records = correction_records(common, &store)?;
+        let mut records = correction_records(common, &store)?;
         for reference in correction_refs(&input["rule"]["evidence_refs"])?
             .iter()
             .chain(correction_refs(&input["verification"]["evidence_refs"])?)
@@ -1451,7 +1470,7 @@ pub(crate) fn register_correction(
                 }
                 let mut digests = BTreeSet::new();
                 for record in matches {
-                    digests.insert(pipeline::usage::store::record_digest(record)?);
+                    digests.insert(record_digest(record)?);
                 }
                 if digests.len() != 1 {
                     return Err(CaptureError(format!(
@@ -1469,7 +1488,6 @@ pub(crate) fn register_correction(
                 )));
             }
         }
-        let associations = correction_associations(&input, &records)?;
         let mut content = input.clone();
         content["run_id"] = Value::Null;
         content["task_id"] = Value::Null;
@@ -1484,23 +1502,24 @@ pub(crate) fn register_correction(
         {
             return Err(CaptureError(format!("correction conflict for `{id}`")));
         }
-        let scope = entry_id(&operation)?;
-        let stored_operation = if let Some(record) = existing.first() {
-            record.operation_id.clone()
+        let (correction, publish) = if let Some(record) = existing
+            .into_iter()
+            .min_by_key(|record| (record.recorded_at_unix_ms, &record.run_id))
+        {
+            (record.clone(), false)
         } else {
-            store.publish(&event(
-                &scope,
-                &operation,
-                &id,
-                "correction",
-                "correction",
-                content,
-            ))?;
-            operation.clone()
+            let scope = entry_id(&operation)?;
+            let record = event(&scope, &operation, &id, "correction", "correction", content);
+            records.push(record.clone());
+            (record, true)
         };
+        let associations = correction_associations(&correction, records)?;
+        if publish {
+            store.publish(&correction)?;
+        }
         Ok(
             json!({"correction_id":input["correction_id"],"revision":input["revision"],"record_id":id,
-            "operation_id":stored_operation,"run_id":null,"task_id":null,"association":associations}),
+            "operation_id":correction.operation_id,"run_id":null,"task_id":null,"association":associations}),
         )
     })();
     end(common, &operation, "completed", None, None)?;
@@ -1517,6 +1536,7 @@ pub(crate) struct PipelineObservation {
     common: PathBuf,
     pub run: RunAssociation,
     operation: String,
+    plan_scope: Option<String>,
     receipt: Option<PathBuf>,
     coordinator: Option<PathBuf>,
     before: Value,
@@ -1578,7 +1598,17 @@ impl PipelineObservation {
                     .map_err(CaptureError)
                 })
                 .transpose()?;
-            if let Some(receipt) = &receipt {
+            // Only a prompt that exists names a plan scope. Closure is checked before any
+            // scope directory is created.
+            let prompt = prompt.filter(|prompt| repo.join(prompt).is_file() || prompt.is_file());
+            let plan_scope = prompt
+                .map(super::dispatch::resolve_scope)
+                .transpose()
+                .map_err(CaptureError)?;
+            if plan_scope.is_some() {
+                refuse_closed_worktree(&common, repo, plan_scope.as_deref())?;
+            }
+            if let (Some(receipt), Some(_)) = (&receipt, &plan_scope) {
                 fs::create_dir_all(
                     receipt
                         .parent()
@@ -1600,6 +1630,7 @@ impl PipelineObservation {
                 &common,
                 BeginInput {
                     phase: "pipeline-observation".into(),
+                    plan_scope: plan_scope.clone(),
                     invocation_id: format!(
                         "{}-{}",
                         std::process::id(),
@@ -1620,6 +1651,7 @@ impl PipelineObservation {
                 common,
                 run,
                 operation,
+                plan_scope,
                 receipt,
                 coordinator,
                 before,
@@ -1682,32 +1714,17 @@ impl PipelineObservation {
         }
     }
 
-    pub(crate) fn terminate_pipeline(&mut self, completed: bool, reason: &str) {
+    /// Ends the pipeline operation of this run on a true pipeline termination. `None` records
+    /// completion. A stop reason records a stop.
+    pub(crate) fn terminate_pipeline(&mut self, stop: Option<&str>) {
+        self.refresh_association();
         let result = (|| -> Result<(), CaptureError> {
-            let Some(receipt) = self.receipt.as_ref() else {
+            let (Some(receipt), RunAssociation::Bound(run)) = (&self.receipt, &self.run) else {
                 return Ok(());
             };
-            let resolved = resolve_run(&self.common, receipt);
-            if !matches!(
-                (&self.run, &resolved),
-                (RunAssociation::None, RunAssociation::Unknown)
-            ) {
-                self.run = resolved;
+            if let Some(operation) = end_pipeline_operation(&self.common, receipt, run, stop)? {
+                println!("terminal_operation_id: {operation}");
             }
-            let RunAssociation::Bound(run) = &self.run else {
-                return Ok(());
-            };
-            let Some(operation) = pipeline_operation(&self.common, receipt, run)? else {
-                return Ok(());
-            };
-            end(
-                &self.common,
-                &operation,
-                if completed { "completed" } else { "stopped" },
-                None,
-                (!completed).then_some(reason),
-            )?;
-            println!("terminal_operation_id: {operation}");
             Ok(())
         })();
         if let Err(error) = result {
@@ -1715,6 +1732,40 @@ impl PipelineObservation {
         }
     }
 
+    /// Reads the run association again, since a guarded entry can bind the run after the
+    /// observation started.
+    pub(crate) fn refresh_association(&mut self) {
+        let Some(receipt) = self.receipt.as_ref() else {
+            return;
+        };
+        let resolved = resolve_run(&self.common, receipt);
+        if !matches!(
+            (&self.run, &resolved),
+            (RunAssociation::None, RunAssociation::Unknown)
+        ) {
+            self.run = resolved;
+        }
+    }
+
+    /// Opens a new pipeline operation before a bound run writes again after a terminal stop. A run
+    /// with an open operation, or with no earlier one, is left unchanged.
+    pub(crate) fn resume_pipeline_operation(&mut self) -> Result<(), CaptureError> {
+        let (RunAssociation::Bound(run), Some(receipt)) = (self.association(), &self.receipt)
+        else {
+            return Ok(());
+        };
+        if pipeline_operation(&self.common, receipt, &run)?.is_some()
+            || !entries(&EvidenceStore::open(&self.common)?, &run)?
+                .iter()
+                .any(|record| record.source_kind == "operation-begin" && record.phase == "pipeline")
+        {
+            return Ok(());
+        }
+        let worktree = self.worktree.clone();
+        let operation = self.pipeline_operation(&run, &worktree, None, None)?;
+        println!("operation_id: {operation}");
+        Ok(())
+    }
     pub(crate) fn pipeline_operation(
         &mut self,
         run: &str,
@@ -1726,6 +1777,7 @@ impl PipelineObservation {
             &self.common,
             BeginInput {
                 phase: "pipeline".into(),
+                plan_scope: self.plan_scope.clone(),
                 invocation_id: self.operation.clone(),
                 run_id: Some(run.into()),
                 worktree: repo.to_path_buf(),
@@ -1791,9 +1843,10 @@ impl PipelineObservation {
                 .receipt
                 .as_ref()
                 .map(|receipt| {
+                    // The orchestrator checkpoint receipt is transient: only a guarded run
+                    // writes one, and consumption removes it. Archive still includes a present one.
                     vec![
                         receipt.clone(),
-                        receipt.with_file_name("orchestrator-receipt.json"),
                         receipt.with_file_name("pipeline-handback-check.receipt.md"),
                     ]
                 })
@@ -1838,6 +1891,26 @@ pub(crate) fn pipeline_operation(
         )));
     }
     Ok(active.pop())
+}
+
+/// Ends the one unfinished pipeline operation of a run and returns its identity. `None` records
+/// completion. A run without an unfinished operation records nothing.
+fn end_pipeline_operation(
+    common: &Path,
+    receipt: &Path,
+    run: &str,
+    stop: Option<&str>,
+) -> Result<Option<String>, CaptureError> {
+    let Some(operation) = pipeline_operation(common, receipt, run)? else {
+        return Ok(None);
+    };
+    let status = if stop.is_some() {
+        "stopped"
+    } else {
+        "completed"
+    };
+    end(common, &operation, status, None, stop)?;
+    Ok(Some(operation))
 }
 
 fn scope_entry(receipt: &Path) -> String {
@@ -2129,7 +2202,7 @@ pub(crate) fn begin(common_dir: &Path, input: BeginInput) -> Result<BeginOutcome
 fn begin_inner(common_dir: &Path, input: &BeginInput) -> Result<BeginOutcome, CaptureError> {
     let store = EvidenceStore::open(common_dir)?;
     let _lock = lock(common_dir)?;
-    refuse_closed_worktree(common_dir, &input.worktree, None)?;
+    refuse_closed_worktree(common_dir, &input.worktree, input.plan_scope.as_deref())?;
     let sequence = inspect_unfinished(&store, common_dir)?
         .checked_add(1)
         .ok_or_else(|| CaptureError("operation sequence exhausted".into()))?;
@@ -2241,8 +2314,34 @@ pub(crate) struct ArchiveRequest {
     pub prior_proof: Option<String>,
 }
 
-#[derive(PartialEq, Eq)]
+/// Proof schema written by this binary. Schema 1 proofs stay readable with their original digest.
+const ARCHIVE_SCHEMA: u32 = 2;
+
+/// Whether an archived item holds the current file, one earlier recorded version of it, or the
+/// description of an auxiliary link node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceClass {
+    Live,
+    Historical,
+    Link,
+}
+
+impl SourceClass {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Historical => "historical",
+            Self::Link => "link",
+        }
+    }
+}
+
+/// Recorded earlier versions, identified by path and original SHA-256.
+type HistoricalSources = BTreeMap<(PathBuf, String), Vec<u8>>;
+
+#[derive(Clone, PartialEq, Eq)]
 struct ArchivedSource {
+    class: SourceClass,
     path: PathBuf,
     original_sha256: Option<String>,
     original_length: usize,
@@ -2274,11 +2373,15 @@ impl ArchiveProof {
             .archive_set
             .iter()
             .map(|source| {
-                json!({
+                let mut item = json!({
                     "path":source.path,"original_sha256":source.original_sha256,
                     "original_length":source.original_length,"content":source.content,
                     "archived_sha256":source.archived_sha256
-                })
+                });
+                if self.schema_version >= ARCHIVE_SCHEMA {
+                    item["class"] = json!(source.class.label());
+                }
+                item
             })
             .collect();
         json!({"schema_version":self.schema_version,"run_id":self.run_id,
@@ -2303,14 +2406,33 @@ impl ArchiveProof {
         let sources = value["archive_set"]
             .as_array()
             .ok_or_else(|| archive_error("missing archive set"))?;
+        let schema_version = value["schema_version"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|version| (1..=ARCHIVE_SCHEMA).contains(version))
+            .ok_or_else(|| archive_error("invalid archive schema"))?;
         let mut archive_set = Vec::new();
         for source in sources {
+            let class = match (schema_version, source.get("class")) {
+                (1, None) => SourceClass::Live,
+                (ARCHIVE_SCHEMA, Some(Value::String(label))) if label == "live" => {
+                    SourceClass::Live
+                }
+                (ARCHIVE_SCHEMA, Some(Value::String(label))) if label == "historical" => {
+                    SourceClass::Historical
+                }
+                (ARCHIVE_SCHEMA, Some(Value::String(label))) if label == "link" => {
+                    SourceClass::Link
+                }
+                _ => return Err(archive_error("unknown archive source class")),
+            };
             let optional = |key| match &source[key] {
                 Value::Null => Ok(None),
                 Value::String(value) => Ok(Some(value.clone())),
                 _ => Err(archive_error("malformed archive source")),
             };
             archive_set.push(ArchivedSource {
+                class,
                 path: serde_json::from_value(source["path"].clone())
                     .map_err(|error| archive_error(error.to_string()))?,
                 original_sha256: optional("original_sha256")?,
@@ -2322,11 +2444,13 @@ impl ArchiveProof {
                 archived_sha256: optional("archived_sha256")?,
             });
         }
+        if schema_version >= ARCHIVE_SCHEMA {
+            for (source, item) in sources.iter().zip(&archive_set) {
+                check_archive_item(source, item)?;
+            }
+        }
         Ok(Self {
-            schema_version: value["schema_version"]
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())
-                .ok_or_else(|| archive_error("invalid archive schema"))?,
+            schema_version,
             run_id: string("run_id")?,
             source_worktree: paths("source_worktree")?,
             boundary: string("boundary")?,
@@ -2344,6 +2468,279 @@ impl ArchiveProof {
                 .map_err(|error| archive_error(error.to_string()))?,
             collector_versions: value["collector_versions"].clone(),
         })
+    }
+}
+
+/// Refuses a schema 2 item with unknown fields or fields that contradict its class.
+fn check_archive_item(value: &Value, item: &ArchivedSource) -> Result<(), CaptureError> {
+    const FIELDS: [&str; 6] = [
+        "class",
+        "path",
+        "original_sha256",
+        "original_length",
+        "content",
+        "archived_sha256",
+    ];
+    if value
+        .as_object()
+        .is_none_or(|fields| fields.keys().any(|key| !FIELDS.contains(&key.as_str())))
+    {
+        return Err(archive_error("unknown archive source field"));
+    }
+    let present = [
+        item.original_sha256.is_some(),
+        item.content.is_some(),
+        item.archived_sha256.is_some(),
+    ];
+    let complete = present.iter().all(|present| *present);
+    // Only a live item may record that its file is absent.
+    let absent = item.class == SourceClass::Live
+        && present.iter().all(|present| !present)
+        && item.original_length == 0;
+    if !complete && !absent {
+        return Err(archive_error("contradictory archive source"));
+    }
+    if item.class == SourceClass::Link {
+        let descriptor: Value = serde_json::from_str(item.content.as_deref().unwrap_or_default())
+            .map_err(|_| archive_error("unknown link descriptor"))?;
+        if descriptor.as_object().is_none_or(|fields| {
+            fields.len() != 3
+                || !descriptor["target"].is_string()
+                || !descriptor["lossy"].is_boolean()
+                || !descriptor["link_kind"]
+                    .as_str()
+                    .is_some_and(|kind| LINK_KINDS.contains(&kind))
+        }) {
+            return Err(archive_error("unknown link descriptor"));
+        }
+    }
+    Ok(())
+}
+
+const LINK_KINDS: [&str; 4] = [
+    "unix-symlink",
+    "windows-file-symlink",
+    "windows-dir-symlink",
+    "windows-junction",
+];
+
+/// One link node as read from the file system without following it.
+pub(crate) struct LinkNode {
+    kind: &'static str,
+    target: PathBuf,
+}
+
+impl LinkNode {
+    fn target_bytes(&self) -> Vec<u8> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            self.target
+                .as_os_str()
+                .encode_wide()
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            self.target.as_os_str().as_bytes().to_vec()
+        }
+    }
+
+    fn original_digest(&self) -> String {
+        let mut bytes = self.kind.as_bytes().to_vec();
+        bytes.push(0);
+        bytes.extend(self.target_bytes());
+        digest_bytes(&bytes)
+    }
+
+    fn archived(&self, path: &Path) -> Result<ArchivedSource, CaptureError> {
+        let mut descriptor = json!({"link_kind":self.kind,"target":self.target.to_string_lossy(),
+            "lossy":self.target.to_str().is_none()});
+        redact_archive_value(&mut descriptor);
+        let content = String::from_utf8(archive_json(&descriptor)?)
+            .map_err(|error| archive_error(error.to_string()))?;
+        Ok(ArchivedSource {
+            class: SourceClass::Link,
+            path: path.to_path_buf(),
+            original_sha256: Some(self.original_digest()),
+            original_length: self.target_bytes().len(),
+            archived_sha256: Some(digest_bytes(content.as_bytes())),
+            content: Some(content),
+        })
+    }
+
+    /// Removes the node itself. The target is never opened.
+    pub(crate) fn remove(&self, path: &Path) -> std::io::Result<()> {
+        // `std` removes a directory link without a shell, so a link name cannot add commands.
+        if matches!(self.kind, "windows-dir-symlink" | "windows-junction") {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        }
+    }
+}
+
+pub(crate) fn linked_metadata(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn link_kind(path: &Path) -> Result<&'static str, CaptureError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES,
+        };
+        const SYMLINK_TAG: u32 = 0xA000_000C;
+        const JUNCTION_TAG: u32 = 0xA000_0003;
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let mut info = FILE_ATTRIBUTE_TAG_INFO {
+            FileAttributes: 0,
+            ReparseTag: 0,
+        };
+        // SAFETY: the handle is open and `info` is a writable buffer of the stated size.
+        let read = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                std::ptr::addr_of_mut!(info).cast(),
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        };
+        if read == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let directory = file.metadata()?.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
+        match info.ReparseTag {
+            SYMLINK_TAG if directory => Ok("windows-dir-symlink"),
+            SYMLINK_TAG => Ok("windows-file-symlink"),
+            JUNCTION_TAG => Ok("windows-junction"),
+            tag => Err(archive_error(format!(
+                "unsupported reparse point {tag:#010x}: {}",
+                path.display()
+            ))),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if fs::symlink_metadata(path)?.file_type().is_symlink() {
+            Ok("unix-symlink")
+        } else {
+            Err(archive_error(format!("not a link: {}", path.display())))
+        }
+    }
+}
+
+/// Reads a Unix symlink, Windows symlink, or junction. Any other node is refused.
+pub(crate) fn read_link_node(path: &Path) -> Result<LinkNode, CaptureError> {
+    if !linked_metadata(&fs::symlink_metadata(path)?) {
+        return Err(archive_error(format!("not a link: {}", path.display())));
+    }
+    Ok(LinkNode {
+        kind: link_kind(path)?,
+        target: fs::read_link(path)?,
+    })
+}
+
+/// Requires at least one attempt record of the task, and a terminal state on every one. A task
+/// without a readable record is unknown.
+fn task_attempts_terminated(task: &Path) -> Result<(), CaptureError> {
+    use dispatch::host_attempt_state::{HostAttemptState, HostTerminalState};
+
+    fn terminal_field(log: &Path) -> Result<Option<String>, CaptureError> {
+        check_archive_path(log)?;
+        let text = String::from_utf8_lossy(&fs::read(log)?).into_owned();
+        let mut lines = text.lines();
+        if lines.next() != Some("GAL-DISPATCH-LOG v1") {
+            return Ok(None);
+        }
+        Ok(Some(
+            lines
+                .take_while(|line| *line != "---STDOUT---")
+                .find_map(|line| line.strip_prefix("terminal_state:"))
+                .map(|state| state.trim().to_owned())
+                .unwrap_or_default(),
+        ))
+    }
+    let unfinished = || {
+        archive_error(format!(
+            "task has a nonterminated or undeterminable attempt: {}",
+            task.display()
+        ))
+    };
+    check_archive_path(task)?;
+    let mut attempts = 0;
+    for entry in fs::read_dir(task)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "log") {
+            if let Some(state) = terminal_field(&path)? {
+                if state.is_empty() || state == "started" {
+                    return Err(unfinished());
+                }
+                attempts += 1;
+            }
+        }
+    }
+    let hosts = task.join("host-attempts");
+    check_archive_path(&hosts)?;
+    if hosts.try_exists()? {
+        for entry in fs::read_dir(hosts)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            check_archive_path(&path)?;
+            HostAttemptState::decode_immutable(&fs::read(&path)?).map_err(|_| unfinished())?;
+            if path.with_extension("close-claim").try_exists()?
+                || terminal_field(&path.with_extension("log.md"))?
+                    .and_then(|state| HostTerminalState::parse(&state))
+                    .is_none()
+            {
+                return Err(unfinished());
+            }
+            attempts += 1;
+        }
+    }
+    if attempts == 0 {
+        return Err(unfinished());
+    }
+    Ok(())
+}
+
+/// Accepts a link strictly inside one task's `red-proof` directory once every attempt of that
+/// task has terminated. The directory itself and its ancestors must be plain directories.
+fn check_auxiliary_link(scope: &Path, path: &Path) -> Result<(), CaptureError> {
+    let parts: Vec<_> = path
+        .strip_prefix(scope)
+        .map(|relative| relative.components().collect())
+        .unwrap_or_default();
+    match (parts.as_slice(), path.parent()) {
+        ([task, auxiliary, _, ..], Some(parent)) if auxiliary.as_os_str() == "red-proof" => {
+            check_archive_path(parent)?;
+            task_attempts_terminated(&scope.join(task))
+        }
+        _ => Err(archive_error(format!(
+            "archive path contains a link: {}",
+            path.display()
+        ))),
     }
 }
 
@@ -2371,14 +2768,7 @@ fn check_archive_path(path: &Path) -> Result<(), CaptureError> {
         }
         match fs::symlink_metadata(&current) {
             Ok(metadata) => {
-                #[cfg(windows)]
-                let linked = {
-                    use std::os::windows::fs::MetadataExt;
-                    metadata.file_attributes() & 0x400 != 0
-                };
-                #[cfg(not(windows))]
-                let linked = metadata.file_type().is_symlink();
-                if linked {
+                if linked_metadata(&metadata) {
                     return Err(archive_error(format!(
                         "archive path contains a link: {}",
                         current.display()
@@ -2423,13 +2813,78 @@ fn archive_replace(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
     Ok(())
 }
 
+/// Boundary a legacy closure marker had. Exactly one verifiable proof may match its root, run, and
+/// scope, and that proof must have recorded this exact marker and not be revoked. Missing evidence
+/// or any second matching proof leaves the boundary unknown.
+fn proven_closure_boundary(
+    common: &Path,
+    marker: &Path,
+    bytes: &[u8],
+    value: &Value,
+) -> Option<String> {
+    let root: PathBuf = serde_json::from_value(value["source_worktree"].clone()).ok()?;
+    let run = value["run_id"].as_str()?;
+    let scope = value["scope"].as_str()?;
+    let digest = digest_bytes(bytes);
+    let mut found = Vec::new();
+    for file in fs::read_dir(archive_root(common).join("proofs")).ok()? {
+        let name = file.ok()?.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+            continue;
+        };
+        let Ok(proof) = read_archive_proof(common, id) else {
+            continue;
+        };
+        if proof.source_worktree == root && proof.run_id == run && proof.scope == scope {
+            found.push((id.to_owned(), proof));
+        }
+    }
+    let [(id, proof)] = found.as_slice() else {
+        return None;
+    };
+    let revoked = archive_root(common)
+        .join("revoked")
+        .join(format!("{id}.json"));
+    (proof.closure_markers.get(marker) == Some(&digest) && !revoked.try_exists().ok()?)
+        .then(|| proof.boundary.clone())
+}
+
+/// Boundary a new marker records. A marker that already closes the whole worktree, including one
+/// whose boundary cannot be proven, keeps closing it when the same plan is archived again.
+fn closure_boundary_to_record(
+    common: &Path,
+    marker: &Path,
+    requested: &str,
+) -> Result<String, CaptureError> {
+    check_archive_path(marker)?;
+    let bytes = match fs::read(marker) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(requested.into()),
+        Err(error) => return Err(error.into()),
+    };
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|error| archive_error(error.to_string()))?;
+    let recorded = match value.get("boundary") {
+        Some(boundary) => boundary.as_str().map(str::to_owned),
+        None => proven_closure_boundary(common, marker, &bytes, &value),
+    };
+    Ok(match recorded.as_deref() {
+        Some("pipeline-clean") => requested.into(),
+        _ => "worktree-remove".into(),
+    })
+}
+
+/// Refuses work that a closure marker covers. A `pipeline-clean` marker closes its own plan scope,
+/// so another scope and a call without a scope pass. Every other marker, including one whose
+/// boundary cannot be proven, closes the whole source worktree.
 pub(crate) fn refuse_closed_worktree(
     common: &Path,
     worktree: &Path,
     plan_scope: Option<&str>,
 ) -> Result<(), CaptureError> {
     let root = worktree.canonicalize()?;
-    let directory = archive_root(&common.canonicalize()?).join("closures");
+    let common = common.canonicalize()?;
+    let directory = archive_root(&common).join("closures");
     check_archive_path(&directory)?;
     let files = match fs::read_dir(directory) {
         Ok(files) => files,
@@ -2439,15 +2894,20 @@ pub(crate) fn refuse_closed_worktree(
     for file in files {
         let path = file?.path();
         check_archive_path(&path)?;
-        let value: Value = serde_json::from_slice(&fs::read(path)?)
-            .map_err(|error| archive_error(error.to_string()))?;
-        if value["source_worktree"] == json!(root)
-            && plan_scope.is_none_or(|scope| {
-                value["scope"]
-                    .as_str()
-                    .is_none_or(|archived| archived.is_empty() || archived == scope)
-            })
-        {
+        let bytes = fs::read(&path)?;
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|error| archive_error(error.to_string()))?;
+        if value["source_worktree"] != json!(root) {
+            continue;
+        }
+        let boundary = match value.get("boundary") {
+            Some(boundary) => boundary.as_str().map(str::to_owned),
+            None => proven_closure_boundary(&common, &path, &bytes, &value),
+        };
+        let archived = value["scope"].as_str().filter(|scope| !scope.is_empty());
+        let outside = boundary.as_deref() == Some("pipeline-clean")
+            && archived.is_some_and(|archived| plan_scope != Some(archived));
+        if !outside {
             return Err(archive_error("Closed: source worktree is archived"));
         }
     }
@@ -2488,7 +2948,17 @@ fn archive_files(
     path: &Path,
     files: &mut BTreeSet<PathBuf>,
     skip_store_locks: bool,
+    auxiliary_scope: Option<&Path>,
 ) -> Result<(), CaptureError> {
+    // Classify before any directory test, so a link is never entered.
+    if let Some(scope) = auxiliary_scope {
+        if fs::symlink_metadata(path).is_ok_and(|metadata| linked_metadata(&metadata)) {
+            check_auxiliary_link(scope, path)?;
+            read_link_node(path)?;
+            files.insert(path.to_path_buf());
+            return Ok(());
+        }
+    }
     check_archive_path(path)?;
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -2502,7 +2972,7 @@ fn archive_files(
         for file in fs::read_dir(path)? {
             let file = file?;
             if !skip_store_locks || file.file_name() != ".lock" {
-                archive_files(&file.path(), files, skip_store_locks)?;
+                archive_files(&file.path(), files, skip_store_locks, auxiliary_scope)?;
             }
         }
     } else if metadata.is_file() {
@@ -2516,13 +2986,21 @@ fn archive_files(
     Ok(())
 }
 
+/// Paths that a terminated host attempt manifest may name although the file is gone or replaced.
+struct CleanedHostArtifacts {
+    snapshot: PathBuf,
+    spec: PathBuf,
+    /// An abandoned finalize review attempt never wrote its receipt.
+    may_lack_receipt: bool,
+}
+
 fn cleaned_host_artifacts(
     path: &Path,
     bytes: &[u8],
     root: &Path,
     run: &str,
     scope: &str,
-) -> Result<Option<[PathBuf; 2]>, CaptureError> {
+) -> Result<Option<CleanedHostArtifacts>, CaptureError> {
     use dispatch::host_attempt_state::{HostAttemptState, HostTerminalState};
 
     let scope_dir = root.join(".dev/pipeline").join(scope);
@@ -2549,11 +3027,18 @@ fn cleaned_host_artifacts(
     let attempt_dir = task_dir.join(attempts);
     check_archive_path(&state.worktree)?;
     check_archive_path(&state.prompt)?;
+    // A finalize review attempt names finalize-review as both task and phase.
+    let review = [state.task.as_str(), state.phase.as_str()].map(|name| name == "finalize-review");
+    let accepted_phase = match review {
+        [true, true] => true,
+        [false, false] => matches!(state.phase.as_str(), "implement" | "test" | "audit"),
+        _ => false,
+    };
     if state.attempt_id != attempt
         || state.task.as_str() != *task
         || state.run_id != run
         || state.mode != "host-subagent"
-        || !matches!(state.phase.as_str(), "implement" | "test" | "audit")
+        || !accepted_phase
         || state.worktree.canonicalize()? != root
         || state.prompt.canonicalize()?
             != root.join(".dev/plans").join(format!("{scope}.prompt.md"))
@@ -2624,18 +3109,29 @@ fn cleaned_host_artifacts(
     let terminal = header
         .get("terminal_state")
         .and_then(|state| HostTerminalState::parse(state));
-    Ok(matches!(
+    let terminated = matches!(
         terminal,
         Some(HostTerminalState::Completed | HostTerminalState::Abandoned)
-    )
-    .then_some([snapshot, spec]))
+    );
+    if review == [true, true] && !terminated {
+        return Err(archive_error(
+            "finalize review host attempt is not terminated",
+        ));
+    }
+    Ok(terminated.then_some(CleanedHostArtifacts {
+        snapshot,
+        spec,
+        may_lack_receipt: review == [true, true] && terminal == Some(HostTerminalState::Abandoned),
+    }))
 }
 
 fn registered_archive_paths(
     value: &Value,
     root: &Path,
     files: &mut BTreeSet<PathBuf>,
-    cleaned: Option<&[PathBuf; 2]>,
+    historical: &mut HistoricalSources,
+    removed: &mut RemovedSources<'_>,
+    cleaned: Option<&CleanedHostArtifacts>,
 ) -> Result<(), CaptureError> {
     match value {
         Value::Object(fields) => {
@@ -2656,7 +3152,14 @@ fn registered_archive_paths(
                         | "binding_path"
                 ) {
                     if let Some(path) = value.as_str().filter(|path| !path.is_empty()) {
-                        let path = root.join(path);
+                        let path = removed.locate(root, path);
+                        let recorded = key
+                            .strip_suffix("_path")
+                            .and_then(|key| fields.get(&format!("{key}_sha256")))
+                            .and_then(Value::as_str);
+                        if removed.refer(&path, recorded)? {
+                            continue;
+                        }
                         check_archive_path(&path)?;
                         let embedded_receipt = key == "receipt_path"
                             && fields
@@ -2666,9 +3169,17 @@ fn registered_archive_paths(
                                     fields.get("receipt_sha256").and_then(Value::as_str)
                                         == Some(digest_bytes(text.as_bytes()).as_str())
                                 });
+                        // Only this manifest's own receipt pointer reaches here with `cleaned`.
+                        if key == "receipt_path"
+                            && cleaned.is_some_and(|cleaned| cleaned.may_lack_receipt)
+                            && fs::symlink_metadata(&path)
+                                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            continue;
+                        }
                         let cleaned_path = match (key.as_str(), cleaned) {
-                            ("snapshot_path", Some([snapshot, _])) => Some(snapshot),
-                            ("spec_path", Some([_, spec])) => Some(spec),
+                            ("snapshot_path", Some(cleaned)) => Some(&cleaned.snapshot),
+                            ("spec_path", Some(cleaned)) => Some(&cleaned.spec),
                             _ => None,
                         };
                         if let Some(cleaned_path) = cleaned_path {
@@ -2678,7 +3189,21 @@ fn registered_archive_paths(
                                     continue;
                                 }
                                 Err(error) => return Err(error.into()),
-                                Ok(_) => {}
+                                // A later attempt of the same task and phase overwrites the
+                                // shared snapshot. Its current bytes are archived as a live
+                                // source, and the manifest keeps the earlier digest.
+                                Ok(metadata) => {
+                                    if key == "snapshot_path"
+                                        && metadata.is_file()
+                                        && recorded.is_some_and(|expected| {
+                                            fs::read(&path)
+                                                .is_ok_and(|bytes| digest_bytes(&bytes) != expected)
+                                        })
+                                    {
+                                        files.insert(path.canonicalize()?);
+                                        continue;
+                                    }
+                                }
                             }
                         }
                         if !path.is_file() && !embedded_receipt {
@@ -2694,21 +3219,47 @@ fn registered_archive_paths(
                             .and_then(Value::as_str)
                         {
                             if !embedded_receipt && digest_bytes(&fs::read(&path)?) != expected {
-                                return Err(archive_error("registered source digest mismatch"));
+                                return Err(archive_error(format!(
+                                    "registered source digest mismatch: {}",
+                                    path.display()
+                                )));
                             }
                         }
-                        files.insert(if path.exists() {
+                        let path = if path.exists() {
                             path.canonicalize()?
                         } else {
                             path
-                        });
+                        };
+                        if embedded_receipt {
+                            if let Some(text) = fields.get("receipt_text").and_then(Value::as_str) {
+                                historical.insert(
+                                    (path.clone(), digest_bytes(text.as_bytes())),
+                                    text.as_bytes().to_vec(),
+                                );
+                            }
+                        }
+                        files.insert(path);
                     }
                 } else if matches!(key.as_str(), "required_receipts" | "registered_sources") {
                     if let Some(paths) = value.as_array() {
                         for path in paths {
                             if let Some(path) = path.as_str() {
-                                let path = root.join(path);
+                                let path = removed.locate(root, path);
                                 check_archive_path(&path)?;
+                                // Older transition records require the transient checkpoint
+                                // receipt. Only that file, listed there and absent, is skipped.
+                                if key == "required_receipts"
+                                    && path.file_name()
+                                        == Some("orchestrator-receipt.json".as_ref())
+                                    && fs::symlink_metadata(&path).is_err_and(|error| {
+                                        error.kind() == std::io::ErrorKind::NotFound
+                                    })
+                                {
+                                    continue;
+                                }
+                                if removed.refer(&path, None)? {
+                                    continue;
+                                }
                                 if !path.is_file() {
                                     return Err(archive_error(format!(
                                         "uncovered registered source: {}",
@@ -2720,12 +3271,12 @@ fn registered_archive_paths(
                         }
                     }
                 }
-                registered_archive_paths(value, root, files, None)?;
+                registered_archive_paths(value, root, files, historical, removed, None)?;
             }
         }
         Value::Array(values) => {
             for value in values {
-                registered_archive_paths(value, root, files, None)?;
+                registered_archive_paths(value, root, files, historical, removed, None)?;
             }
         }
         _ => {}
@@ -2733,14 +3284,16 @@ fn registered_archive_paths(
     Ok(())
 }
 
-fn unbound_archive_operation_matches_scope(
+/// Which scope the receipts of an operation without a run name. `Some(true)` names this scope,
+/// `Some(false)` only another one, and `None` records no receipt.
+fn unbound_operation_receipt_claim(
     records: &[EvidenceRecord],
     operation_id: &str,
     root: &Path,
     scope: &str,
-) -> bool {
+) -> Option<bool> {
     let pipeline_root = root.join(dispatch::dispatch::PIPELINE_ROOT);
-    let mut has_foreign_receipt = false;
+    let mut claim = None;
     for record in records.iter().filter(|record| {
         record.operation_id == operation_id
             && matches!(
@@ -2773,13 +3326,14 @@ fn unbound_archive_operation_matches_scope(
             (components.next(), components.next())
         {
             if receipt_scope == scope {
-                return true;
+                return Some(true);
             }
-            has_foreign_receipt = true;
+            claim = Some(false);
         }
     }
-    !has_foreign_receipt
+    claim
 }
+
 fn archive_evidence_entries(
     common: &Path,
     root: &Path,
@@ -2813,24 +3367,58 @@ fn archive_evidence_entries(
             if record.source_kind != "operation-begin" {
                 continue;
             }
-            let operation_run = &record.content["run_id"];
-            if operation_run.as_str() == Some(run)
-                || (operation_run.is_null()
-                    && record.content["worktree"].as_str().is_some_and(|path| {
-                        Path::new(path).canonicalize().ok().as_deref() == Some(root)
-                    })
-                    && unbound_archive_operation_matches_scope(
-                        &records,
-                        &record.operation_id,
-                        root,
-                        scope,
-                    ))
+            // Only a receipt inside this scope attributes an operation that names no run.
+            if record.content["run_id"].as_str() == Some(run)
+                || (unbound_in_worktree(record, root)
+                    && unbound_operation_receipt_claim(&records, &record.operation_id, root, scope)
+                        == Some(true))
             {
                 selected.insert(name.clone());
             }
         }
     }
     Ok(selected)
+}
+
+fn unbound_in_worktree(record: &EvidenceRecord, root: &Path) -> bool {
+    record.content["run_id"].is_null()
+        && record.content["worktree"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).canonicalize().ok().as_deref() == Some(root))
+}
+
+/// Operations of this worktree that name no run and no other scope. Archive does not include their
+/// evidence, but their writers must still have stopped.
+fn unclaimed_writer_entries(
+    common: &Path,
+    root: &Path,
+    scope: &str,
+) -> Result<BTreeSet<String>, CaptureError> {
+    let store = EvidenceStore::open(common)?;
+    let mut unclaimed = BTreeSet::new();
+    let directories = match fs::read_dir(common.join("gal/evidence/v1")) {
+        Ok(directories) => directories,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(unclaimed),
+        Err(error) => return Err(error.into()),
+    };
+    for directory in directories {
+        let directory = directory?;
+        let name = directory.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("entry-") || !directory.file_type()?.is_dir() {
+            continue;
+        }
+        check_archive_path(&directory.path())?;
+        let records = entries(&store, &name)?;
+        if records.iter().any(|record| {
+            record.source_kind == "operation-begin"
+                && unbound_in_worktree(record, root)
+                && unbound_operation_receipt_claim(&records, &record.operation_id, root, scope)
+                    != Some(false)
+        }) {
+            unclaimed.insert(name);
+        }
+    }
+    Ok(unclaimed)
 }
 
 fn archive_writers_stopped(
@@ -2840,7 +3428,9 @@ fn archive_writers_stopped(
     scope: &str,
 ) -> Result<(), CaptureError> {
     let store = EvidenceStore::open(common)?;
-    for entry in selected {
+    let mut writers = unclaimed_writer_entries(common, root, scope)?;
+    writers.extend(selected.iter().cloned());
+    for entry in &writers {
         let records = entries(&store, entry)?;
         for record in records
             .iter()
@@ -2866,9 +3456,6 @@ fn archive_writers_stopped(
                     )
                     .is_ok()
             {
-                continue;
-            }
-            if record.phase == "finalize" && record.content["owner_pid"].is_null() {
                 continue;
             }
             return Err(archive_error(format!(
@@ -2928,29 +3515,250 @@ fn archive_primary_files(
         format!(".dev/plans/{scope}.prompt.md"),
         ".dev/mistake-register.md".into(),
         ".dev/pipeline/usage-gap".into(),
-        format!(".dev/pipeline/{scope}"),
     ] {
-        archive_files(&root.join(path), &mut files, false)?;
+        archive_files(&root.join(path), &mut files, false, None)?;
     }
-    archive_files(&common.join("gal/usage/v1").join(run), &mut files, true)?;
+    let runtime = root.join(".dev/pipeline").join(scope);
+    archive_files(&runtime, &mut files, false, Some(&runtime))?;
+    archive_files(
+        &common.join("gal/usage/v1").join(run),
+        &mut files,
+        true,
+        None,
+    )?;
     for entry in selected {
         archive_files(
             &common.join("gal/evidence/v1").join(entry),
             &mut files,
             true,
+            None,
         )?;
     }
     Ok(files)
 }
 
+/// Rebuilds a recorded plan or prompt version from a committed blob with the same digest.
+fn committed_source_version(
+    root: &Path,
+    path: &Path,
+    expected: &str,
+    git_base: Option<&str>,
+) -> Option<Vec<u8>> {
+    let relative = path.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
+    let mut revisions = Vec::new();
+    let range = match git_base {
+        Some(base) => {
+            if !base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            let base = cleanup_revision(root, base)?;
+            let range = format!("{base}..HEAD");
+            revisions.push(base);
+            range
+        }
+        None => "HEAD".into(),
+    };
+    let pathspec = format!(":(literal){relative}");
+    let log = cleanup_git(
+        root,
+        &[
+            "log",
+            "--full-history",
+            "--format=%H",
+            &range,
+            "--",
+            &pathspec,
+        ],
+    )?;
+    revisions.extend(String::from_utf8_lossy(&log).lines().map(str::to_owned));
+    revisions.into_iter().find_map(|revision| {
+        cleanup_git(
+            root,
+            &["cat-file", "blob", &format!("{revision}:{relative}")],
+        )
+        .filter(|bytes| digest_bytes(bytes) == expected)
+    })
+}
+
+/// Collects the plan and prompt versions one run or criterion manifest record names. Each version
+/// must come from its recorded snapshot, the identical current file, or a committed blob.
+fn recorded_source_versions(
+    content: &Value,
+    root: &Path,
+    git_base: Option<&str>,
+    files: &mut BTreeSet<PathBuf>,
+    historical: &mut HistoricalSources,
+    missing: &mut BTreeSet<String>,
+    removed: &mut RemovedSources<'_>,
+) -> Result<(), CaptureError> {
+    for kind in ["source", "prompt"] {
+        let (Some(path), Some(expected)) = (
+            content[format!("{kind}_path")]
+                .as_str()
+                .filter(|path| !path.is_empty()),
+            content[format!("{kind}_sha256")].as_str(),
+        ) else {
+            continue;
+        };
+        let mut path = removed.locate(root, path);
+        if removed.refer(&path, Some(expected))? {
+            continue;
+        }
+        check_archive_path(&path)?;
+        if path.exists() {
+            path = path.canonicalize()?;
+        }
+        let matches = |text: &str| digest_bytes(text.as_bytes()) == expected;
+        let snapshot = format!("{kind}_snapshot");
+        let bytes = if let Some(text) = content[&snapshot].as_str() {
+            if !matches(text) {
+                return Err(archive_error(format!(
+                    "historical source snapshot mismatch: {}",
+                    path.display()
+                )));
+            }
+            Some(text.as_bytes().to_vec())
+        } else {
+            content["documentation_binding"][&snapshot]
+                .as_str()
+                .filter(|text| matches(text))
+                .map(|text| text.as_bytes().to_vec())
+                .or_else(|| {
+                    fs::read(&path)
+                        .ok()
+                        .filter(|bytes| digest_bytes(bytes) == expected)
+                })
+                .or_else(|| committed_source_version(root, &path, expected, git_base))
+        };
+        match bytes {
+            Some(bytes) => {
+                files.insert(path.clone());
+                historical.insert((path, expected.to_owned()), bytes);
+            }
+            None => {
+                missing.insert(format!("{} sha256 {expected}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What one archive collects. `referenced` items come unchanged from the prior proof.
+struct CollectedSources {
+    files: BTreeSet<PathBuf>,
+    historical: HistoricalSources,
+    referenced: Vec<ArchivedSource>,
+}
+
+/// The path without the Windows verbatim prefix, so recorded and archived spellings compare.
+fn comparable_path(path: &Path) -> PathBuf {
+    path.to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .map_or_else(|| path.to_path_buf(), PathBuf::from)
+}
+
+fn removed_source_path(prior: &ArchiveProof, path: &Path) -> bool {
+    comparable_path(path).starts_with(comparable_path(&prior.source_worktree))
+        && !prior.source_worktree.exists()
+}
+
+/// The prior item that stands for a path of the removed source worktree. A recorded digest must
+/// match an item of the prior proof, current or earlier.
+fn prior_source<'a>(
+    prior: &'a ArchiveProof,
+    path: &Path,
+    expected: Option<&str>,
+) -> Option<&'a ArchivedSource> {
+    let path = comparable_path(path);
+    prior.archive_set.iter().find(|source| {
+        comparable_path(&source.path) == path
+            && source.content.is_some()
+            && match expected {
+                Some(expected) => source.original_sha256.as_deref() == Some(expected),
+                None => source.class == SourceClass::Live,
+            }
+    })
+}
+
+/// Collects references into the prior proof for paths of the removed source worktree. Such a path
+/// is never read and its archived bytes are never redacted again.
+struct RemovedSources<'a> {
+    prior: Option<&'a ArchiveProof>,
+    referenced: BTreeMap<(PathBuf, &'static str, Option<String>), ArchivedSource>,
+    /// Set while reading a record that the removed worktree wrote, whose relative paths belong
+    /// to that worktree.
+    origin: Option<PathBuf>,
+}
+
+impl RemovedSources<'_> {
+    /// Notes whether the record is one the prior proof already holds unchanged.
+    fn enter_record(&mut self, record: &Path, bytes: &[u8]) {
+        let digest = digest_bytes(bytes);
+        self.origin = self
+            .prior
+            .filter(|prior| !prior.source_worktree.exists())
+            .filter(|prior| prior_source(prior, record, Some(&digest)).is_some())
+            .map(|prior| prior.source_worktree.clone());
+    }
+
+    /// Resolves a recorded path against the worktree that wrote it.
+    fn locate(&self, root: &Path, recorded: &str) -> PathBuf {
+        match &self.origin {
+            Some(origin) if Path::new(recorded).is_relative() => origin.join(recorded),
+            _ => root.join(recorded),
+        }
+    }
+
+    /// Returns whether the path belongs to the removed worktree. Such a path that the prior
+    /// proof does not hold with the recorded digest refuses.
+    fn refer(&mut self, path: &Path, expected: Option<&str>) -> Result<bool, CaptureError> {
+        let Some(prior) = self.prior.filter(|prior| removed_source_path(prior, path)) else {
+            return Ok(false);
+        };
+        let source = prior_source(prior, path, expected).ok_or_else(|| {
+            archive_error(format!(
+                "removed source is not in the prior proof: {}",
+                path.display()
+            ))
+        })?;
+        self.referenced.insert(
+            (
+                source.path.clone(),
+                source.class.label(),
+                source.original_sha256.clone(),
+            ),
+            source.clone(),
+        );
+        Ok(true)
+    }
+}
+/// Returns the current files in scope and, for schema 2, every recorded earlier version. Schema 1
+/// keeps the original rule that each recorded digest matches the current file.
 fn archive_source_files(
     common: &Path,
     root: &Path,
     run: &str,
     scope: &str,
     selected: &BTreeSet<String>,
-) -> Result<BTreeSet<PathBuf>, CaptureError> {
+    schema: u32,
+    prior: Option<&ArchiveProof>,
+) -> Result<CollectedSources, CaptureError> {
     let mut files = archive_primary_files(common, root, run, scope, selected)?;
+    let mut historical = HistoricalSources::new();
+    let mut missing = BTreeSet::new();
+    let mut removed = RemovedSources {
+        prior,
+        referenced: BTreeMap::new(),
+        origin: None,
+    };
+    let git_base = match EvidenceStore::open(common)?.read(run, "run") {
+        Ok(record) => record.content["git_base"]
+            .as_str()
+            .filter(|base| *base != "unknown")
+            .map(str::to_owned),
+        Err(pipeline::usage::StoreError::NotFound(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
     let mut inspected = BTreeSet::new();
     loop {
         let pending: Vec<_> = files.difference(&inspected).cloned().collect();
@@ -2962,8 +3770,12 @@ fn archive_source_files(
             let store_manifest = path.to_string_lossy().ends_with(".manifest.json")
                 && (path.starts_with(common.join("gal/evidence/v1"))
                     || path.starts_with(common.join("gal/usage/v1")));
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| linked_metadata(&metadata)) {
+                continue;
+            }
             if let Ok(bytes) = fs::read(&path) {
                 if let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) {
+                    removed.enter_record(&path, &bytes);
                     if store_manifest {
                         let id = value["record_id"]
                             .as_str()
@@ -2980,9 +3792,44 @@ fn archive_source_files(
                     if let Some(cleaned) = cleaned_host_artifacts(&path, &bytes, root, run, scope)?
                     {
                         let state = std::mem::take(&mut value["state"]);
-                        registered_archive_paths(&state, root, &mut files, Some(&cleaned))?;
+                        registered_archive_paths(
+                            &state,
+                            root,
+                            &mut files,
+                            &mut historical,
+                            &mut removed,
+                            Some(&cleaned),
+                        )?;
                     }
-                    registered_archive_paths(&value, root, &mut files, None)?;
+                    if schema >= ARCHIVE_SCHEMA
+                        && store_manifest_record(common, &path)
+                        && matches!(
+                            value["source_kind"].as_str(),
+                            Some("run" | "criterion-manifest")
+                        )
+                    {
+                        recorded_source_versions(
+                            &value["content"],
+                            root,
+                            git_base.as_deref(),
+                            &mut files,
+                            &mut historical,
+                            &mut missing,
+                            &mut removed,
+                        )?;
+                        // The recorded version is verified above, not against the current file.
+                        if let Some(content) = value["content"].as_object_mut() {
+                            content.remove("source_sha256");
+                        }
+                    }
+                    registered_archive_paths(
+                        &value,
+                        root,
+                        &mut files,
+                        &mut historical,
+                        &mut removed,
+                        None,
+                    )?;
                 } else if store_manifest {
                     return Err(archive_error("malformed source manifest"));
                 }
@@ -2995,7 +3842,25 @@ fn archive_source_files(
     {
         return Err(archive_error("archive proof cannot include itself"));
     }
-    Ok(files)
+    if !missing.is_empty() {
+        return Err(archive_error(format!(
+            "missing historical source versions: {}",
+            missing.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    if schema < ARCHIVE_SCHEMA {
+        historical.clear();
+    }
+    Ok(CollectedSources {
+        files,
+        historical,
+        referenced: removed.referenced.into_values().collect(),
+    })
+}
+
+fn store_manifest_record(common: &Path, path: &Path) -> bool {
+    path.starts_with(common.join("gal/evidence/v1"))
+        && path.to_string_lossy().ends_with(".record.json")
 }
 
 fn archive_redact(text: &str) -> String {
@@ -3098,58 +3963,100 @@ fn redact_archive_value(value: &mut Value) {
     }
 }
 
-fn read_archive_sources(files: &BTreeSet<PathBuf>) -> Result<Vec<ArchivedSource>, CaptureError> {
-    files
-        .iter()
-        .map(|path| {
-            check_archive_path(path)?;
-            match fs::read(path) {
-                Ok(bytes) => {
-                    let text = String::from_utf8(bytes.clone()).map_err(|_| {
-                        archive_error(format!("non-text archive source: {}", path.display()))
-                    })?;
-                    let content = if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
-                        redact_archive_value(&mut value);
-                        String::from_utf8(archive_json(&value)?)
-                            .map_err(|error| archive_error(error.to_string()))?
-                    } else {
-                        archive_redact(&text)
-                    };
-                    Ok(ArchivedSource {
-                        path: path.clone(),
-                        original_sha256: Some(digest_bytes(&bytes)),
-                        original_length: bytes.len(),
-                        archived_sha256: Some(digest_bytes(content.as_bytes())),
-                        content: Some(content),
-                    })
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ArchivedSource {
-                    path: path.clone(),
-                    original_sha256: None,
-                    original_length: 0,
-                    content: None,
-                    archived_sha256: None,
-                }),
-                Err(error) => Err(error.into()),
+fn archived_source(
+    class: SourceClass,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<ArchivedSource, CaptureError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| archive_error(format!("non-text archive source: {}", path.display())))?;
+    let content = if let Ok(mut value) = serde_json::from_str::<Value>(text) {
+        redact_archive_value(&mut value);
+        String::from_utf8(archive_json(&value)?)
+            .map_err(|error| archive_error(error.to_string()))?
+    } else {
+        archive_redact(text)
+    };
+    Ok(ArchivedSource {
+        class,
+        path: path.to_path_buf(),
+        original_sha256: Some(digest_bytes(bytes)),
+        original_length: bytes.len(),
+        archived_sha256: Some(digest_bytes(content.as_bytes())),
+        content: Some(content),
+    })
+}
+
+fn read_archive_sources(collected: &CollectedSources) -> Result<Vec<ArchivedSource>, CaptureError> {
+    let CollectedSources {
+        files,
+        historical,
+        referenced,
+    } = collected;
+    let live = files.iter().map(|path| {
+        if fs::symlink_metadata(path).is_ok_and(|metadata| linked_metadata(&metadata)) {
+            if let Some(parent) = path.parent() {
+                check_archive_path(parent)?;
             }
+            return read_link_node(path)?.archived(path);
+        }
+        check_archive_path(path)?;
+        match fs::read(path) {
+            Ok(bytes) => archived_source(SourceClass::Live, path, &bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ArchivedSource {
+                class: SourceClass::Live,
+                path: path.clone(),
+                original_sha256: None,
+                original_length: 0,
+                content: None,
+                archived_sha256: None,
+            }),
+            Err(error) => Err(error.into()),
+        }
+    });
+    let earlier = historical
+        .iter()
+        .map(|((path, _), bytes)| archived_source(SourceClass::Historical, path, bytes));
+    live.chain(earlier)
+        .chain(referenced.iter().cloned().map(Ok))
+        .collect()
+}
+
+/// Source identities that must stay unchanged. Archived digests depend on the redaction of the
+/// archiving process, so a later re-read compares originals only.
+fn original_identities(sources: &[ArchivedSource]) -> Vec<(&str, &Path, Option<&str>, usize)> {
+    sources
+        .iter()
+        .map(|source| {
+            (
+                source.class.label(),
+                source.path.as_path(),
+                source.original_sha256.as_deref(),
+                source.original_length,
+            )
         })
         .collect()
 }
 
-fn source_set_digest(sources: &[ArchivedSource]) -> Result<String, CaptureError> {
+fn source_set_digest(schema: u32, sources: &[ArchivedSource]) -> Result<String, CaptureError> {
     let identities: Vec<_> = sources
         .iter()
         .map(|source| {
-            (
-                &source.path,
-                &source.original_sha256,
-                source.original_length,
-            )
+            if schema < ARCHIVE_SCHEMA {
+                json!([source.path, source.original_sha256, source.original_length])
+            } else {
+                json!([
+                    source.class.label(),
+                    source.path,
+                    source.original_sha256,
+                    source.original_length,
+                    source.archived_sha256
+                ])
+            }
         })
         .collect();
     Ok(digest_bytes(&archive_json(&json!(identities))?))
 }
-
 fn close_evidence_entry(common: &Path, entry: &str) -> Result<PathBuf, CaptureError> {
     correction_store_id(&json!(entry))?;
     let directory = common.join("gal/evidence/v1").join(entry);
@@ -3220,7 +4127,7 @@ fn read_archive_proof(common: &Path, id: &str) -> Result<ArchiveProof, CaptureEr
     let proof = ArchiveProof::from_value(
         serde_json::from_slice(&bytes).map_err(|error| archive_error(error.to_string()))?,
     )?;
-    if proof.schema_version != 1 || source_set_digest(&proof.archive_set)? != proof.source_set_id {
+    if source_set_digest(proof.schema_version, &proof.archive_set)? != proof.source_set_id {
         return Err(archive_error("archive manifest mismatch"));
     }
     for source in &proof.archive_set {
@@ -3234,6 +4141,133 @@ fn read_archive_proof(common: &Path, id: &str) -> Result<ArchiveProof, CaptureEr
         }
     }
     Ok(proof)
+}
+
+/// The one validation of a worktree archive proof that a main closeout builds on. Archive,
+/// verify, and cleanup apply the same rules.
+fn validated_prior_proof(
+    common: &Path,
+    root: &Path,
+    run: &str,
+    scope: &str,
+    id: &str,
+) -> Result<ArchiveProof, CaptureError> {
+    let prior = read_archive_proof(common, id)?;
+    if prior.boundary != "worktree-remove" || prior.run_id != run || prior.scope != scope {
+        return Err(archive_error(
+            "prior proof boundary, run, or scope mismatch",
+        ));
+    }
+    if prior.source_worktree == root {
+        return Err(archive_error(
+            "prior proof was not taken from a separate source worktree",
+        ));
+    }
+    let revoked = archive_root(common)
+        .join("revoked")
+        .join(format!("{id}.json"));
+    check_archive_path(&revoked)?;
+    if revoked.exists() {
+        return Err(archive_error("prior proof revoked"));
+    }
+    let verified = archive_root(common)
+        .join("verified")
+        .join(format!("{id}.json"));
+    check_archive_path(&verified)?;
+    if !verified.is_file() {
+        return Err(archive_error("prior proof has not been verified"));
+    }
+    let verified: Value = serde_json::from_slice(&fs::read(verified)?)
+        .map_err(|error| archive_error(error.to_string()))?;
+    if verified != verified_record(id, &prior) {
+        return Err(archive_error("prior proof verification does not match"));
+    }
+    if prior.closure_markers.is_empty() {
+        return Err(archive_error("prior proof records no closure"));
+    }
+    for (path, digest) in &prior.closure_markers {
+        if !path.starts_with(common) {
+            return Err(archive_error(
+                "prior proof belongs to another Git common directory",
+            ));
+        }
+        check_archive_path(path)?;
+        if digest_bytes(&fs::read(path)?) != *digest {
+            return Err(archive_error("prior proof closure changed"));
+        }
+    }
+    Ok(prior)
+}
+
+/// The record a successful verification of a proof writes.
+fn verified_record(id: &str, proof: &ArchiveProof) -> Value {
+    json!({"archive_proof_id":id,"source_set_id":proof.source_set_id,
+        "terminal_operation_id":proof.terminal_operation_id,"status":"verified",
+        "boundary":proof.boundary,"run_id":proof.run_id,"source_worktree":proof.source_worktree})
+}
+
+/// Binds an archive of `root` to its run. A bound run keeps the local association. A root
+/// without any association needs a valid worktree proof of the same run and scope.
+fn closeout_prior_proof(
+    common: &Path,
+    root: &Path,
+    run: &str,
+    scope: &str,
+    prior: Option<&str>,
+) -> Result<Option<ArchiveProof>, CaptureError> {
+    let receipt = root
+        .join(".dev/pipeline")
+        .join(scope)
+        .join("preflight.receipt.md");
+    let association = resolve_run(common, &receipt);
+    let prior = prior
+        .map(|id| validated_prior_proof(common, root, run, scope, id))
+        .transpose()?;
+    match association {
+        RunAssociation::Bound(bound) if bound == run => Ok(prior),
+        RunAssociation::None if prior.is_some() => Ok(prior),
+        _ => Err(archive_error("run association mismatch or unknown")),
+    }
+}
+
+/// Refuses cleanup without an archive proof when the common store shows that this scope was
+/// archived, or when that cannot be read.
+pub(crate) fn refuse_proofless_cleanup(common: &Path, scope: &str) -> Result<(), CaptureError> {
+    let archive = archive_root(&common.canonicalize()?);
+    for (directory, proofs) in [("proofs", true), ("closures", false)] {
+        let directory = archive.join(directory);
+        check_archive_path(&directory)?;
+        let files = match fs::read_dir(directory) {
+            Ok(files) => files,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for file in files {
+            let path = file?.path();
+            check_archive_path(&path)?;
+            let (found, boundary) = if proofs {
+                let id = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .ok_or_else(|| archive_error("unreadable archive store"))?;
+                let proof = read_archive_proof(common, id)?;
+                (proof.scope, Some(proof.boundary))
+            } else {
+                let value: Value = serde_json::from_slice(&fs::read(&path)?)
+                    .map_err(|error| archive_error(error.to_string()))?;
+                let found = value["scope"]
+                    .as_str()
+                    .ok_or_else(|| archive_error("unreadable archive store"))?;
+                (found.to_owned(), None)
+            };
+            if found == scope && boundary.is_none_or(|boundary| boundary == "worktree-remove") {
+                return Err(archive_error(
+                    "this scope has an archive, so cleanup requires an archive proof",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn archive_sources(request: &ArchiveRequest) -> Result<Value, CaptureError> {
@@ -3257,30 +4291,17 @@ pub(crate) fn archive_sources(request: &ArchiveRequest) -> Result<Value, Capture
             "archive target filename does not match its scope",
         ));
     }
-    let receipt = root
-        .join(".dev/pipeline")
-        .join(&scope)
-        .join("preflight.receipt.md");
     let _lock = archive_operation_lock(&common)?;
-    if resolve_run(&common, &receipt) != RunAssociation::Bound(request.run.clone()) {
-        return Err(archive_error("run association mismatch or unknown"));
+    if request.prior_proof.is_some() && request.boundary != "pipeline-clean" {
+        return Err(archive_error("prior proof boundary mismatch"));
     }
-    if let Some(id) = &request.prior_proof {
-        let prior = read_archive_proof(&common, id)?;
-        if request.boundary != "pipeline-clean"
-            || prior.run_id != request.run
-            || prior.boundary != "worktree-remove"
-        {
-            return Err(archive_error("prior proof boundary or run mismatch"));
-        }
-        let verified = archive_root(&common)
-            .join("verified")
-            .join(format!("{id}.json"));
-        check_archive_path(&verified)?;
-        if !verified.is_file() {
-            return Err(archive_error("prior proof has not been verified"));
-        }
-    }
+    let prior = closeout_prior_proof(
+        &common,
+        &root,
+        &request.run,
+        &scope,
+        request.prior_proof.as_deref(),
+    )?;
     let selected = archive_evidence_entries(&common, &root, &request.run, &scope)?;
     archive_writers_stopped(&common, &selected, &root, &scope)?;
     drop(archive_writer_lock(
@@ -3301,10 +4322,11 @@ pub(crate) fn archive_sources(request: &ArchiveRequest) -> Result<Value, Capture
         "{}.json",
         digest_bytes(&archive_json(&json!([root, request.run, scope]))?)
     ));
+    let boundary = closure_boundary_to_record(&common, &closure, &request.boundary)?;
     archive_replace(
         &closure,
         &archive_json(
-            &json!({"source_worktree":root,"run_id":request.run,"scope":scope,"generation":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().to_string()}),
+            &json!({"source_worktree":root,"run_id":request.run,"scope":scope,"boundary":boundary,"generation":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().to_string()}),
         )?,
     )?;
     markers.insert(closure);
@@ -3312,9 +4334,18 @@ pub(crate) fn archive_sources(request: &ArchiveRequest) -> Result<Value, Capture
         .into_iter()
         .map(|path| Ok((path.clone(), digest_bytes(&fs::read(path)?))))
         .collect::<Result<BTreeMap<_, _>, CaptureError>>()?;
-    let files = archive_source_files(&common, &root, &request.run, &scope, &selected)?;
-    let sources = read_archive_sources(&files)?;
-    let source_set_id = source_set_digest(&sources)?;
+    let collected = archive_source_files(
+        &common,
+        &root,
+        &request.run,
+        &scope,
+        &selected,
+        ARCHIVE_SCHEMA,
+        prior.as_ref(),
+    )?;
+    let sources = read_archive_sources(&collected)?;
+    let source_set_id = source_set_digest(ARCHIVE_SCHEMA, &sources)?;
+    let files = collected.files;
     let to_delete_set = files
         .iter()
         .filter(|path| match request.boundary.as_str() {
@@ -3341,7 +4372,7 @@ pub(crate) fn archive_sources(request: &ArchiveRequest) -> Result<Value, Capture
     if !git_version.status.success() {
         return Err(archive_error("Git version unavailable"));
     }
-    let proof = ArchiveProof { schema_version: 1, run_id: request.run.clone(), source_worktree: root.clone(), boundary: request.boundary.clone(), plan: target, scope, source_set_id: source_set_id.clone(), terminal_operation_id, prior_proof: request.prior_proof.clone(), redaction_rule_version: "archive-redaction-v1".into(), redaction_scope: "all source contents; credentials, authorization headers, known secret environment values; original SHA-256 retained".into(), closure_markers, archive_set: sources, to_delete_set, collector_versions: json!({"gal":env!("CARGO_PKG_VERSION"),"git":String::from_utf8_lossy(&git_version.stdout).trim()}) };
+    let proof = ArchiveProof { schema_version: ARCHIVE_SCHEMA, run_id: request.run.clone(), source_worktree: root.clone(), boundary: request.boundary.clone(), plan: target, scope, source_set_id: source_set_id.clone(), terminal_operation_id, prior_proof: request.prior_proof.clone(), redaction_rule_version: "archive-redaction-v1".into(), redaction_scope: "all source contents; credentials, authorization headers, known secret environment values; original SHA-256 retained".into(), closure_markers, archive_set: sources, to_delete_set, collector_versions: json!({"gal":env!("CARGO_PKG_VERSION"),"git":String::from_utf8_lossy(&git_version.stdout).trim()}) };
     let bytes = archive_json(&proof.to_value())?;
     let id = digest_bytes(&bytes);
     let path = archive_root(&common)
@@ -3349,15 +4380,16 @@ pub(crate) fn archive_sources(request: &ArchiveRequest) -> Result<Value, Capture
         .join(format!("{id}.json"));
     archive_write(&path, &bytes)?;
     read_archive_proof(&common, &id)?;
-    if source_set_digest(&read_archive_sources(&archive_source_files(
+    let reread = read_archive_sources(&archive_source_files(
         &common,
         &root,
         &request.run,
         &proof.scope,
         &selected,
-    )?)?)?
-        != source_set_id
-    {
+        ARCHIVE_SCHEMA,
+        prior.as_ref(),
+    )?)?;
+    if source_set_digest(ARCHIVE_SCHEMA, &reread)? != source_set_id {
         return Err(archive_error("source changed during archive"));
     }
     archive_write(
@@ -3413,13 +4445,13 @@ pub(crate) fn verify_archive(request: &ArchiveRequest) -> Result<Value, CaptureE
                 return Err(archive_error("source reopened: archive closure revoked"));
             }
         }
-        let receipt = root
-            .join(".dev/pipeline")
-            .join(&proof.scope)
-            .join("preflight.receipt.md");
-        if resolve_run(&common, &receipt) != RunAssociation::Bound(request.run.clone()) {
-            return Err(archive_error("run association changed"));
-        }
+        let prior = closeout_prior_proof(
+            &common,
+            &root,
+            &request.run,
+            &proof.scope,
+            proof.prior_proof.as_deref(),
+        )?;
         let selected = archive_evidence_entries(&common, &root, &request.run, &proof.scope)?;
         let mut writer_locks = Vec::new();
         writer_locks.push(archive_writer_lock(
@@ -3437,8 +4469,10 @@ pub(crate) fn verify_archive(request: &ArchiveRequest) -> Result<Value, CaptureE
             &request.run,
             &proof.scope,
             &selected,
+            proof.schema_version,
+            prior.as_ref(),
         )?)?;
-        if source_set_digest(&current)? != proof.source_set_id {
+        if original_identities(&current) != original_identities(&proof.archive_set) {
             return Err(archive_error("archive source set or digest changed"));
         }
         Ok(())
@@ -3452,7 +4486,7 @@ pub(crate) fn verify_archive(request: &ArchiveRequest) -> Result<Value, CaptureE
         )?;
         return Err(error);
     }
-    let output = json!({"archive_proof_id":id,"source_set_id":proof.source_set_id,"terminal_operation_id":proof.terminal_operation_id,"status":"verified","boundary":proof.boundary,"run_id":proof.run_id,"source_worktree":proof.source_worktree});
+    let output = verified_record(id, &proof);
     let path = archive_root(&common)
         .join("verified")
         .join(format!("{id}.json"));
@@ -3464,6 +4498,236 @@ pub(crate) fn verify_archive(request: &ArchiveRequest) -> Result<Value, CaptureE
 pub(crate) struct CleanupOutcome {
     pub operation_id: Option<String>,
     pub result: Result<&'static str, CaptureError>,
+}
+
+fn cleanup_git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn cleanup_revision(root: &Path, revision: &str) -> Option<String> {
+    let bytes = cleanup_git(
+        root,
+        &["rev-parse", "--verify", &format!("{revision}^{{commit}}")],
+    )?;
+    let value = std::str::from_utf8(&bytes).ok()?.trim();
+    (value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| value.to_owned())
+}
+
+fn cleanup_state_change_is_safe(
+    root: &Path,
+    before: &str,
+    after: &str,
+    scope: &str,
+    base: &str,
+) -> Option<()> {
+    use super::state_merge::{
+        enforce_recent_closeouts_invariants, parse_keyed_table, split_sections, SectionKind,
+    };
+    if before == after {
+        return Some(());
+    }
+    let before = split_sections(before).ok()?;
+    let after = split_sections(after).ok()?;
+    if before.len() != after.len() {
+        return None;
+    }
+    for (before, after) in before.iter().zip(&after) {
+        if before.kind != after.kind || before.heading != after.heading {
+            return None;
+        }
+        if before.body == after.body {
+            continue;
+        }
+        if !matches!(
+            before.kind,
+            SectionKind::ActivePlans | SectionKind::RecentCloseouts
+        ) {
+            return None;
+        }
+        let original = parse_keyed_table(before.kind, &before.body).ok()?;
+        let current = parse_keyed_table(after.kind, &after.body).ok()?;
+        if original.prefix != current.prefix || original.suffix != current.suffix {
+            return None;
+        }
+        let mut rows = original.rows.clone();
+        if before.kind == SectionKind::ActivePlans {
+            rows.retain(|row| {
+                ![
+                    format!("`.dev/plans/{scope}.md`"),
+                    format!("`.dev/plans/{scope}.prompt.md`"),
+                ]
+                .contains(&row.key)
+            });
+            if original.rows.len().checked_sub(rows.len()) != Some(1) {
+                return None;
+            }
+        } else {
+            let added = current.rows.first()?;
+            let name = added.cells[1].trim_matches('`');
+            if !(name == scope || name.ends_with(&format!("({scope})")))
+                || added.cells[3] != "ABSORBED"
+            {
+                return None;
+            }
+            let landing = added.cells[2].trim_matches('`');
+            if cleanup_revision(root, landing).as_deref() != Some(landing)
+                || cleanup_git(root, &["merge-base", "--is-ancestor", landing, base]).is_none()
+            {
+                return None;
+            }
+            rows.retain(|row| row.key != added.key);
+            rows.insert(0, added.clone());
+            rows = enforce_recent_closeouts_invariants(rows, 0).ok()?;
+        }
+        let rendered = format!(
+            "{}{}{}",
+            original.prefix,
+            rows.iter()
+                .map(|row| format!("| {} |\n", row.cells.join(" | ")))
+                .collect::<String>(),
+            original.suffix
+        );
+        if rendered != after.body {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn reconstruct_cleanup_range(
+    root: &Path,
+    proof: &ArchiveProof,
+    base: &str,
+    end: &str,
+) -> Option<Value> {
+    if cleanup_revision(root, base).as_deref() != Some(base)
+        || cleanup_revision(root, end).as_deref() != Some(end)
+    {
+        return None;
+    }
+    let parents = cleanup_git(root, &["rev-list", "--parents", "-n", "1", end])?;
+    let parents = std::str::from_utf8(&parents)
+        .ok()?
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    if parents != [end, base] {
+        return None;
+    }
+    let paths = [
+        format!(".dev/plans/{}.md", proof.scope),
+        format!(".dev/plans/{}.prompt.md", proof.scope),
+    ];
+    let raw = cleanup_git(
+        root,
+        &[
+            "diff",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "-M",
+            "-C",
+            base,
+            end,
+            "--",
+        ],
+    )?;
+    if !super::documentation_verification::raw_diff_is_safe(&raw, |path| {
+        paths.iter().any(|plan| plan == path) || path == ".dev/state.md"
+    }) {
+        return None;
+    }
+    for path in &paths {
+        let archived = proof.archive_set.iter().find(|source| {
+            source.class == SourceClass::Live && source.path == proof.source_worktree.join(path)
+        })?;
+        let bytes = cleanup_git(root, &["show", &format!("{base}:{path}")])?;
+        if archived.original_sha256.as_deref() != Some(&digest_bytes(&bytes))
+            || archived.original_length != bytes.len()
+            || !cleanup_git(root, &["ls-tree", "-z", end, "--", path])?.is_empty()
+        {
+            return None;
+        }
+    }
+    let before = cleanup_git(root, &["show", &format!("{base}:.dev/state.md")]);
+    let after = cleanup_git(root, &["show", &format!("{end}:.dev/state.md")]);
+    let state_sha256 = match (before, after) {
+        (None, None) => Value::Null,
+        (Some(before), Some(after)) => {
+            let before_text = std::str::from_utf8(&before).ok()?;
+            let after_text = std::str::from_utf8(&after).ok()?;
+            cleanup_state_change_is_safe(root, before_text, after_text, &proof.scope, base)?;
+            json!({"before":digest_bytes(&before),"after":digest_bytes(&after)})
+        }
+        _ => return None,
+    };
+    Some(
+        json!({"archive_source_set_id":proof.source_set_id,"plan_scope":proof.scope,
+        "plan_paths":paths,"base":base,"head":end,"state_sha256":state_sha256}),
+    )
+}
+
+fn cleanup_range_binding(root: &Path, proof: &ArchiveProof) -> Option<Value> {
+    if cleanup_git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])? != b"main\n" {
+        return None;
+    }
+    let end = cleanup_revision(root, "HEAD")?;
+    let base = cleanup_revision(root, "HEAD^")?;
+    reconstruct_cleanup_range(root, proof, &base, &end)
+}
+
+pub(crate) fn verified_cleanup_diff(root: &Path, base: &str, end: &str) -> bool {
+    let verify = || -> Option<()> {
+        let common = super::usage::git_common_dir_in(root).ok()?;
+        let directory = archive_root(&common).join("closeout");
+        check_archive_path(&directory).ok()?;
+        for entry in fs::read_dir(directory).ok()? {
+            let path = entry.ok()?.path();
+            check_archive_path(&path).ok()?;
+            let value: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            let binding = &value["verification_close_range"];
+            if value["status"] != "completed"
+                || value["cleanup_result"] != "removed"
+                || binding["base"] != base
+                || binding["head"] != end
+            {
+                continue;
+            }
+            let id = value["archive_proof_id"].as_str()?;
+            let proof = read_archive_proof(&common, id).ok()?;
+            if value["source_set_id"] != proof.source_set_id
+                || value["run_id"] != proof.run_id
+                || proof.boundary != "pipeline-clean"
+                || archive_root(&common)
+                    .join("revoked")
+                    .join(format!("{id}.json"))
+                    .exists()
+                || reconstruct_cleanup_range(root, &proof, base, end).as_ref() != Some(binding)
+            {
+                continue;
+            }
+            let operation = value["terminal_operation_id"].as_str()?;
+            let terminal_path = archive_root(&common)
+                .join("operations")
+                .join(format!("{operation}.json"));
+            check_archive_path(&terminal_path).ok()?;
+            let terminal: Value = serde_json::from_slice(&fs::read(terminal_path).ok()?).ok()?;
+            if terminal["source_kind"] == "operation-end"
+                && terminal["status"] == "completed"
+                && terminal["archive_proof_id"] == id
+                && terminal["verification_close_range"] == *binding
+            {
+                return Some(());
+            }
+        }
+        None
+    };
+    verify().is_some()
 }
 
 fn validate_cleanup_archive(
@@ -3498,11 +4762,7 @@ fn validate_cleanup_archive(
     check_archive_path(&verified)?;
     let verified: Value = serde_json::from_slice(&fs::read(verified)?)
         .map_err(|error| archive_error(error.to_string()))?;
-    if verified
-        != json!({"archive_proof_id":id,"source_set_id":proof.source_set_id,
-        "terminal_operation_id":proof.terminal_operation_id,"status":"verified",
-        "boundary":proof.boundary,"run_id":proof.run_id,"source_worktree":proof.source_worktree})
-    {
+    if verified != verified_record(id, proof) {
         return Err(archive_error("main archive has no matching verification"));
     }
     for (path, digest) in &proof.closure_markers {
@@ -3511,13 +4771,7 @@ fn validate_cleanup_archive(
             return Err(archive_error("source reopened: archive closure revoked"));
         }
     }
-    let receipt = root
-        .join(".dev/pipeline")
-        .join(scope)
-        .join("preflight.receipt.md");
-    if resolve_run(common, &receipt) != RunAssociation::Bound(run.to_owned()) {
-        return Err(archive_error("run association changed or unknown"));
-    }
+    let prior = closeout_prior_proof(common, root, run, scope, proof.prior_proof.as_deref())?;
     let selected = archive_evidence_entries(common, root, run, scope)?;
     let mut writer_locks = vec![archive_writer_lock(&common.join("gal/usage/v1").join(run))?];
     for entry in &selected {
@@ -3542,10 +4796,11 @@ fn validate_cleanup_archive(
         return Err(archive_error("unarchived files in cleanup source set"));
     }
     if !plans.contains(&proof.plan)
-        || !proof
-            .archive_set
-            .iter()
-            .any(|source| source.path == proof.plan && source.content.is_some())
+        || !proof.archive_set.iter().any(|source| {
+            source.class == SourceClass::Live
+                && source.path == proof.plan
+                && source.content.is_some()
+        })
         || proof.to_delete_set
             != expected
                 .iter()
@@ -3557,7 +4812,35 @@ fn validate_cleanup_archive(
             "deleted plan or cleanup set is not fully archived",
         ));
     }
-    for source in &proof.archive_set {
+    // Earlier versions are proven by the records that name them, which are live items here.
+    for source in proof
+        .archive_set
+        .iter()
+        .filter(|source| source.class != SourceClass::Historical)
+    {
+        if source.class == SourceClass::Link {
+            // The node is compared by its descriptor. Its target is never read.
+            if let Some(parent) = source.path.parent() {
+                check_archive_path(parent)?;
+            }
+            let node = read_link_node(&source.path)?;
+            if source.original_sha256.as_deref() != Some(&node.original_digest())
+                || source.original_length != node.target_bytes().len()
+            {
+                return Err(archive_error("archive source set or digest changed"));
+            }
+            continue;
+        }
+        // A path of the removed source worktree is proven by the validated prior proof.
+        if let Some(prior) = prior
+            .as_ref()
+            .filter(|prior| removed_source_path(prior, &source.path))
+        {
+            if !prior.archive_set.iter().any(|earlier| earlier == source) {
+                return Err(archive_error("archive source differs from the prior proof"));
+            }
+            continue;
+        }
         check_archive_path(&source.path)?;
         let bytes = match fs::read(&source.path) {
             Ok(bytes) => Some(bytes),
@@ -3663,6 +4946,12 @@ where
                         return Err(error);
                     }
                 };
+                if let Some(binding) = cleanup_range_binding(&root, &proof) {
+                    record["verification_close_range"] = binding.clone();
+                    if let Some((_, value)) = closeout.as_mut() {
+                        value["verification_close_range"] = binding;
+                    }
+                }
                 cleanup().map_err(archive_error)
             })();
             record["source_kind"] = json!("operation-end");
@@ -3757,9 +5046,1008 @@ pub(crate) fn end(
     Ok(())
 }
 
+/// Runs one gate for a target closed by a main archive and for an open one, with a receipt path
+/// that names neither, and reports for which target the gate result was captured.
+#[cfg(test)]
+pub(crate) fn probe_gate_scope(closed: &str, mut run: impl FnMut(&str, &str)) -> [bool; 2] {
+    let _guard = crate::commands::ENV_GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(temp.path())
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    let closures = archive_root(&root.join(".git")).join("closures");
+    fs::create_dir_all(&closures).unwrap();
+    fs::write(
+        closures.join("closed.json"),
+        json!({"source_worktree":root,"scope":closed,"boundary":"pipeline-clean"}).to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".dev/plans")).unwrap();
+    for scope in ["closed", "open"] {
+        for name in [format!("{scope}.md"), format!("{scope}.prompt.md")] {
+            fs::write(root.join(".dev/plans").join(name), "# Plan\n").unwrap();
+        }
+    }
+    // A gate that judges changes needs a committed baseline.
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let original = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&root).unwrap();
+    for scope in ["closed", "open"] {
+        run(
+            scope,
+            &format!(".dev/pipeline/elsewhere/{scope}.receipt.md"),
+        );
+    }
+    std::env::set_current_dir(original).unwrap();
+    let store = EvidenceStore::open(&root.join(".git")).unwrap();
+    let mut captured = [false, false];
+    for directory in fs::read_dir(root.join(".git/gal/evidence/v1"))
+        .into_iter()
+        .flatten()
+    {
+        let entry = directory.unwrap().file_name().into_string().unwrap();
+        if !entry.starts_with("entry-") {
+            continue;
+        }
+        for record in entries(&store, &entry).unwrap() {
+            if record.source_kind != "gate-result" {
+                continue;
+            }
+            let receipt = record.content["receipt_path"].as_str().unwrap();
+            for (index, scope) in ["closed", "open"].into_iter().enumerate() {
+                captured[index] |= receipt.ends_with(&format!("{scope}.receipt.md"));
+            }
+        }
+    }
+    captured
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prior_proof_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let common = root.join(".git");
+        let archive = archive_root(&common);
+        for directory in ["proofs", "verified", "revoked", "closures"] {
+            fs::create_dir_all(archive.join(directory)).unwrap();
+        }
+        let source = root.join("removed-worktree");
+        let held = source.join("held.md");
+        let marker = archive.join("closures/prior.json");
+        fs::write(&marker, "closure").unwrap();
+        let publish = |change: &dyn Fn(&mut ArchiveProof)| {
+            let mut proof = ArchiveProof {
+                schema_version: ARCHIVE_SCHEMA,
+                run_id: "run".into(),
+                source_worktree: source.clone(),
+                boundary: "worktree-remove".into(),
+                plan: source.join("plan.md"),
+                scope: "plan".into(),
+                source_set_id: String::new(),
+                terminal_operation_id: "archive-operation".into(),
+                prior_proof: None,
+                redaction_rule_version: "archive-redaction-v1".into(),
+                redaction_scope: "all".into(),
+                closure_markers: BTreeMap::from([(marker.clone(), digest_bytes(b"closure"))]),
+                archive_set: vec![archived_source(SourceClass::Live, &held, b"held\n").unwrap()],
+                to_delete_set: BTreeSet::new(),
+                collector_versions: json!({}),
+            };
+            change(&mut proof);
+            proof.source_set_id = source_set_digest(ARCHIVE_SCHEMA, &proof.archive_set).unwrap();
+            let bytes = archive_json(&proof.to_value()).unwrap();
+            let id = digest_bytes(&bytes);
+            fs::write(archive.join("proofs").join(format!("{id}.json")), bytes).unwrap();
+            let verified = archive_json(&verified_record(&id, &proof)).unwrap();
+            fs::write(
+                archive.join("verified").join(format!("{id}.json")),
+                verified,
+            )
+            .unwrap();
+            id
+        };
+        let validate = |id: &str| validated_prior_proof(&common, &root, "run", "plan", id);
+        let good = publish(&|_| {});
+        assert!(validate(&good).is_ok());
+        let wrong: [&dyn Fn(&mut ArchiveProof); 7] = [
+            &|proof| proof.run_id = "other".into(),
+            &|proof| proof.scope = "other".into(),
+            &|proof| proof.boundary = "pipeline-clean".into(),
+            &|proof| proof.source_worktree = root.clone(),
+            &|proof| proof.closure_markers.clear(),
+            &|proof| {
+                proof.closure_markers =
+                    BTreeMap::from([(root.join("outside"), digest_bytes(b"closure"))])
+            },
+            &|proof| {
+                proof.closure_markers = BTreeMap::from([(marker.clone(), digest_bytes(b"earlier"))])
+            },
+        ];
+        for (index, change) in wrong.into_iter().enumerate() {
+            assert!(validate(&publish(change)).is_err(), "{index}");
+        }
+        let record = format!("{good}.json");
+        let verified = archive.join("verified").join(&record);
+        let saved = fs::read(&verified).unwrap();
+        fs::write(&verified, "{}").unwrap();
+        assert!(validate(&good).is_err());
+        fs::remove_file(&verified).unwrap();
+        assert!(validate(&good).is_err());
+        fs::write(&verified, saved).unwrap();
+        fs::write(archive.join("revoked").join(&record), "{}").unwrap();
+        assert!(validate(&good).is_err());
+        fs::remove_file(archive.join("revoked").join(&record)).unwrap();
+
+        // Without a local association only a valid prior proof binds the run.
+        let bind = |prior: Option<&str>| {
+            closeout_prior_proof(&common, &root, "run", "plan", prior).map(|_| ())
+        };
+        assert!(bind(None).is_err());
+        assert!(bind(Some(&good)).is_ok());
+        let receipt = root.join(".dev/pipeline/plan/preflight.receipt.md");
+        fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        fs::write(&receipt, "run_id: other\n").unwrap();
+        assert!(bind(Some(&good)).is_err());
+
+        // A removed path is taken only from the prior proof and only with a held digest.
+        let prior = validate(&good).unwrap();
+        let mut removed = RemovedSources {
+            prior: Some(&prior),
+            referenced: BTreeMap::new(),
+            origin: None,
+        };
+        assert!(removed
+            .refer(&held, Some(&digest_bytes(b"held\n")))
+            .unwrap());
+        assert!(removed.refer(&held, None).unwrap());
+        assert_eq!(removed.referenced.len(), 1);
+        assert!(removed.refer(&held, Some(&digest_bytes(b"other"))).is_err());
+        assert!(removed.refer(&source.join("unknown.md"), None).is_err());
+        assert!(!removed.refer(&root.join("held.md"), None).unwrap());
+        // Relative paths of a record the prior proof holds belong to the removed worktree.
+        removed.enter_record(&root.join("record.json"), b"held\n");
+        assert_eq!(removed.locate(&root, "held.md"), root.join("held.md"));
+        removed.enter_record(&held, b"held\n");
+        assert_eq!(removed.locate(&root, "held.md"), held);
+        assert_eq!(
+            removed.locate(&root, root.join("held.md").to_str().unwrap()),
+            root.join("held.md")
+        );
+        fs::create_dir_all(&source).unwrap();
+        assert!(!removed.refer(&held, None).unwrap());
+
+        fs::write(archive.join("proofs").join(&record), "{}").unwrap();
+        assert!(validate(&good).is_err());
+    }
+    #[test]
+    fn finalize_writer_requires_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let common = root.join(".git");
+        let operation = begin(
+            &common,
+            BeginInput {
+                phase: "finalize".into(),
+                invocation_id: "finalize-run".into(),
+                run_id: Some("finalize-run".into()),
+                worktree: root.clone(),
+                host: "claude".into(),
+                host_session: None,
+                owner_pid: None,
+                plan_scope: None,
+            },
+        )
+        .unwrap()
+        .operation_id;
+        let selected =
+            archive_evidence_entries(&common, &root, "finalize-run", "finalize").unwrap();
+        let stopped = || archive_writers_stopped(&common, &selected, &root, "finalize");
+        assert!(stopped()
+            .unwrap_err()
+            .to_string()
+            .contains(&format!("active writer: {operation}")));
+        end(&common, &operation, "completed", None, None).unwrap();
+        stopped().unwrap();
+    }
+    #[test]
+    fn gate_scope_uses_resolved_target() {
+        let mut written = Vec::new();
+        let captured = probe_gate_scope("closed", |scope, receipt| {
+            let result: Result<(), std::io::Error> = write_gate_receipt(
+                "gate",
+                "mode",
+                Path::new(receipt),
+                "body",
+                Some(scope),
+                || Ok(()),
+            );
+            written.push(result.is_ok());
+        });
+        assert_eq!(captured, [false, true]);
+        assert_eq!(written, [true, true]);
+    }
+    #[test]
+    fn capture_target_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let common = root.join(".git");
+        let closures = archive_root(&common).join("closures");
+        fs::create_dir_all(&closures).unwrap();
+        fs::write(
+            closures.join("closed.json"),
+            json!({"source_worktree":root,"scope":"closed","boundary":"pipeline-clean"})
+                .to_string(),
+        )
+        .unwrap();
+        let open = |scope: Option<&str>| {
+            begin(
+                &common,
+                BeginInput {
+                    phase: "gate".into(),
+                    invocation_id: format!("{scope:?}"),
+                    run_id: None,
+                    worktree: root.clone(),
+                    host: "gal".into(),
+                    host_session: None,
+                    owner_pid: None,
+                    plan_scope: scope.map(str::to_owned),
+                },
+            )
+        };
+        assert!(open(Some("closed")).is_err());
+        assert!(open(Some("open")).is_ok());
+        assert!(open(None).is_ok());
+
+        let plans = root.join(".dev/plans");
+        fs::create_dir_all(&plans).unwrap();
+        for scope in ["closed", "open"] {
+            fs::write(plans.join(format!("{scope}.prompt.md")), "# Plan\n").unwrap();
+        }
+        for (scope, observed) in [("closed", false), ("open", true), ("missing", false)] {
+            let prompt = PathBuf::from(format!(".dev/plans/{scope}.prompt.md"));
+            let observation = PipelineObservation::start(&root, &prompt, json!({}));
+            assert_eq!(
+                root.join(".dev/pipeline").join(scope).exists(),
+                observed,
+                "{scope}"
+            );
+            if scope != "missing" {
+                assert_eq!(observation.is_some(), observed, "{scope}");
+            }
+        }
+    }
+    #[test]
+    fn pipeline_terminal_decisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let common = root.join(".git");
+        let receipt = root.join(".dev/pipeline/terminal/preflight.receipt.md");
+        let open = |invocation: &str| {
+            begin(
+                &common,
+                BeginInput {
+                    phase: "pipeline".into(),
+                    plan_scope: None,
+                    invocation_id: invocation.into(),
+                    run_id: Some("terminal-run".into()),
+                    worktree: root.clone(),
+                    host: "gal".into(),
+                    host_session: None,
+                    owner_pid: None,
+                },
+            )
+            .unwrap()
+            .operation_id
+        };
+        let finish =
+            |stop| end_pipeline_operation(&common, &receipt, "terminal-run", stop).unwrap();
+        assert_eq!(finish(None), None);
+
+        let first = open("first");
+        assert_eq!(
+            open("checkpoint"),
+            first,
+            "an unfinished operation is reused"
+        );
+        assert_eq!(finish(Some("retry-ceiling")), Some(first.clone()));
+        assert_eq!(finish(Some("retry-ceiling")), None);
+        end(&common, &first, "stopped", None, Some("retry-ceiling")).unwrap();
+        for (status, reason) in [("stopped", Some("design-defect")), ("completed", None)] {
+            assert!(end(&common, &first, status, None, reason)
+                .unwrap_err()
+                .to_string()
+                .contains("already ended with different content"));
+        }
+        assert!(end(&common, &first, "stopped", None, Some("unlisted")).is_err());
+
+        let second = open("resumed");
+        assert_ne!(second, first, "a terminal stop needs a new operation");
+        assert_eq!(finish(None), Some(second.clone()));
+        let record = EvidenceStore::open(&common)
+            .unwrap()
+            .read(&entry_id(&second).unwrap(), &format!("{second}-end"))
+            .unwrap();
+        assert_eq!(record.content["status"], "completed");
+        assert!(record.content["reason"].is_null());
+    }
+    /// Writes one host attempt of the scope and returns its manifest and shared snapshot.
+    fn host_attempt_files(
+        root: &Path,
+        attempt: &str,
+        task: &str,
+        phase: &str,
+        terminal: &str,
+        snapshot_bytes: &str,
+    ) -> (PathBuf, PathBuf) {
+        use dispatch::host_attempt_state::HostAttemptState;
+
+        let directory = root.join(".dev/pipeline/scope").join(task);
+        let attempts = directory.join("host-attempts");
+        fs::create_dir_all(&attempts).unwrap();
+        fs::create_dir_all(root.join(".dev/plans")).unwrap();
+        let prompt = root.join(".dev/plans/scope.prompt.md");
+        fs::write(&prompt, "# Plan\n").unwrap();
+        let snapshot = directory.join(format!("{task}-{phase}.prompt.bak"));
+        let spec = attempts.join(format!("{attempt}.spec.md"));
+        let log = attempts.join(format!("{attempt}.log.md"));
+        let manifest = attempts.join(format!("{attempt}.json"));
+        let state: HostAttemptState = serde_json::from_value(json!({
+            "attempt_id": attempt,
+            "worktree": root,
+            "prompt": prompt,
+            "task": task,
+            "phase": phase,
+            "profile": "legacy_interactive",
+            "run_id": "run",
+            "host": "codex",
+            "mode": "host-subagent",
+            "spec_path": spec,
+            "spec_sha256": digest_bytes(b"spec"),
+            "receipt_path": directory.join("receipt.md"),
+            "log_path": log,
+            "snapshot_path": snapshot,
+            "snapshot_sha256": digest_bytes(snapshot_bytes.as_bytes()),
+            "started_at": "2026-11-13T10:00:00.000Z",
+            "model": "test-model",
+        }))
+        .unwrap();
+        fs::write(&manifest, state.encode_immutable().unwrap()).unwrap();
+        fs::write(directory.join("receipt.md"), "receipt").unwrap();
+        fs::write(&spec, "spec").unwrap();
+        fs::write(&snapshot, snapshot_bytes).unwrap();
+        fs::write(
+            &log,
+            format!(
+                "GAL-DISPATCH-LOG v1\ntimestamp_start: {}\nattempt_id: {attempt}\nexecutor: host-subagent\nhost: codex\nphase: {phase}\ntask_id: {task}\nterminal_state: {terminal}\n---STDOUT---\n",
+                state.started_at
+            ),
+        )
+        .unwrap();
+        (manifest, snapshot)
+    }
+
+    fn collect_host_sources(root: &Path) -> Result<CollectedSources, CaptureError> {
+        archive_source_files(
+            &root.join(".git"),
+            root,
+            "run",
+            "scope",
+            &BTreeSet::new(),
+            ARCHIVE_SCHEMA,
+            None,
+        )
+    }
+
+    #[test]
+    fn finalize_review_host_attempt_archive_accepts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let review = "finalize-review";
+        let (abandoned, review_snapshot) =
+            host_attempt_files(&root, "host_1_1", review, review, "abandoned", "review");
+        let (first, _) =
+            host_attempt_files(&root, "host_1_2", "task-a", "test", "abandoned", "one");
+        let (second, shared) =
+            host_attempt_files(&root, "host_1_3", "task-a", "test", "completed", "two");
+        let (implement, _) = host_attempt_files(
+            &root,
+            "host_1_4",
+            "task-a",
+            "implement",
+            "completed",
+            "three",
+        );
+        let (audit, _) =
+            host_attempt_files(&root, "host_1_5", "task-a", "audit", "completed", "four");
+
+        let collected = collect_host_sources(&root).unwrap();
+
+        // The abandoned review attempt never wrote its receipt.
+        let unwritten = review_snapshot.with_file_name("receipt.md");
+        fs::remove_file(&unwritten).unwrap();
+
+        let collected_paths = collect_host_sources(&root).unwrap().files;
+        assert!(!collected_paths.contains(&unwritten));
+        for path in [
+            &abandoned,
+            &first,
+            &second,
+            &implement,
+            &audit,
+            &review_snapshot,
+            &shared,
+        ] {
+            assert!(collected.files.contains(path), "{path:?}");
+        }
+        assert!(collected.historical.is_empty());
+        let items = read_archive_sources(&collected).unwrap();
+        let archived: Vec<_> = items.iter().filter(|item| item.path == shared).collect();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].class, SourceClass::Live);
+        assert_eq!(archived[0].original_sha256, Some(digest_bytes(b"two")));
+        let manifest = items.iter().find(|item| item.path == first).unwrap();
+        assert!(manifest
+            .content
+            .as_ref()
+            .unwrap()
+            .contains(&digest_bytes(b"one")));
+    }
+
+    #[test]
+    fn finalize_review_host_attempt_archive_refuses() {
+        let review = "finalize-review";
+        for (case, expected) in [
+            ("review-task", "identity mismatch"),
+            ("review-phase", "identity mismatch"),
+            ("claim", "close claim"),
+            ("review-started", "not terminated"),
+            ("started-snapshot", "digest mismatch"),
+            ("spec", "digest mismatch"),
+            ("review-completed-receipt", "uncovered registered source"),
+            (
+                "review-abandoned-other-record",
+                "uncovered registered source",
+            ),
+            ("task-abandoned-receipt", "uncovered registered source"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            fs::create_dir_all(root.join(".git")).unwrap();
+            let (task, phase) = match case {
+                "review-task" => (review, "test"),
+                "review-phase" => ("task-a", review),
+                "started-snapshot" | "spec" | "task-abandoned-receipt" => ("task-a", "test"),
+                _ => (review, review),
+            };
+            let terminal = if case.contains("started") {
+                "started"
+            } else if case.contains("abandoned") {
+                "abandoned"
+            } else {
+                "completed"
+            };
+            let (manifest, snapshot) =
+                host_attempt_files(&root, "host_1_1", task, phase, terminal, "snapshot");
+            match case {
+                "claim" => fs::create_dir(manifest.with_extension("close-claim")).unwrap(),
+                "started-snapshot" => fs::write(snapshot, "later").unwrap(),
+                "spec" => {
+                    fs::write(manifest.with_extension("spec.md"), "changed").unwrap();
+                }
+                "review-completed-receipt" | "task-abandoned-receipt" => {
+                    fs::remove_file(snapshot.with_file_name("receipt.md")).unwrap();
+                }
+                // Another record naming the unwritten receipt still refuses.
+                "review-abandoned-other-record" => {
+                    let receipt = snapshot.with_file_name("receipt.md");
+                    fs::remove_file(&receipt).unwrap();
+                    fs::write(
+                        snapshot.with_file_name("other.json"),
+                        json!({"receipt_path":receipt}).to_string(),
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+            let error = collect_host_sources(&root).err().unwrap().to_string();
+            assert!(error.contains(expected), "{case}: {error}");
+        }
+    }
+
+    #[test]
+    fn link_descriptor_compatibility() {
+        use gal_foundation::platform::create_dir_link;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        // Link creation on Windows needs paths without the verbatim prefix.
+        let scope = temp.path().join("scope");
+        let task = scope.join("task");
+        let auxiliary = task.join("red-proof");
+        fs::create_dir_all(&auxiliary).unwrap();
+        fs::create_dir_all(temp.path().join("first")).unwrap();
+        fs::create_dir_all(temp.path().join("second")).unwrap();
+        let link = auxiliary.join("current");
+        create_dir_link(&temp.path().join("first"), &link).unwrap();
+
+        // Only a task whose recorded attempts all terminated may hold the node.
+        let log = task.join("attempt.log");
+        let refused = || check_auxiliary_link(&scope, &link).unwrap_err().to_string();
+        assert!(refused().contains("undeterminable"));
+        fs::write(&log, "GAL-DISPATCH-LOG v1\nterminal_state:  started\n").unwrap();
+        assert!(refused().contains("nonterminated"));
+        fs::write(
+            &log,
+            "GAL-DISPATCH-LOG v1\nterminal_state:  completed\n---STDOUT---\n",
+        )
+        .unwrap();
+        check_auxiliary_link(&scope, &link).unwrap();
+        fs::create_dir_all(task.join("host-attempts")).unwrap();
+        fs::write(task.join("host-attempts/host.json"), "{}").unwrap();
+        assert!(refused().contains("undeterminable"));
+        fs::remove_file(task.join("host-attempts/host.json")).unwrap();
+        for outside in [
+            auxiliary.clone(),
+            task.join("current"),
+            scope.join("current"),
+        ] {
+            assert!(
+                check_auxiliary_link(&scope, &outside).is_err(),
+                "{outside:?}"
+            );
+        }
+
+        let node = read_link_node(&link).unwrap();
+        assert!(LINK_KINDS.contains(&node.kind));
+        assert!(read_link_node(&auxiliary).is_err());
+        let item = node.archived(&link).unwrap();
+        assert_eq!(item.original_sha256, Some(node.original_digest()));
+        node.remove(&link).unwrap();
+        create_dir_link(&temp.path().join("second"), &link).unwrap();
+        assert_ne!(
+            read_link_node(&link).unwrap().original_digest(),
+            node.original_digest()
+        );
+
+        let proof = |schema_version, item| ArchiveProof {
+            schema_version,
+            run_id: "run".into(),
+            source_worktree: root.clone(),
+            boundary: "pipeline-clean".into(),
+            plan: root.join("plan.md"),
+            scope: "scope".into(),
+            source_set_id: String::new(),
+            terminal_operation_id: "archive-operation".into(),
+            prior_proof: None,
+            redaction_rule_version: "archive-redaction-v1".into(),
+            redaction_scope: "all".into(),
+            closure_markers: BTreeMap::new(),
+            archive_set: vec![item],
+            to_delete_set: BTreeSet::new(),
+            collector_versions: json!({}),
+        };
+        let plain = archived_source(SourceClass::Live, &root.join("plan.md"), b"plain\n").unwrap();
+        let old = proof(1, plain).to_value();
+        let reread = ArchiveProof::from_value(old.clone()).unwrap();
+        assert_eq!(reread.to_value(), old);
+        assert_eq!(
+            source_set_digest(1, &reread.archive_set).unwrap(),
+            digest_bytes(
+                &archive_json(&json!([[
+                    root.join("plan.md"),
+                    digest_bytes(b"plain\n"),
+                    6
+                ]]))
+                .unwrap()
+            )
+        );
+
+        let current = proof(ARCHIVE_SCHEMA, item).to_value();
+        let reread = ArchiveProof::from_value(current.clone()).unwrap();
+        assert_eq!(reread.to_value(), current);
+        let identity = source_set_digest(ARCHIVE_SCHEMA, &reread.archive_set).unwrap();
+        for field in ["original_sha256", "archived_sha256"] {
+            let mut tampered = current.clone();
+            tampered["archive_set"][0][field] = json!(digest_bytes(b"tampered"));
+            let tampered = ArchiveProof::from_value(tampered).unwrap();
+            assert_ne!(
+                source_set_digest(ARCHIVE_SCHEMA, &tampered.archive_set).unwrap(),
+                identity,
+                "{field}"
+            );
+        }
+        let refusals: [(&str, Value); 6] = [
+            ("class", json!("socket")),
+            ("extra", json!(true)),
+            ("content", Value::Null),
+            ("original_sha256", Value::Null),
+            (
+                "content",
+                json!(r#"{"link_kind":"mount","target":"x","lossy":false}"#),
+            ),
+            (
+                "content",
+                json!(r#"{"link_kind":"unix-symlink","target":"x","lossy":false,"data":1}"#),
+            ),
+        ];
+        for (field, value) in refusals {
+            let mut refused = current.clone();
+            refused["archive_set"][0][field] = value;
+            assert!(ArchiveProof::from_value(refused).is_err(), "{field}");
+        }
+        let mut older = current;
+        older["schema_version"] = json!(1);
+        assert!(ArchiveProof::from_value(older).is_err());
+    }
+    #[test]
+    fn historical_source_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "core.autocrlf=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        let plan = root.join("plan.md");
+        let commit = |text: &str| {
+            fs::write(&plan, text).unwrap();
+            git(&["add", "plan.md"]);
+            git(&["commit", "-q", "-m", text.trim()]);
+            git(&["rev-parse", "HEAD"])
+        };
+        commit("older\n");
+        let base = commit("base\n");
+        commit("middle\n");
+        commit("latest\n");
+        fs::write(&plan, "working\n").unwrap();
+
+        let collect = |content: Value, git_base: Option<&str>| {
+            let mut files = BTreeSet::new();
+            let mut historical = HistoricalSources::new();
+            let mut missing = BTreeSet::new();
+            recorded_source_versions(
+                &content,
+                &root,
+                git_base,
+                &mut files,
+                &mut historical,
+                &mut missing,
+                &mut RemovedSources {
+                    prior: None,
+                    referenced: BTreeMap::new(),
+                    origin: None,
+                },
+            )
+            .map(|()| (historical, missing))
+        };
+        let recorded =
+            |text: &str| json!({"source_path":plan,"source_sha256":digest_bytes(text.as_bytes())});
+        // Committed versions are rebuilt from the base tree and later commits only.
+        for text in ["base\n", "middle\n", "latest\n", "working\n"] {
+            let (historical, missing) = collect(recorded(text), Some(&base)).unwrap();
+            assert!(missing.is_empty(), "{text}");
+            assert_eq!(historical.values().next().unwrap(), text.as_bytes());
+        }
+        assert_eq!(
+            collect(recorded("older\n"), Some(&base)).unwrap().1.len(),
+            1
+        );
+        assert!(collect(recorded("older\n"), None).unwrap().1.is_empty());
+        let (_, missing) = collect(recorded("never\n"), None).unwrap();
+        assert!(missing
+            .iter()
+            .next()
+            .unwrap()
+            .contains(&digest_bytes(b"never\n")));
+
+        let mut snapshot = recorded("never\n");
+        snapshot["source_snapshot"] = json!("never\n");
+        assert!(collect(snapshot.clone(), None).unwrap().1.is_empty());
+        snapshot["source_snapshot"] = json!("tampered\n");
+        assert!(collect(snapshot, None)
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot mismatch"));
+        let mut bound = recorded("never\n");
+        bound["documentation_binding"] = json!({"source_snapshot":"never\n"});
+        assert!(collect(bound, None).unwrap().1.is_empty());
+
+        let live = archived_source(SourceClass::Live, &plan, b"working\n").unwrap();
+        let earlier = archived_source(SourceClass::Historical, &plan, b"base\n").unwrap();
+        let sources = [live, earlier];
+        let proof = |schema_version| ArchiveProof {
+            schema_version,
+            run_id: "run".into(),
+            source_worktree: root.clone(),
+            boundary: "pipeline-clean".into(),
+            plan: plan.clone(),
+            scope: "plan".into(),
+            source_set_id: String::new(),
+            terminal_operation_id: "archive-operation".into(),
+            prior_proof: None,
+            redaction_rule_version: "archive-redaction-v1".into(),
+            redaction_scope: "all".into(),
+            closure_markers: BTreeMap::new(),
+            archive_set: vec![archived_source(SourceClass::Live, &plan, b"working\n").unwrap()],
+            to_delete_set: BTreeSet::new(),
+            collector_versions: json!({}),
+        };
+        let first = &sources[0];
+        assert_eq!(
+            source_set_digest(1, &sources[..1]).unwrap(),
+            digest_bytes(
+                &archive_json(&json!([(
+                    &first.path,
+                    &first.original_sha256,
+                    first.original_length
+                )]))
+                .unwrap()
+            )
+        );
+        assert_ne!(
+            source_set_digest(1, &sources[..1]).unwrap(),
+            source_set_digest(ARCHIVE_SCHEMA, &sources[..1]).unwrap()
+        );
+        let mut relabelled =
+            vec![archived_source(SourceClass::Historical, &plan, b"working\n").unwrap()];
+        assert_ne!(
+            source_set_digest(ARCHIVE_SCHEMA, &relabelled).unwrap(),
+            source_set_digest(ARCHIVE_SCHEMA, &sources[..1]).unwrap()
+        );
+        relabelled[0].class = SourceClass::Live;
+        relabelled[0].archived_sha256 = None;
+        assert_ne!(
+            source_set_digest(ARCHIVE_SCHEMA, &relabelled).unwrap(),
+            source_set_digest(ARCHIVE_SCHEMA, &sources[..1]).unwrap()
+        );
+
+        let old = proof(1).to_value();
+        assert!(old["archive_set"][0].get("class").is_none());
+        assert_eq!(
+            ArchiveProof::from_value(old.clone()).unwrap().to_value(),
+            old
+        );
+        let current = proof(ARCHIVE_SCHEMA).to_value();
+        assert_eq!(current["archive_set"][0]["class"], "live");
+        assert_eq!(
+            ArchiveProof::from_value(current.clone())
+                .unwrap()
+                .to_value(),
+            current
+        );
+        let mut unknown_class = current.clone();
+        unknown_class["archive_set"][0]["class"] = json!("other");
+        let mut classless = current.clone();
+        classless["archive_set"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("class");
+        let mut old_with_class = old;
+        old_with_class["archive_set"][0]["class"] = json!("live");
+        let mut future = current;
+        future["schema_version"] = json!(ARCHIVE_SCHEMA + 1);
+        for refused in [unknown_class, classless, old_with_class, future] {
+            assert!(ArchiveProof::from_value(refused).is_err());
+        }
+    }
     use super::*;
+    use pipeline::report::{
+        freeze_inputs,
+        metrics::{correction_effectiveness, CorrectionEffectiveness},
+        FreezeError,
+    };
+
+    thread_local! {
+        static CORRECTION_CALCULATION: std::cell::RefCell<Option<(MetricInput, String, CorrectionScope)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn observe_correction_effectiveness(
+        input: &MetricInput,
+        population: &str,
+        scope: CorrectionScope,
+    ) -> Result<CorrectionEffectiveness, FreezeError> {
+        CORRECTION_CALCULATION.set(Some((input.clone(), population.into(), scope)));
+        correction_effectiveness(input, population, scope)
+    }
+
+    #[test]
+    fn correction_registration_passes_the_frozen_project_inputs_on_replay() {
+        for (reference, expected_ids, status) in [
+            ("legacy-event", vec!["root-attempt"], "known"),
+            ("late-alias", vec![], "unknown"),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let worktree = fixture.path().canonicalize().unwrap();
+            let common = worktree.join(".git");
+            fs::create_dir(&common).unwrap();
+            fs::create_dir_all(worktree.join(".dev")).unwrap();
+            let register = b"# Mistake Register\n";
+            fs::write(worktree.join(".dev/mistake-register.md"), register).unwrap();
+            let store = EvidenceStore::open(&common).unwrap();
+            let mut original = event(
+                "fixture-run",
+                "source-op",
+                "legacy-event",
+                "pipeline",
+                "attempt",
+                json!({"status":"failed","executor_terminal_state":"failed"}),
+            );
+            original.attempt_id = Some("root-attempt".into());
+            original.recorded_at_unix_ms = 1500;
+            store.publish(&original).unwrap();
+            let input = correction_input(
+                &serde_json::to_vec(&json!({
+                    "schema_version": 1, "correction_id": "safer-rule", "revision": 1,
+                    "incident_ids": [reference], "mechanism": null,
+                    "rule": {"rule_id": "protect-source", "version": "1", "effective_at": 1000,
+                        "evidence_refs": [{"evidence_id": original.event_id,
+                            "sha256": record_digest(&original).unwrap()}]},
+                    "verification": {"status": "unknown", "evidence_refs": []},
+                    "register_sha256": digest_bytes(register)
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let first = register_correction(&common, &worktree, input.clone()).unwrap();
+            let first_calculation = CORRECTION_CALCULATION.take().unwrap();
+            let operation = first["operation_id"].as_str().unwrap();
+            let entry = entry_id(operation).unwrap();
+            let correction = store
+                .read(&entry, first["record_id"].as_str().unwrap())
+                .unwrap();
+            let cutoff = correction.recorded_at_unix_ms;
+            let path = common
+                .join("gal/evidence/v1")
+                .join(&entry)
+                .join("evidence")
+                .join(format!("{}.record.json", correction.event_id));
+            let original_bytes = fs::read(&path).unwrap();
+
+            let mut frozen = freeze_inputs(&common, &entry).unwrap();
+            assert!(frozen.cutoff_unix_ms >= cutoff);
+            frozen.cutoff_unix_ms = cutoff;
+            let end_id = format!("{operation}-end");
+            frozen.records.retain(|record| record.event_id != end_id);
+            frozen
+                .scoped_evidence
+                .retain(|source| source.event_id != end_id);
+            frozen.evidence_ids.remove(&end_id);
+            frozen.verify(&common).unwrap();
+            let pure_input = MetricInput::from_frozen(&frozen).unwrap();
+
+            let mut late = original.clone();
+            late.operation_id = "late-op".into();
+            late.event_id = "late-alias".into();
+            late.attempt_id = Some("late-attempt".into());
+            late.recorded_at_unix_ms = cutoff + 1;
+            store.publish(&late).unwrap();
+            assert_eq!(store.read(&late.run_id, &late.event_id).unwrap(), late);
+            let replay = register_correction(&common, &worktree, input).unwrap();
+            let replay_calculation = CORRECTION_CALCULATION.take().unwrap();
+
+            let scoped_digests = |input: &MetricInput| {
+                input
+                    .evidence
+                    .iter()
+                    .map(|(source, _)| {
+                        (
+                            source.scope.clone(),
+                            source.event_id.clone(),
+                            source.digest.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let project_scope = CorrectionScope::Project;
+            let pure_sources = scoped_digests(&pure_input);
+            assert_eq!(pure_sources.len(), 3);
+            for (actual, population, scope) in [first_calculation, replay_calculation] {
+                assert_eq!(population, "actual");
+                assert_eq!(scope, project_scope);
+                assert_eq!(actual.run_id, pure_input.run_id);
+                assert_eq!(actual.cutoff_unix_ms, cutoff);
+                assert_eq!(actual.cutoff_unix_ms, pure_input.cutoff_unix_ms);
+                assert_eq!(scoped_digests(&actual), pure_sources);
+            }
+            eprintln!(
+                "{reference}: {project_scope:?} at {cutoff}, scoped evidence {pure_sources:?}"
+            );
+
+            let report = correction_effectiveness(&pure_input, "actual", project_scope).unwrap();
+            let [assessment] = report.corrections.as_slice() else {
+                panic!("expected one correction assessment");
+            };
+            let pure_ids: Vec<_> = assessment
+                .canonical_incident_ids
+                .iter()
+                .map(|incident| incident.incident_id())
+                .collect();
+            assert_eq!(pure_ids, expected_ids);
+            assert_eq!(assessment.confirmed_count, 0);
+            if pure_ids.is_empty() {
+                let [candidate] = assessment.candidates.as_slice() else {
+                    panic!("expected one unresolved candidate");
+                };
+                assert_eq!(candidate.reference, reference);
+                assert!(candidate.incident.is_none());
+            }
+            for cli in [&first, &replay] {
+                assert_eq!(cli["association"]["source_association"], status);
+                assert_eq!(cli["association"]["source_incident_ids"], json!(pure_ids));
+                assert_eq!(
+                    cli["association"]["recurrence_count"],
+                    assessment.confirmed_count
+                );
+            }
+            assert_eq!(first, replay);
+            assert_eq!(fs::read(path).unwrap(), original_bytes);
+        }
+    }
 
     #[test]
     fn finalize_archive_guard_distinguishes_plans_in_the_same_worktree() {
@@ -3770,18 +6058,149 @@ mod tests {
         let marker = closures.join("archived.json");
         fs::write(
             &marker,
-            json!({"source_worktree": root, "scope": "previous-plan"}).to_string(),
+            json!({"source_worktree": root, "scope": "previous-plan", "boundary": "pipeline-clean"})
+                .to_string(),
         )
         .unwrap();
 
         assert!(refuse_closed_worktree(&root, &root, Some("next-plan")).is_ok());
         assert!(refuse_closed_worktree(&root, &root, Some("previous-plan")).is_err());
-        assert!(refuse_closed_worktree(&root, &root, None).is_err());
+        assert!(refuse_closed_worktree(&root, &root, None).is_ok());
 
-        fs::write(&marker, json!({"source_worktree": root}).to_string()).unwrap();
-        assert!(refuse_closed_worktree(&root, &root, Some("next-plan")).is_err());
+        // A legacy marker without a proof, and a marker without a scope, close everything.
+        for legacy in [
+            json!({"source_worktree": root, "scope": "previous-plan"}),
+            json!({"source_worktree": root}),
+            json!({"source_worktree": root, "boundary": "pipeline-clean"}),
+        ] {
+            fs::write(&marker, legacy.to_string()).unwrap();
+            assert!(
+                refuse_closed_worktree(&root, &root, Some("next-plan")).is_err(),
+                "{legacy}"
+            );
+            assert!(refuse_closed_worktree(&root, &root, None).is_err());
+        }
     }
 
+    #[test]
+    fn closure_boundary_isolation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let closures = archive_root(&root).join("closures");
+        let proofs = archive_root(&root).join("proofs");
+        fs::create_dir_all(&closures).unwrap();
+        fs::create_dir_all(&proofs).unwrap();
+        let marker = closures.join("archived.json");
+        let covers = |scope| refuse_closed_worktree(&root, &root, scope).is_err();
+        let write_marker = |value: Value| {
+            let bytes = value.to_string().into_bytes();
+            fs::write(&marker, &bytes).unwrap();
+            bytes
+        };
+        for (boundary, whole) in [
+            (json!("pipeline-clean"), false),
+            (json!("worktree-remove"), true),
+            (json!("unlisted"), true),
+            (Value::Null, true),
+        ] {
+            write_marker(json!({"source_worktree":root,"scope":"first","boundary":boundary}));
+            assert!(covers(Some("first")), "{boundary}");
+            assert_eq!(covers(Some("second")), whole, "{boundary}");
+            assert_eq!(covers(None), whole, "{boundary}");
+        }
+
+        let publish = |boundary: &str, run: &str, bytes: &[u8]| {
+            let proof = ArchiveProof {
+                schema_version: ARCHIVE_SCHEMA,
+                run_id: run.into(),
+                source_worktree: root.clone(),
+                boundary: boundary.into(),
+                plan: root.join("first.md"),
+                scope: "first".into(),
+                source_set_id: source_set_digest(ARCHIVE_SCHEMA, &[]).unwrap(),
+                terminal_operation_id: "archive-operation".into(),
+                prior_proof: None,
+                redaction_rule_version: "archive-redaction-v1".into(),
+                redaction_scope: "all".into(),
+                closure_markers: BTreeMap::from([(marker.clone(), digest_bytes(bytes))]),
+                archive_set: Vec::new(),
+                to_delete_set: BTreeSet::new(),
+                collector_versions: json!({}),
+            };
+            let bytes = archive_json(&proof.to_value()).unwrap();
+            let path = proofs.join(format!("{}.json", digest_bytes(&bytes)));
+            fs::write(&path, bytes).unwrap();
+            path
+        };
+        let legacy = write_marker(json!({"source_worktree":root,"run_id":"run","scope":"first"}));
+        assert!(covers(Some("second")));
+        // A proof of another root or scope proves nothing either.
+        for (field, value) in [
+            ("source_worktree", json!(root.join("elsewhere"))),
+            ("scope", json!("second")),
+        ] {
+            let matching = publish("pipeline-clean", "run", &legacy);
+            let mut proof: Value = serde_json::from_slice(&fs::read(&matching).unwrap()).unwrap();
+            proof[field] = value;
+            fs::remove_file(matching).unwrap();
+            let bytes = archive_json(&proof).unwrap();
+            let other = proofs.join(format!("{}.json", digest_bytes(&bytes)));
+            fs::write(&other, bytes).unwrap();
+            assert!(covers(Some("second")), "{field}");
+            fs::remove_file(other).unwrap();
+        }
+        // A proof of another run or another marker generation proves nothing.
+        publish("pipeline-clean", "other-run", &legacy);
+        let earlier = publish("pipeline-clean", "run", b"earlier generation");
+        assert!(covers(Some("second")));
+        fs::remove_file(earlier).unwrap();
+        let proof = publish("pipeline-clean", "run", &legacy);
+        assert!(!covers(Some("second")));
+        assert!(!covers(None));
+        assert!(covers(Some("first")));
+        // A revoked proof proves nothing.
+        let revoked = archive_root(&root).join("revoked");
+        fs::create_dir_all(&revoked).unwrap();
+        let withdrawn = revoked.join(proof.file_name().unwrap());
+        fs::write(&withdrawn, "{}").unwrap();
+        assert!(covers(Some("second")));
+        fs::remove_file(withdrawn).unwrap();
+        // Any second matching proof is ambiguous, including an earlier whole-worktree archive
+        // whose marker a later archive overwrote. A changed proof is not verifiable.
+        for bytes in [legacy.as_slice(), b"overwritten marker"] {
+            let second = publish("worktree-remove", "run", bytes);
+            assert!(covers(Some("second")));
+            assert!(covers(None));
+            fs::remove_file(second).unwrap();
+        }
+        fs::write(&proof, "changed").unwrap();
+        assert!(covers(Some("second")));
+        assert_eq!(fs::read(&marker).unwrap(), legacy);
+
+        // An operation without a run belongs to a scope only through a receipt in that scope.
+        let record = |kind: &str, content: Value| {
+            event(
+                "entry-unbound",
+                "op-unbound",
+                kind,
+                "planning",
+                kind,
+                content,
+            )
+        };
+        let mut records = vec![record("operation-begin", json!({}))];
+        let claim = |records: &[EvidenceRecord], scope| {
+            unbound_operation_receipt_claim(records, "op-unbound", &root, scope)
+        };
+        assert_eq!(claim(&records, "first"), None);
+        fs::create_dir_all(root.join(dispatch::dispatch::PIPELINE_ROOT)).unwrap();
+        records.push(record(
+            "gate-result",
+            json!({"receipt_path":format!("{}/first/gate.receipt.md", dispatch::dispatch::PIPELINE_ROOT)}),
+        ));
+        assert_eq!(claim(&records, "first"), Some(true));
+        assert_eq!(claim(&records, "second"), Some(false));
+    }
     #[test]
     fn run_association_recovers_and_rejects_conflicts() {
         let root = tempfile::tempdir().unwrap();

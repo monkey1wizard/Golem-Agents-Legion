@@ -108,31 +108,83 @@ pub fn receipt_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+/// Typed rejection of a TEST or AUDIT phase judgment.
+///
+/// `Format` means the receipt shape is unusable (missing, duplicated or
+/// unknown judgment value). `Semantic` means a well-formed non-passing
+/// judgment. `Display` prints the same message text either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerdictError {
+    Format(String),
+    Semantic(String),
+}
+
+impl VerdictError {
+    /// The message text, independent of the kind.
+    pub fn verdict_message(&self) -> &str {
+        match self {
+            VerdictError::Format(message) | VerdictError::Semantic(message) => message,
+        }
+    }
+
+    /// True when the receipt shape, not the judgment, was rejected.
+    pub fn is_format(&self) -> bool {
+        matches!(self, VerdictError::Format(_))
+    }
+}
+
+impl std::fmt::Display for VerdictError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.verdict_message())
+    }
+}
+
+impl std::error::Error for VerdictError {}
+
+impl From<VerdictError> for String {
+    fn from(error: VerdictError) -> Self {
+        error.verdict_message().to_string()
+    }
+}
+
 /// Accept exactly one TEST `Verdict` field whose value is `PASS`.
-pub fn test_verdict(receipt: &str) -> Result<(), String> {
+pub fn test_verdict(receipt: &str) -> Result<(), VerdictError> {
     let verdicts = receipt
         .lines()
         .filter_map(|line| receipt_field(line, "Verdict"))
         .collect::<Vec<_>>();
     match verdicts.as_slice() {
         [value] if value.eq_ignore_ascii_case("PASS") => Ok(()),
-        [] => Err("missing Verdict field".to_string()),
-        [_] => Err(format!("Verdict must be PASS, found {:?}", verdicts[0])),
-        _ => Err("duplicate Verdict fields".to_string()),
+        [] => Err(VerdictError::Format("missing Verdict field".to_string())),
+        [value] => {
+            let message = format!("Verdict must be PASS, found {:?}", verdicts[0]);
+            if value.eq_ignore_ascii_case("FAIL") || value.eq_ignore_ascii_case("BLOCKED") {
+                Err(VerdictError::Semantic(message))
+            } else {
+                Err(VerdictError::Format(message))
+            }
+        }
+        _ => Err(VerdictError::Format("duplicate Verdict fields".to_string())),
     }
 }
 
 /// Accept exactly one AUDIT marker and require it to be `CLEAR`.
-pub fn audit_verdict(receipt: &str) -> Result<(), String> {
+pub fn audit_verdict(receipt: &str) -> Result<(), VerdictError> {
     let clear = "<!-- AUDIT_REVIEW: CLEAR -->";
     let open = "<!-- AUDIT_REVIEW: FINDINGS-OPEN -->";
     let clear_count = receipt.lines().filter(|line| line.trim() == clear).count();
     let open_count = receipt.lines().filter(|line| line.trim() == open).count();
     match (clear_count, open_count) {
         (1, 0) => Ok(()),
-        (0, 1) => Err("AUDIT_REVIEW is FINDINGS-OPEN".to_string()),
-        (0, 0) => Err("missing AUDIT_REVIEW marker".to_string()),
-        _ => Err("AUDIT_REVIEW must contain exactly one marker".to_string()),
+        (0, 1) => Err(VerdictError::Semantic(
+            "AUDIT_REVIEW is FINDINGS-OPEN".to_string(),
+        )),
+        (0, 0) => Err(VerdictError::Format(
+            "missing AUDIT_REVIEW marker".to_string(),
+        )),
+        _ => Err(VerdictError::Format(
+            "AUDIT_REVIEW must contain exactly one marker".to_string(),
+        )),
     }
 }
 
@@ -179,11 +231,21 @@ fn section_lines<'a>(lines: &[&'a str], header: &str) -> Vec<&'a str> {
 }
 
 fn unfenced_section_lines<'a>(lines: &[&'a str], header: &str) -> Vec<&'a str> {
+    unfenced_section_lines_with_numbers(lines, header)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect()
+}
+
+fn unfenced_section_lines_with_numbers<'a>(
+    lines: &[&'a str],
+    header: &str,
+) -> Vec<(usize, &'a str)> {
     let mut in_section = false;
     let mut fence: Option<(char, usize)> = None;
     let mut out = Vec::new();
 
-    for &line in lines {
+    for (index, &line) in lines.iter().enumerate() {
         if let Some((marker, length)) = fence {
             if fence_closes(line, marker, length) {
                 fence = None;
@@ -203,7 +265,7 @@ fn unfenced_section_lines<'a>(lines: &[&'a str], header: &str) -> Vec<&'a str> {
         if is_h2_boundary(line) {
             break;
         }
-        out.push(line);
+        out.push((index + 1, line));
     }
     out
 }
@@ -227,6 +289,111 @@ fn strip_checkbox_bullet(line: &str) -> Option<&str> {
 pub struct PlanTaskBullet<'a> {
     pub id: &'a str,
     pub checked: bool,
+}
+
+/// A `[x]` task line's recorded commit short-hash, if any. Looks for the `*(hash)*`
+/// commit-note convention on a completed task line.
+pub fn commit_note_hash(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with("- [x]") {
+        return None;
+    }
+    let open = line.rfind("*(")?;
+    let rest = &line[open + 2..];
+    let close = rest.find(")*")?;
+    let token = rest[..close].trim();
+    // A commit hash is hex, 7..=40 chars. Reject prose like "(verify-only)".
+    if (7..=40).contains(&token.len()) && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(token.to_string())
+    } else {
+        None
+    }
+}
+
+/// Project the immutable contract of a plan prompt: remove exactly the progress
+/// content (the Status section, result headings, per-task and finalize review
+/// subsections, task checkbox state, trailing commit notes, blank lines).
+fn progress_free_text(text: &str) -> String {
+    let mut keep = true;
+    let mut results = false;
+    let mut task_result = false;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("## ") {
+            keep = line.trim() != "## Status";
+            results = matches!(line.trim(), "## Test Results" | "## Review Results");
+            task_result = false;
+            if results {
+                continue;
+            }
+        }
+        if results && line.starts_with("### ") {
+            task_result = line.starts_with("### Finalize Review ")
+                || line
+                    .strip_prefix("### [")
+                    .and_then(|after| after.split_once(']'))
+                    .is_some_and(|(task, _)| {
+                        task.strip_prefix("T-").is_some_and(|number| {
+                            !number.is_empty() && number.bytes().all(|ch| ch.is_ascii_digit())
+                        })
+                    });
+        }
+        if keep && !task_result {
+            let line = if parse_plan_task_bullet(line).is_some() {
+                let has_commit_note = commit_note_hash(line).is_some();
+                let line = line.replacen("- [x]", "- [ ]", 1);
+                if has_commit_note {
+                    line.rsplit_once("*(")
+                        .map(|(before, _)| before.trim_end().to_owned())
+                        .unwrap_or(line)
+                } else {
+                    line
+                }
+            } else {
+                line.to_owned()
+            };
+            lines.push(line);
+        }
+    }
+    lines
+        .into_iter()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Versioned digest of a plan prompt's immutable contract: `v1:` plus the
+/// sha256 hex of the projected text. Progress-only edits never change it.
+pub fn immutable_task_digest(text: &str) -> String {
+    format!(
+        "v1:{}",
+        crate::usage::digest_bytes(progress_free_text(text).as_bytes())
+    )
+}
+
+/// Versioned digest of one task's contract: `v1-task:` plus the sha256 hex of
+/// the projected text without the `## Tasks` blocks of every other task.
+/// Shared sections and task detail subsections stay in the digest.
+pub fn task_contract_digest(text: &str, task_id: &str) -> String {
+    let projected = progress_free_text(text);
+    let lines: Vec<&str> = projected.lines().collect();
+    let foreign: HashSet<*const u8> = section_lines(&lines, "Tasks")
+        .into_iter()
+        .filter_map(parse_plan_task_bullet)
+        .filter(|task| task.id != task_id)
+        .flat_map(|task| generic_task_block_lines(&lines, task.id))
+        .map(str::as_ptr)
+        .collect();
+    let contract = lines
+        .iter()
+        .copied()
+        .filter(|line| !foreign.contains(&line.as_ptr()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "v1-task:{}",
+        crate::usage::digest_bytes(contract.as_bytes())
+    )
 }
 
 /// Parse a canonical plan task bullet with exactly two ASCII ID digits.
@@ -299,6 +466,16 @@ fn strict_plan_task_block<'a>(
     lines: &[&'a str],
     task_id: &str,
 ) -> Result<Vec<&'a str>, PipelineError> {
+    Ok(strict_plan_task_block_with_numbers(lines, task_id)?
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect())
+}
+
+fn strict_plan_task_block_with_numbers<'a>(
+    lines: &[&'a str],
+    task_id: &str,
+) -> Result<Vec<(usize, &'a str)>, PipelineError> {
     if task_id.len() != 4
         || !task_id.starts_with("T-")
         || !task_id[2..].bytes().all(|b| b.is_ascii_digit())
@@ -308,31 +485,39 @@ fn strict_plan_task_block<'a>(
         ));
     }
 
-    let section = unfenced_section_lines(lines, "Tasks");
-    if has_malformed_plan_task_lines(&section) {
-        return Err(PipelineError::Dispatch(
-            "malformed task bullet in ## Tasks".to_string(),
-        ));
+    let section = unfenced_section_lines_with_numbers(lines, "Tasks");
+    if let Some(&(number, line)) = section
+        .iter()
+        .find(|(_, line)| malformed_plan_task_line(line))
+    {
+        let form = if looks_like_task_item(line) && line.len() != line.trim_start().len() {
+            "nested bullet beginning with T-NN"
+        } else {
+            "malformed task bullet"
+        };
+        return Err(PipelineError::Dispatch(format!(
+            "malformed task bullet in ## Tasks for {task_id}, line {number}: {form}"
+        )));
     }
 
     let start = section
         .iter()
-        .position(|line| is_task_start(line, task_id))
+        .position(|(_, line)| is_task_start(line, task_id))
         .ok_or_else(|| PipelineError::TaskNotFound(task_id.to_string()))?;
     if section[start + 1..]
         .iter()
-        .any(|line| is_task_start(line, task_id))
+        .any(|(_, line)| is_task_start(line, task_id))
     {
         return Err(PipelineError::Dispatch(format!(
             "duplicate task bullet for {task_id} in ## Tasks"
         )));
     }
     let mut block = Vec::new();
-    for (index, &line) in section.iter().enumerate().skip(start) {
+    for (index, &(number, line)) in section.iter().enumerate().skip(start) {
         if index > start && (is_any_task_bullet(line) || is_task_detail_heading(line)) {
             break;
         }
-        block.push(line);
+        block.push((number, line));
     }
     Ok(block)
 }
@@ -389,11 +574,9 @@ fn looks_like_task_item(line: &str) -> bool {
         && chars.next().is_some_and(|c| c.is_ascii_digit())
 }
 
-fn has_malformed_plan_task_lines(lines: &[&str]) -> bool {
-    lines.iter().any(|line| {
-        ((looks_like_checkbox_item(line) && line.contains("T-")) || looks_like_task_item(line))
-            && parse_plan_task_bullet(line).is_none()
-    })
+fn malformed_plan_task_line(line: &str) -> bool {
+    ((looks_like_checkbox_item(line) && line.contains("T-")) || looks_like_task_item(line))
+        && parse_plan_task_bullet(line).is_none()
 }
 
 // Legacy generic assembly accepts synthetic task identifiers and checkbox
@@ -506,6 +689,14 @@ fn looks_like_bare_filename(candidate: &str) -> bool {
 /// [`looks_like_bare_filename`]) — deduped case-insensitively in first-seen
 /// order. Only same-line quotes count (no newline between backticks).
 fn backtick_paths(text: &str) -> Vec<String> {
+    backtick_paths_excluding(text, &|_| false)
+}
+
+/// [`backtick_paths`] with a caller-supplied exclusion predicate. `exclude`
+/// receives each same-line code span's raw content, before trimming and brace
+/// expansion, and a `true` answer drops that span from the result. Spans that
+/// `exclude` keeps are extracted exactly as [`backtick_paths`] extracts them.
+fn backtick_paths_excluding(text: &str, exclude: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut rest = text;
@@ -515,8 +706,13 @@ fn backtick_paths(text: &str) -> Vec<String> {
             Some(rel) => {
                 let closing = after_open[rel..].chars().next().unwrap();
                 if closing == '`' {
-                    let candidate = after_open[..rel].trim();
+                    let raw = &after_open[..rel];
+                    let candidate = raw.trim();
+                    let excluded = exclude(raw);
                     for expanded in expand_brace_alternatives(candidate) {
+                        if excluded {
+                            break;
+                        }
                         if !expanded.is_empty()
                             && (expanded.contains('/')
                                 || expanded.contains('\\')
@@ -604,13 +800,8 @@ fn affected_file_lines(prompt_lines: &[&str], task_block: &[&str]) -> Vec<String
         .collect()
 }
 
-fn strict_affected_file_lines(prompt_lines: &[&str], task_block: &[&str]) -> Vec<String> {
+fn strict_file_lines_for_paths(prompt_lines: &[&str], paths: &[String]) -> Vec<String> {
     let fallback = strict_fallback_file_lines(prompt_lines);
-    let paths = backtick_paths(&task_block.join("\n"));
-    if paths.is_empty() {
-        return fallback;
-    }
-
     paths
         .iter()
         .map(|path| {
@@ -785,6 +976,238 @@ fn destination_section(
     }
 }
 
+/// Versioned acceptance is opt-in. Unversioned prompts retain their old semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcceptanceMode {
+    FinalOnly,
+    Differential,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptanceContract {
+    version: u32,
+    mode: AcceptanceMode,
+}
+
+pub fn acceptance_mode(prompt: &str, task: &str) -> Result<Option<AcceptanceMode>, PipelineError> {
+    if !prompt.lines().any(|line| line.trim() == "## Tasks") {
+        return Ok(None);
+    }
+    let goal = extract_plan_task_goal(prompt, task)?;
+    let mut declarations = goal.lines().filter_map(|line| {
+        line.trim()
+            .strip_prefix("- **Acceptance Contract**:")
+            .or_else(|| line.trim().strip_prefix("Acceptance Contract:"))
+    });
+    let Some(raw) = declarations.next() else {
+        return Ok(None);
+    };
+    if declarations.next().is_some() {
+        return Err(PipelineError::Dispatch(
+            "duplicate Acceptance Contract".into(),
+        ));
+    }
+    let contract: AcceptanceContract = serde_json::from_str(raw.trim())
+        .map_err(|e| PipelineError::Dispatch(format!("invalid Acceptance Contract: {e}")))?;
+    if contract.version != 1 {
+        return Err(PipelineError::Dispatch(
+            "unsupported Acceptance Contract version".into(),
+        ));
+    }
+    Ok(Some(contract.mode))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptanceEvidence {
+    version: u32,
+    mode: AcceptanceMode,
+    selected: Vec<String>,
+    completed: Vec<String>,
+    failed: Vec<String>,
+    results: Vec<String>,
+    differential: Option<DifferentialEvidence>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DifferentialEvidence {
+    base_commit: String,
+    final_commit: String,
+    command: Vec<String>,
+    probe_sha256: String,
+    assertion: String,
+    kind: String,
+    base_outcome: String,
+    final_outcome: String,
+    diagnostics: Vec<String>,
+    declared_symbols: Vec<String>,
+}
+
+/// Check the shape of the evidence list fields before serde runs, so each
+/// failure names the field and, for an item, its index.
+fn check_acceptance_evidence_shape(raw: &str) -> Result<(), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| format!("invalid evidence: {error}"))?;
+    let mut lists: Vec<(&str, Vec<&str>)> = Vec::new();
+    for field in ["selected", "completed", "results"] {
+        let items = value
+            .get(field)
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| format!("`{field}` must be an array of strings"))?;
+        if items.is_empty() {
+            return Err(format!("`{field}` must not be empty"));
+        }
+        let mut strings = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let text = item
+                .as_str()
+                .ok_or_else(|| format!("`{field}[{index}]` must be a string"))?;
+            strings.push(text);
+        }
+        lists.push((field, strings));
+    }
+    let (_, selected) = &lists[0];
+    let (_, completed) = &lists[1];
+    for (index, item) in selected.iter().enumerate() {
+        if !completed.contains(item) {
+            return Err(format!(
+                "`selected[{index}]` `{item}` is not in `completed`"
+            ));
+        }
+    }
+    for (index, item) in completed.iter().enumerate() {
+        if !selected.contains(item) {
+            return Err(format!(
+                "`completed[{index}]` `{item}` is not in `selected`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate receipt shape and conditional obligations. Callers still validate
+/// execution, diagnostic provenance and custody against the referenced operations.
+pub fn validate_acceptance_evidence(
+    prompt: &str,
+    task: &str,
+    receipt: &str,
+) -> Result<(), PipelineError> {
+    let Some(mode) = acceptance_mode(prompt, task)? else {
+        return Ok(());
+    };
+    let fail = |message: &str| PipelineError::Dispatch(format!("Acceptance Evidence: {message}"));
+    let mut fence = None;
+    let mut lines = Vec::new();
+    for line in receipt.lines() {
+        if let Some((marker, length)) = fence {
+            if fence_closes(line, marker, length) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(delimiter) = fence_delimiter(line) {
+            fence = Some(delimiter);
+            continue;
+        }
+        lines.push(line);
+    }
+    if fence.is_some() {
+        return Err(fail("unclosed receipt fence"));
+    }
+    let verdicts: Vec<_> = lines
+        .iter()
+        .filter_map(|line| receipt_field(line, "Verdict"))
+        .collect();
+    match verdicts.as_slice() {
+        [value] if value.eq_ignore_ascii_case("PASS") => {}
+        [value] if value.eq_ignore_ascii_case("FAIL") || value.eq_ignore_ascii_case("BLOCKED") => {
+            return Ok(());
+        }
+        _ => return Err(fail("missing, duplicate or invalid Verdict")),
+    }
+    let mut rows = lines
+        .iter()
+        .filter_map(|line| receipt_field(line, "Acceptance Evidence"));
+
+    let raw = rows
+        .next()
+        .ok_or_else(|| fail("missing versioned evidence"))?;
+    if rows.next().is_some() {
+        return Err(fail("duplicate evidence"));
+    }
+    check_acceptance_evidence_shape(raw).map_err(|message| fail(&message))?;
+    let evidence: AcceptanceEvidence =
+        serde_json::from_str(raw).map_err(|error| fail(&format!("invalid evidence: {error}")))?;
+    let unique = |values: &[String]| {
+        !values.is_empty()
+            && values.iter().all(|v| !v.trim().is_empty())
+            && values
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == values.len()
+    };
+    if evidence.version != 1
+        || evidence.mode != mode
+        || !unique(&evidence.selected)
+        || !unique(&evidence.completed)
+        || !unique(&evidence.results)
+        || !evidence.failed.is_empty()
+        || evidence
+            .selected
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            != evidence
+                .completed
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+    {
+        return Err(fail(
+            "mode, nonzero selection, completion or results mismatch",
+        ));
+    }
+    match (mode, evidence.differential) {
+        (AcceptanceMode::FinalOnly, None) => Ok(()),
+        (AcceptanceMode::Differential, Some(d)) => {
+            let hex =
+                |v: &str, length| v.len() == length && v.bytes().all(|c| c.is_ascii_hexdigit());
+            if !hex(&d.base_commit, 40)
+                || !hex(&d.final_commit, 40)
+                || d.base_commit.eq_ignore_ascii_case(&d.final_commit)
+                || !hex(&d.probe_sha256, 64)
+                || d.command.is_empty()
+                || d.command.iter().any(|s| s.is_empty())
+                || d.assertion.trim().is_empty()
+                || d.final_outcome != "pass"
+            {
+                return Err(fail("incomplete same-probe differential evidence"));
+            }
+            match d.kind.as_str() {
+                "assertion" if d.base_outcome == "assertion-failed" && d.diagnostics.is_empty() => {
+                    Ok(())
+                }
+                "missing-symbol"
+                    if d.base_outcome == "missing-symbol"
+                        && unique(&d.declared_symbols)
+                        && !d.diagnostics.is_empty()
+                        && d.diagnostics
+                            .iter()
+                            .all(|diagnostic| d.declared_symbols.contains(diagnostic)) =>
+                {
+                    Ok(())
+                }
+                _ => Err(fail(
+                    "base failure is not the declared assertion or missing symbol",
+                )),
+            }
+        }
+        _ => Err(fail("differential fields do not match the mode")),
+    }
+}
+
 /// Validate and append one complete phase payload to its control-node section.
 /// This function performs no I/O and does not mutate the input on failure.
 pub fn render_phase_writeback(
@@ -798,13 +1221,16 @@ pub fn render_phase_writeback(
     let receipt = std::str::from_utf8(receipt_bytes)
         .map_err(|error| PipelineError::ReceiptUtf8(error.to_string()))?;
     validate_payload(receipt, phase, task_id)?;
+    if phase.eq_ignore_ascii_case("test") {
+        validate_acceptance_evidence(prompt, task_id, receipt)?;
+    }
     let header = match phase.to_ascii_lowercase().as_str() {
         "test" => "Test Results",
         "audit" => "Review Results",
         _ => {
             return Err(PipelineError::MissingSection(
                 "Test Results or Review Results",
-            ))
+            ));
         }
     };
     let (section_start, section_end) = destination_section(prompt, header)?;
@@ -950,27 +1376,91 @@ pub fn extract_plan_task_goal(prompt_body: &str, task_id: &str) -> Result<String
     Ok(block.join("\n").trim().to_string())
 }
 
-/// Strict plan path extraction fails closed when task syntax is malformed.
-pub fn extract_plan_affected_files(prompt_body: &str, task_id: &str) -> Vec<String> {
+/// Return the paths declared in the selected task's unique, nonempty Files field.
+///
+/// Returns an error for invalid task identity or task syntax, or when the field
+/// is missing, duplicated, empty, or malformed. Paths use the existing plan
+/// path and brace expansion rules and retain their first-seen order.
+pub fn parse_plan_task_files(
+    prompt_body: &str,
+    task_id: &str,
+) -> Result<Vec<String>, PipelineError> {
     let lines: Vec<&str> = prompt_body.lines().collect();
-    let Ok(block) = strict_plan_task_block(&lines, task_id) else {
-        return Vec::new();
-    };
-    strict_affected_file_lines(&lines, &block)
-}
-
-/// Strict plan path tokens for the selected task, with no whole-plan fallback.
-pub fn extract_plan_affected_file_paths(prompt_body: &str, task_id: &str) -> Vec<String> {
-    backtick_paths(&extract_plan_affected_files(prompt_body, task_id).join("\n"))
-}
-
-/// Strict per-task declared paths for the `declared-vs-touched` lint only.
-/// Unlike [`extract_affected_file_paths`], this reads only the task block;
-/// `extract_affected_file_paths` remains the boundary-check allowlist source.
-pub fn extract_declared_file_paths_strict(prompt_body: &str, task_id: &str) -> Vec<String> {
-    let lines: Vec<&str> = prompt_body.lines().collect();
-    let block = generic_task_block_lines(&lines, task_id);
-    backtick_paths(&block.join("\n"))
+    let block = strict_plan_task_block_with_numbers(&lines, task_id)?;
+    let invalid = || PipelineError::Dispatch(format!("invalid Files field for {task_id}"));
+    let mut field_indent = None;
+    let mut in_field = false;
+    let mut declarations = Vec::new();
+    for &(number, line) in block.iter().skip(1) {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        let item = trimmed.strip_prefix("- ");
+        if let Some(item) = item {
+            if item.starts_with("**Files") {
+                if field_indent.is_some() {
+                    return Err(invalid());
+                }
+                let value = item.strip_prefix("**Files**:").ok_or_else(invalid)?.trim();
+                field_indent = Some(indent);
+                in_field = true;
+                if !value.is_empty() {
+                    declarations.push((number, value));
+                }
+                continue;
+            }
+            if in_field && indent <= field_indent.unwrap() {
+                in_field = false;
+            }
+            if in_field {
+                declarations.push((number, item.trim()));
+            }
+        } else if in_field && !trimmed.is_empty() && indent <= field_indent.unwrap() {
+            in_field = false;
+        }
+    }
+    if field_indent.is_none() || declarations.is_empty() {
+        return Err(invalid());
+    }
+    let mut subjects = Vec::new();
+    for (number, declaration) in declarations {
+        let mut rest = declaration;
+        loop {
+            let quoted = rest.strip_prefix('`').ok_or_else(invalid)?;
+            let end = quoted.find('`').ok_or_else(invalid)?;
+            let subject = &rest[..end + 2];
+            if backtick_paths(subject).is_empty() {
+                return Err(invalid());
+            }
+            subjects.push(subject);
+            rest = rest[end + 2..].trim_start();
+            if let Some(next) = rest.strip_prefix(',') {
+                rest = next.trim_start();
+                continue;
+            }
+            if !rest.is_empty()
+                && !rest.starts_with(':')
+                && !rest.starts_with('：')
+                && !rest.starts_with('—')
+            {
+                let form = if rest.starts_with('、') {
+                    "ideographic comma list"
+                } else if rest.starts_with('（') {
+                    "fullwidth parenthetical note"
+                } else {
+                    "unsupported declaration form"
+                };
+                return Err(PipelineError::Dispatch(format!(
+                    "invalid Files field for {task_id}, line {number}: {form}"
+                )));
+            }
+            break;
+        }
+    }
+    let paths = backtick_paths(&subjects.join("\n"));
+    if paths.is_empty() {
+        return Err(invalid());
+    }
+    Ok(paths)
 }
 
 /// A unique, still-open remediation instruction owned by the orchestrator.
@@ -1174,8 +1664,8 @@ pub fn extract_fix_authority_inputs(
         task_id: task_id.to_string(),
         executor_phase: executor_phase.to_string(),
         handoff_heading: handoff.heading,
-        task_goal: extract_task_goal(prompt_body, task_id)?,
-        affected_files: extract_affected_file_paths(prompt_body, task_id),
+        task_goal: extract_plan_task_goal(prompt_body, task_id)?,
+        affected_files: parse_plan_task_files(prompt_body, task_id)?,
         problem: handoff.problem,
         next_human_step: handoff.next_human_step,
         agent_contract: agent_contract.to_string(),
@@ -1237,7 +1727,34 @@ pub fn assemble_task_spec(input: &TaskSpecInput<'_>) -> Result<TaskSpec, Pipelin
     assemble_task_spec_with(input)
 }
 
+/// Assemble the isolated audit smoke task with its minimal receipt contract.
+pub fn assemble_smoke_task_spec(input: &TaskSpecInput<'_>) -> Result<TaskSpec, PipelineError> {
+    if input.task_scope != "T-SMOKE"
+        || !input.phase.eq_ignore_ascii_case("audit")
+        || input.fix_mode
+        || input.receipt_path.is_none_or(|path| path.trim().is_empty())
+    {
+        return Err(PipelineError::Dispatch(
+            "smoke assembly requires audit T-SMOKE, a nonempty receipt path, and fix mode off"
+                .to_string(),
+        ));
+    }
+    let task_goal = extract_task_goal(input.prompt_body, input.task_scope)
+        .map_err(|error| PipelineError::Dispatch(error.to_string()))?;
+    let affected = extract_affected_files(input.prompt_body, input.task_scope);
+    assemble_task_spec_render(input, task_goal, affected, None, ReceiptPolicy::Smoke)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptPolicy {
+    General,
+    Smoke,
+}
+
 /// Assemble a spec from a canonical task in a plan's `## Tasks` section.
+///
+/// The allowlist comes only from the task's canonical Files field, so a missing,
+/// empty or malformed field is an error.
 pub fn assemble_plan_task_spec(input: &TaskSpecInput<'_>) -> Result<TaskSpec, PipelineError> {
     assemble_plan_task_spec_with_evidence(input, None)
 }
@@ -1247,26 +1764,32 @@ pub fn assemble_plan_task_spec_with_evidence(
     input: &TaskSpecInput<'_>,
     evidence: Option<EvidenceBinding>,
 ) -> Result<TaskSpec, PipelineError> {
+    let paths = parse_plan_task_files(input.prompt_body, input.task_scope)?;
     let mut task_goal = extract_plan_task_goal(input.prompt_body, input.task_scope)?;
-    if input.phase.eq_ignore_ascii_case("test") {
+    let mode = acceptance_mode(input.prompt_body, input.task_scope)?;
+    if input.phase.eq_ignore_ascii_case("test") && mode != Some(AcceptanceMode::FinalOnly) {
         let plan_slug = extract_plan_slug(input.prompt_path);
         task_goal.push_str(&format!(
             "\n\n### Independent Behavior Probe\n\nWrite the canonical probe under `.dev/pipeline/{plan_slug}/{task}/red-proof/`, outside both red-proof checkouts. Choose its file name independently. Drive behavior through public symbols declared in this task's `Change` or existing public APIs, and assert observable results. Use the declared entry's public input and output data fields existing at the base commit. Never reference private structure or fields added by the task under test. Follow `principle-test-behavior-not-implementation` from pstack-claude, pinned at https://github.com/michael-denyer/pstack-claude/blob/190fc9a009491cbcfc04e25ef5b3c2d1fcf5ca8a/plugins/pstack/skills/principle-test-behavior-not-implementation/SKILL.md and cited in source Appendix A. Preserve the assertion and missing-symbol diagnostic rules, the non-zero test-selection requirement, and the pinned source in source Appendix A.",
             task = input.task_scope,
         ));
     }
+    if input.phase.eq_ignore_ascii_case("test") && mode.is_some() {
+        task_goal.push_str("\n\n### Versioned Acceptance\n\nImplement first, then validate the planned TP. Reuse applicable immutable execution results and run only uncovered obligations. Final-only requires no new independent probe or base checkout. Differential requires one unchanged probe, command and assertion at the declared base and final commits. Preserve the assertion and missing-symbol rules. Include one Acceptance Evidence: JSON object with version=1, mode, selected/completed case-ID arrays, failed=[], results containing immutable operation references, and differential=null for final-only. Differential adds base_commit, final_commit, command, probe_sha256, assertion, kind, base_outcome, final_outcome, diagnostics and declared_symbols. Nonzero selected cases must equal completed cases. Do not infer completion from exit 0 alone.");
+    }
     assemble_task_spec_render(
         input,
         task_goal,
-        extract_plan_affected_files(input.prompt_body, input.task_scope),
+        strict_file_lines_for_paths(&input.prompt_body.lines().collect::<Vec<_>>(), &paths),
         evidence,
+        ReceiptPolicy::General,
     )
 }
 
 fn assemble_task_spec_with(input: &TaskSpecInput<'_>) -> Result<TaskSpec, PipelineError> {
     let task_goal = extract_task_goal(input.prompt_body, input.task_scope)?;
     let affected = extract_affected_files(input.prompt_body, input.task_scope);
-    assemble_task_spec_render(input, task_goal, affected, None)
+    assemble_task_spec_render(input, task_goal, affected, None, ReceiptPolicy::General)
 }
 
 fn assemble_task_spec_render(
@@ -1274,6 +1797,7 @@ fn assemble_task_spec_render(
     mut task_goal: String,
     affected: Vec<String>,
     evidence: Option<EvidenceBinding>,
+    policy: ReceiptPolicy,
 ) -> Result<TaskSpec, PipelineError> {
     if input.fix_mode {
         let handoff = extract_open_retry_handoff(input.prompt_body, input.task_scope)
@@ -1300,9 +1824,19 @@ fn assemble_task_spec_render(
 
     let effective_receipt = input.receipt_path.map(ToString::to_string);
 
-    let mut write_back =
-        write_back_instruction(input.phase, input.prompt_path, effective_receipt.as_deref());
-    if matches!(input.phase.to_ascii_lowercase().as_str(), "test" | "audit") {
+    let mut write_back = if policy == ReceiptPolicy::Smoke {
+        format!(
+            "MANDATORY — write the smoke receipt to {}. The receipt must contain only `SMOKE_PASS`, optionally preceded by a dated heading `### [T-SMOKE] YYYY-MM-DD`. Write the receipt before you finish.",
+            effective_receipt
+                .as_deref()
+                .expect("smoke receipt validated")
+        )
+    } else {
+        write_back_instruction(input.phase, input.prompt_path, effective_receipt.as_deref())
+    };
+    if policy == ReceiptPolicy::General
+        && matches!(input.phase.to_ascii_lowercase().as_str(), "test" | "audit")
+    {
         write_back.push_str("\n\n");
         let mut receipt_instruction =
             phase_receipt_format_instruction(input.phase, input.task_scope, evidence.as_ref());
@@ -1371,13 +1905,16 @@ fn assemble_task_spec_render(
     }
     md.push_str("## Writing Quality\n\n");
     md.push_str(WRITING_QUALITY_BLOCK);
-    match input.agent_contract_body {
-        Some(body) => {
+    match (policy, input.agent_contract_body) {
+        (ReceiptPolicy::Smoke, _) => {
+            md.push_str("## Agent Contract\n\nPerform the smoke task and write the required receipt. Follow the affected-files allowlist and commit boundary.\n\n");
+        }
+        (ReceiptPolicy::General, Some(body)) => {
             md.push_str("## Agent Contract\n\n");
             md.push_str(body.trim_end());
             md.push_str("\n\n");
         }
-        None => {
+        (ReceiptPolicy::General, None) => {
             md.push_str(&format!(
                 "## Agent Contract\n\nFollow the instructions in: `{agent_rel}`\n\n"
             ));
@@ -1670,11 +2207,25 @@ pub struct FinalizeReviewSpecInput<'a> {
     pub contract_body: &'a str,
     /// Provenance of `contract_body`, shown to the reviewer.
     pub contract_source: &'a str,
-    /// The single authoritative check command, run once by the reviewer.
-    pub authoritative_command: &'a str,
+    /// The one line that names the evidence view the gate wrote, with its digest.
+    pub evidence_view: &'a str,
     /// Deterministic receipt file, the only durable reviewer write target.
     pub receipt_path: &'a str,
 }
+
+/// The shape rules the finalize-check gate enforces on a review, stated for the
+/// reviewer. Each entry follows `evaluate_finalize_review_for_selection` and
+/// `validate_l4_cell` in the CLI crate, so change them together.
+const FINALIZE_REVIEW_SHAPE_RULES: [&str; 8] = [
+    "`## Review Results` holds exactly one `### Finalize Review ` heading, followed by a table whose header has the columns `Requirement`, `L1`, `L2`, `L3`, and `L4`. The data row count equals the number of lines in `## Requirements` that match `- [ ] R<digits> — ` or `- [x] R<digits> — `. Checked and unchecked boxes both count, and a requirement whose number carries a letter is not counted.",
+    "Each layer cell is `PASS`, `FAIL`, or `N/A`, then `—` with one space on each side, then a non-empty explanation.",
+    "Cell content must not contain the `|` character. The row is split at every `|`, so the extra columns are rejected as a cell format error or an L4 error.",
+    "L1 cannot be `N/A`, and the four layer cells of a row cannot all be `N/A`.",
+    "The text after the separator in an L4 cell is single-line JSON with no line break, code fence, or HTML comment marker. It is an object with only the keys `new-trust-boundaries` and `guard-preservation`, and each of these is an object with only `result`, `reason`, and `evidence`. `result` is `pass` or `not-applicable`, and `reason` is a non-empty string. `evidence` is a non-empty array of distinct `path:line` strings, also when `result` is `not-applicable`, and each entry names an existing file in the repository by its repository-relative path and an existing line number. When the L4 cell is `N/A`, both `result` values must be `not-applicable`. When it is `PASS`, they cannot both be `not-applicable`. It cannot be `FAIL`.",
+    "The documentation L1 rule applies to a requirement row when every Test Plan row mapped to it has the Type `documentation`, `grep`, or `manual`, and either at least one of them is `documentation` or `grep`, or the verification layers of every task are only `contract-doc`. L1 of such a row must contain the words `diff` and `output` and cite every documentation command that was actually selected.",
+    "A code span in L1 that contains an underscore and looks like an identifier must be found in a `.rs` file under `crates/`. This check is skipped when the repository has no `crates/` directory.",
+    "Exactly one `Review Independence:` line follows the table. For a review produced through dispatch, its value must exactly equal the required value, which is `full` for a dispatched review and `DEGRADED_HOST_SUBAGENT` for a host-subagent review.",
+];
 
 fn require_line(value: &str, name: &'static str) -> Result<(), FinalizeReviewError> {
     if value.trim().is_empty() || value.chars().any(char::is_control) {
@@ -1684,7 +2235,7 @@ fn require_line(value: &str, name: &'static str) -> Result<(), FinalizeReviewErr
 }
 
 /// Assemble the fresh-context spec for the plan-level Sequence 1 review. It holds
-/// the four permitted source sections, the authoritative command, the bounded
+/// the four permitted source sections, the evidence view reference, the bounded
 /// reviewer fragment, and a receipt-only write instruction. It never reads the
 /// execution prompt, so status, receipts, and verdict history cannot enter it.
 pub fn assemble_finalize_review_spec(
@@ -1696,11 +2247,11 @@ pub fn assemble_finalize_review_spec(
     require_line(input.git_branch, "git_branch")?;
     require_line(input.git_head, "git_head")?;
     require_line(input.contract_source, "contract_source")?;
-    require_line(input.authoritative_command, "authoritative_command")?;
+    require_line(input.evidence_view, "evidence_view")?;
     require_line(input.receipt_path, "receipt_path")?;
-    if input.authoritative_command.contains('`') || input.receipt_path.contains('`') {
+    if input.evidence_view.contains('`') || input.receipt_path.contains('`') {
         return Err(FinalizeReviewError::InvalidInput(
-            "backtick in command or path",
+            "backtick in evidence view or path",
         ));
     }
     let sources = input.sources;
@@ -1728,12 +2279,10 @@ pub fn assemble_finalize_review_spec(
     md.push_str("## Dispatched Reviewer Boundary\n\n");
     md.push_str("You are the independent reviewer for Sequence 1 of the finalize procedure. Do the review below and stop.\n");
     md.push_str("DO NOT load or execute any workflow `SKILL.md` file. DO NOT run any `gal` subcommand that changes lifecycle or control-plane state, such as `pipeline`, `finalize`, `wrap-up`, or `init`.\n");
-    md.push_str("The authoritative command below may invoke GAL as part of its own checks. Run it exactly as written.\n");
     md.push_str("Fresh context means a new session. It does not mean a different model or an isolated filesystem.\n\n");
     md.push_str("## Receipt-Only Scope\n\n");
     md.push_str(&format!(
         "The only durable file you may create or modify is the receipt `{}`. \
-         The authoritative command may produce normal build artifacts. \
          Never commit, merge, tag, push, delete plans, or edit the execution prompt, the source plan, or `.dev/state.md`. \
          A review that finds no problem still ends with a receipt and no product change.\n\n",
         input.receipt_path
@@ -1748,12 +2297,8 @@ pub fn assemble_finalize_review_spec(
     ] {
         md.push_str(&format!("### {title}\n\n{}\n\n", body.trim()));
     }
-    md.push_str("## Authoritative Command\n\n");
-    md.push_str("Run this command once during the review and cite its live output.\n\n");
-    md.push_str(&format!(
-        "```\n{}\n```\n\n",
-        input.authoritative_command.trim()
-    ));
+    md.push_str("## Evidence View\n\n");
+    md.push_str(&format!("{}\n\n", input.evidence_view.trim()));
     md.push_str("## Finalize Review Contract\n\n");
     md.push_str(&format!("Source: {}\n\n", input.contract_source));
     md.push_str(&fragment);
@@ -1770,6 +2315,12 @@ pub fn assemble_finalize_review_spec(
          Write the receipt file before you finish.\n\n",
         receipt = input.receipt_path
     ));
+    md.push_str("## Review Shape Rules\n\n");
+    md.push_str("The finalize-check gate rejects a review that breaks any of these rules.\n\n");
+    for rule in FINALIZE_REVIEW_SHAPE_RULES {
+        md.push_str(&format!("- {rule}\n"));
+    }
+    md.push('\n');
     md.push_str("## Writing Quality\n\n");
     md.push_str(WRITING_QUALITY_BLOCK);
     md.push_str("## IMPORTANT: Commit Boundary\n\n");
@@ -1982,6 +2533,91 @@ pub fn validate_repo_path(path: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn commit_note_hash_extracts_only_hex() {
+        let tid = |n: u32| format!("T-{n:02}");
+        assert_eq!(
+            commit_note_hash(&format!("- [x] {} — do thing. *(ff62d9c)*", tid(1))),
+            Some("ff62d9c".to_string())
+        );
+        assert_eq!(
+            commit_note_hash(&format!("- [x] {} — verify. *(verify-only)*", tid(5))),
+            None
+        );
+        assert_eq!(
+            commit_note_hash(&format!("- [ ] {} — pending *(ff62d9c)*", tid(2))),
+            None
+        );
+    }
+
+    fn acceptance_evidence_shape_error(evidence: &str) -> String {
+        let task = format!("T-{:02}", 1);
+        let prompt = format!(
+            "# Plan\n\n## Tasks\n- [ ] {task} — final validation.\n  - **Acceptance Contract**: {{\"version\":1,\"mode\":\"final-only\"}}\n"
+        );
+        let receipt =
+            format!("### [{task}] 2026-11-18\nVerdict: PASS\nAcceptance Evidence: {evidence}\n");
+        match validate_acceptance_evidence(&prompt, &task, &receipt) {
+            Err(PipelineError::Dispatch(message)) => message,
+            other => panic!("expected a dispatch error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn acceptance_evidence_shape_names_field_when_results_is_object() {
+        let message = acceptance_evidence_shape_error(
+            r#"{"version":1,"mode":"final-only","selected":["case"],"completed":["case"],"failed":[],"results":{"path":"result.json"},"differential":null}"#,
+        );
+        assert!(message.contains("`results`"), "{message}");
+    }
+
+    #[test]
+    fn acceptance_evidence_shape_names_field_and_index_when_item_is_object() {
+        let message = acceptance_evidence_shape_error(
+            r#"{"version":1,"mode":"final-only","selected":["case",{"name":"x"}],"completed":["case"],"failed":[],"results":["result.json"],"differential":null}"#,
+        );
+        assert!(message.contains("`selected[1]`"), "{message}");
+    }
+
+    #[test]
+    fn acceptance_evidence_shape_names_field_when_selected_is_not_array() {
+        let message = acceptance_evidence_shape_error(
+            r#"{"version":1,"mode":"final-only","selected":"case","completed":["case"],"failed":[],"results":["result.json"],"differential":null}"#,
+        );
+        assert!(message.contains("`selected`"), "{message}");
+        assert!(message.contains("array"), "{message}");
+    }
+
+    #[test]
+    fn acceptance_evidence_shape_names_field_when_array_is_empty() {
+        let message = acceptance_evidence_shape_error(
+            r#"{"version":1,"mode":"final-only","selected":["case"],"completed":[],"failed":[],"results":["result.json"],"differential":null}"#,
+        );
+        assert!(message.contains("`completed`"), "{message}");
+        assert!(message.contains("must not be empty"), "{message}");
+    }
+
+    #[test]
+    fn acceptance_evidence_shape_names_unequal_item_and_index() {
+        let message = acceptance_evidence_shape_error(
+            r#"{"version":1,"mode":"final-only","selected":["a","b"],"completed":["a","c"],"failed":[],"results":["result.json"],"differential":null}"#,
+        );
+        assert!(message.contains("`selected[1]`"), "{message}");
+        assert!(message.contains("`b`"), "{message}");
+    }
+
+    #[test]
+    fn acceptance_evidence_shape_accepts_valid_input() {
+        let task = format!("T-{:02}", 1);
+        let prompt = format!(
+            "# Plan\n\n## Tasks\n- [ ] {task} — final validation.\n  - **Acceptance Contract**: {{\"version\":1,\"mode\":\"final-only\"}}\n"
+        );
+        let receipt = format!(
+            "### [{task}] 2026-11-18\nVerdict: PASS\nAcceptance Evidence: {{\"version\":1,\"mode\":\"final-only\",\"selected\":[\"case\"],\"completed\":[\"case\"],\"failed\":[],\"results\":[\"result.json\"],\"differential\":null}}\n"
+        );
+        validate_acceptance_evidence(&prompt, &task, &receipt).unwrap();
+    }
+
     // Composed task identifiers exercise the real format without leaving stale plan references.
     fn tid(n: u32) -> String {
         format!("T-{:03}", n)
@@ -2153,6 +2789,35 @@ P0
     }
 
     #[test]
+    fn command_span_exclusion_drops_only_the_excluded_span() {
+        let text = "Edit `crates/a/src/lib.rs` and `crates/a/src/my file.rs`, then run `cargo test -p a/b`.";
+        let paths = backtick_paths_excluding(text, &|raw| raw.trim_start().starts_with("cargo "));
+        assert_eq!(
+            paths,
+            vec!["crates/a/src/lib.rs", "crates/a/src/my file.rs"]
+        );
+    }
+
+    #[test]
+    fn command_span_exclusion_drops_every_brace_variant_of_an_excluded_span() {
+        let text = "Files: `crates/{cli,dispatch}/src/a.rs` and `tools/{x,y}/run.sh`";
+        let paths = backtick_paths_excluding(text, &|raw| raw.starts_with("tools/"));
+        assert_eq!(
+            paths,
+            vec!["crates/cli/src/a.rs", "crates/dispatch/src/a.rs"]
+        );
+    }
+
+    #[test]
+    fn command_span_exclusion_with_no_exclusion_matches_existing_results() {
+        let text = "Targets: `crates/a/src/lib.rs`, `CLAUDE.md`, `crates/{b,c}/x.rs`, `cargo test -p a/b`.";
+        assert_eq!(
+            backtick_paths_excluding(text, &|_| false),
+            backtick_paths(text)
+        );
+    }
+
+    #[test]
     fn extract_affected_file_paths_falls_back_to_files_section() {
         let prompt = format!(
             "\
@@ -2180,8 +2845,7 @@ P0
             "## Files to Create or Modify\n\n- `src/allowed.rs`\n\n## Tasks\n\n- [ ] {id}x malformed `src/leak.rs`\n"
         );
         assert!(extract_plan_task_goal(&prompt, &id).is_err());
-        assert!(extract_plan_affected_files(&prompt, &id).is_empty());
-        assert!(extract_plan_affected_file_paths(&prompt, &id).is_empty());
+        assert!(parse_plan_task_files(&prompt, &id).is_err());
         assert_eq!(
             extract_affected_file_paths(&prompt, &id),
             vec!["src/allowed.rs"]
@@ -2206,20 +2870,13 @@ P0
         ];
         for neighbor in &neighbors {
             let prompt = format!(
-                "## Files to Create or Modify\n\n- `src/allowed.rs`\n- `src/forbidden.rs`\n\n## Tasks\n\n- [ ] {id} allowed `src/allowed.rs`\n{neighbor}\n"
+                "## Files to Create or Modify\n\n- `src/allowed.rs`\n- `src/forbidden.rs`\n\n## Tasks\n\n- [ ] {id} allowed `src/allowed.rs`\n  - **Files**: `src/allowed.rs`\n{neighbor}\n"
             );
             assert!(
                 extract_plan_task_goal(&prompt, &id).is_err(),
                 "goal accepted: {neighbor:?}"
             );
-            assert!(
-                extract_plan_affected_files(&prompt, &id).is_empty(),
-                "files leaked: {neighbor:?}"
-            );
-            assert!(
-                extract_plan_affected_file_paths(&prompt, &id).is_empty(),
-                "paths leaked: {neighbor:?}"
-            );
+            assert!(parse_plan_task_files(&prompt, &id).is_err());
             let input = TaskSpecInput {
                 task_scope: &id,
                 phase: "implement",
@@ -2248,24 +2905,14 @@ P0
             format!("-[ ] {next} valid `src/next.rs`"),
             format!("-\t[x] {next} valid `src/next.rs`"),
         ] {
-            let prompt = format!("## Tasks\n\n- [ ] {id} allowed `src/allowed.rs`\n{neighbor}\n");
+            let prompt = format!(
+                "## Tasks\n\n- [ ] {id} allowed\n  - **Files**: `src/allowed.rs`\n{neighbor}\n"
+            );
             assert_eq!(
-                extract_plan_affected_file_paths(&prompt, &id),
+                parse_plan_task_files(&prompt, &id).unwrap(),
                 vec!["src/allowed.rs"]
             );
         }
-    }
-
-    #[test]
-    fn strict_plan_extraction_preserves_valid_pathless_fallback() {
-        let id = format!("T-{:02}", 8);
-        let prompt = format!(
-            "## Files to Create or Modify\n\n- `src/allowed.rs`\n\n## Tasks\n\n- [ ] {id} — pathless task\n"
-        );
-        assert_eq!(
-            extract_plan_affected_file_paths(&prompt, &id),
-            vec!["src/allowed.rs"]
-        );
     }
 
     #[test]
@@ -2273,19 +2920,15 @@ P0
         for (open, close) in [("```rust", "```"), ("~~~rust", "~~~")] {
             let id = format!("T-{:02}", 12);
             let prompt = format!(
-                "## Examples\n\n{open}\n## Tasks\n- [ ] {id} — fenced duplicate `src/fenced.rs`\n{close}\n\n## Files to Create or Modify\n\n- `src/fenced.rs`\n- `src/real.rs`\n\n## Tasks\n\n- [ ] {id} — real task `src/real.rs`\n"
+                "## Examples\n\n{open}\n## Tasks\n- [ ] {id} — fenced duplicate `src/fenced.rs`\n{close}\n\n## Files to Create or Modify\n\n- `src/fenced.rs`\n- `src/real.rs`\n\n## Tasks\n\n- [ ] {id} — real task\n  - **Files**: `src/real.rs`\n"
             );
 
             let goal = extract_plan_task_goal(&prompt, &id).unwrap();
             assert!(goal.contains("real task"));
             assert!(!goal.contains("fenced duplicate"));
             assert_eq!(
-                extract_plan_affected_file_paths(&prompt, &id),
+                parse_plan_task_files(&prompt, &id).unwrap(),
                 vec!["src/real.rs"]
-            );
-            assert_eq!(
-                extract_plan_affected_files(&prompt, &id),
-                vec!["- `src/real.rs`"]
             );
         }
     }
@@ -2299,83 +2942,41 @@ P0
             );
 
             assert!(extract_plan_task_goal(&prompt, &id).is_err());
-            assert!(extract_plan_affected_files(&prompt, &id).is_empty());
-            assert!(extract_plan_affected_file_paths(&prompt, &id).is_empty());
+            assert!(parse_plan_task_files(&prompt, &id).is_err());
         }
     }
 
     #[test]
     fn strict_plan_file_extractors_fail_closed_for_absent_or_invalid_ids() {
         let prompt = format!(
-            "## Files to Create or Modify\n\n- `src/allowed.rs`\n\n## Tasks\n\n- [ ] {} — existing task\n",
+            "## Files to Create or Modify\n\n- `src/allowed.rs`\n\n## Tasks\n\n- [ ] {} — existing task\n  - **Files**: `src/allowed.rs`\n",
             tid(14)
         );
 
         let absent_id = tid(99);
         let short_id = format!("{}-1", 'T');
         for task_id in [absent_id.as_str(), short_id.as_str(), "invalid"] {
-            assert!(extract_plan_affected_files(&prompt, task_id).is_empty());
-            assert!(extract_plan_affected_file_paths(&prompt, task_id).is_empty());
+            assert!(parse_plan_task_files(&prompt, task_id).is_err());
         }
-    }
-
-    #[test]
-    fn strict_file_extraction_ignores_fenced_files_section_before_real_section() {
-        let id = format!("T-{:02}", 18);
-        let prompt = format!(
-            "```markdown\n## Files to Create or Modify\n- `src/fenced.rs`\n```\n\n## Files to Create or Modify\n- `src/real.rs`\n\n## Tasks\n- [ ] {id} — Update `src/real.rs`.\n"
-        );
-
-        assert_eq!(
-            extract_plan_affected_file_paths(&prompt, &id),
-            vec!["src/real.rs"]
-        );
-    }
-
-    #[test]
-    fn strict_file_extraction_ignores_fenced_rows_inside_files_section() {
-        let id = format!("T-{:02}", 19);
-        let prompt = format!(
-            "## Files to Create or Modify\n```text\n- `src/fenced.rs`\n```\n- `src/real.rs`\n\n## Tasks\n- [ ] {id} — Update `src/real.rs`.\n"
-        );
-
-        assert_eq!(
-            extract_plan_affected_file_paths(&prompt, &id),
-            vec!["src/real.rs"]
-        );
     }
 
     #[test]
     fn strict_file_extraction_filters_unrelated_path_sharing_a_row() {
         let id = format!("T-{:02}", 20);
         let prompt = format!(
-            "## Files to Create or Modify\n- `src/real.rs` and `examples/unrelated.rs` — task path plus example path\n\n## Tasks\n- [ ] {id} — Update `src/real.rs`.\n"
+            "## Files to Create or Modify\n- `src/real.rs` and `examples/unrelated.rs` — task path plus example path\n\n## Tasks\n- [ ] {id} — Update.\n  - **Files**: `src/real.rs`\n"
         );
 
-        assert_eq!(
-            extract_plan_affected_files(&prompt, &id),
-            vec!["- `src/real.rs`"]
-        );
-        assert_eq!(
-            extract_plan_affected_file_paths(&prompt, &id),
-            vec!["src/real.rs"]
-        );
+        let spec = assemble_plan_task_spec(&strict_input(&prompt, &id)).unwrap();
+        assert!(spec.markdown.contains("- `src/real.rs`"));
+        assert!(!spec.markdown.contains("examples/unrelated.rs"));
     }
 
     #[test]
     fn strict_file_extraction_filters_paths_in_row_descriptions() {
         let id = format!("T-{:02}", 22);
         let prompt = format!(
-            "## Files to Create or Modify\n- `src/real.rs` — references `src/unrelated.rs`\n\n## Tasks\n- [ ] {id} — Update `src/real.rs`.\n"
-        );
-
-        assert_eq!(
-            extract_plan_affected_files(&prompt, &id),
-            vec!["- `src/real.rs`"]
-        );
-        assert_eq!(
-            extract_plan_affected_file_paths(&prompt, &id),
-            vec!["src/real.rs"]
+            "## Files to Create or Modify\n- `src/real.rs` — references `src/unrelated.rs`\n\n## Tasks\n- [ ] {id} — Update `src/real.rs`.\n  - **Files**: `src/real.rs`\n"
         );
 
         let input = TaskSpecInput {
@@ -2394,19 +2995,6 @@ P0
         let spec = assemble_plan_task_spec(&input).unwrap();
         assert!(spec.markdown.contains("- `src/real.rs`"));
         assert!(!spec.markdown.contains("src/unrelated.rs"));
-    }
-
-    #[test]
-    fn strict_pathless_task_falls_back_only_to_unfenced_files_rows() {
-        let id = format!("T-{:02}", 21);
-        let prompt = format!(
-            "## Examples\n~~~md\n## Files to Create or Modify\n- `src/fenced.rs`\n~~~\n\n## Files to Create or Modify\n- `src/allowed.rs`\n\n## Tasks\n- [ ] {id} — A valid pathless task.\n"
-        );
-
-        assert_eq!(
-            extract_plan_affected_file_paths(&prompt, &id),
-            vec!["src/allowed.rs"]
-        );
     }
 
     // neither task block nor Files section names a path → empty Vec (pipeline
@@ -2434,10 +3022,6 @@ P0
             tid(10)
         );
         assert_eq!(
-            extract_declared_file_paths_strict(&prompt, &tid(10)),
-            vec!["docs/guide.md"]
-        );
-        assert_eq!(
             extract_affected_file_paths(&prompt, &tid(10)),
             vec!["docs/guide.md", "crates/cli/src/main.rs"]
         );
@@ -2449,7 +3033,6 @@ P0
             "## Files to Create or Modify\n\n- `crates/base/src/lib.rs`\n- `crates/dispatch/src/lib.rs`\n\n## Tasks\n\n- [ ] **{}** — A task with no backtick paths.\n",
             tid(11)
         );
-        assert!(extract_declared_file_paths_strict(&prompt, &tid(11)).is_empty());
         assert_eq!(
             extract_affected_file_paths(&prompt, &tid(11)),
             vec!["crates/base/src/lib.rs", "crates/dispatch/src/lib.rs"]
@@ -2461,10 +3044,6 @@ P0
         let prompt = format!(
             "## Files to Create or Modify\n\n- `docs/architecture.md`\n\n## Tasks\n\n- [ ] **{}** — Document the architecture in `docs/architecture.md`.\n",
             tid(12)
-        );
-        assert_eq!(
-            extract_declared_file_paths_strict(&prompt, &tid(12)),
-            vec!["docs/architecture.md"]
         );
         assert_eq!(
             extract_affected_file_paths(&prompt, &tid(12)),
@@ -2482,10 +3061,6 @@ P0
             tid(14)
         );
         assert_eq!(
-            extract_declared_file_paths_strict(&prompt, &tid(14)),
-            vec!["crates/last.rs"]
-        );
-        assert_eq!(
             extract_affected_file_paths(&prompt, &tid(14)),
             vec!["crates/last.rs"]
         );
@@ -2496,10 +3071,6 @@ P0
         let prompt = format!(
             "## Tasks\n\n- [ ] **{}** — Update the parser.\n#[allow(dead_code)]\nMore detail in `crates/pipeline/src/task_spec.rs`.\n",
             tid(15)
-        );
-        assert_eq!(
-            extract_declared_file_paths_strict(&prompt, &tid(15)),
-            vec!["crates/pipeline/src/task_spec.rs"]
         );
         assert_eq!(
             extract_affected_file_paths(&prompt, &tid(15)),
@@ -2515,16 +3086,8 @@ P0
             tid(17)
         );
         assert_eq!(
-            extract_declared_file_paths_strict(&prompt, &tid(16)),
-            vec!["crates/first.rs"]
-        );
-        assert_eq!(
             extract_affected_file_paths(&prompt, &tid(16)),
             vec!["crates/first.rs"]
-        );
-        assert_eq!(
-            extract_declared_file_paths_strict(&prompt, &tid(17)),
-            vec!["crates/second.rs"]
         );
         assert_eq!(
             extract_affected_file_paths(&prompt, &tid(17)),
@@ -2635,13 +3198,16 @@ P0
 
     #[test]
     fn phase_writeback_appends_to_the_matching_section() {
-        let task_id = tid(2);
-        let prompt = b"# Plan\n\n## Test Results\n\nold test\n\n## Review Results\n\nold review\n\n## Tasks\n";
+        let task_id = format!("{}-{:02}", 'T', 2);
+        let prompt = format!(
+            "# Plan\n\n## Test Results\n\nold test\n\n## Review Results\n\nold review\n\n## Tasks\n\n- [ ] **{task_id}** — Task.\n"
+        );
         let receipt = format!(
             "### [{task_id}] 2026-08-26\n\n**Verdict:** PASS\n**Evidence:** 3 tests passed; coverage: complete\n"
         );
         let rendered =
-            render_phase_writeback(prompt, receipt.as_bytes(), "test", &task_id).unwrap();
+            render_phase_writeback(prompt.as_bytes(), receipt.as_bytes(), "test", &task_id)
+                .unwrap();
         let text = String::from_utf8(rendered).unwrap();
         assert!(text.contains(&format!("old test\n\n### [{task_id}] 2026-08-26")));
         assert!(text.contains("## Review Results\n\nold review"));
@@ -2698,9 +3264,108 @@ P0
     }
 
     #[test]
+    fn verdict_kind_missing_or_duplicate_is_format() {
+        for receipt in [
+            "Failed: 0",
+            "Verdict: PASS\nVerdict: PASS",
+            "Verdict: FAIL\nVerdict: PASS",
+        ] {
+            assert!(
+                matches!(test_verdict(receipt), Err(VerdictError::Format(_))),
+                "{receipt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_kind_fail_or_blocked_is_semantic() {
+        for receipt in [
+            "Verdict: FAIL",
+            "Verdict: fail",
+            "Verdict: BLOCKED",
+            "Verdict: Blocked",
+        ] {
+            assert!(
+                matches!(test_verdict(receipt), Err(VerdictError::Semantic(_))),
+                "{receipt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_kind_unknown_token_is_format() {
+        for receipt in ["Verdict: PASSED", "Verdict: OK", "Verdict: FAILURE"] {
+            assert!(
+                matches!(test_verdict(receipt), Err(VerdictError::Format(_))),
+                "{receipt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_kind_audit_marker_kinds() {
+        assert!(matches!(
+            audit_verdict("no marker"),
+            Err(VerdictError::Format(_))
+        ));
+        assert!(matches!(
+            audit_verdict("<!-- AUDIT_REVIEW: CLEAR -->\n<!-- AUDIT_REVIEW: CLEAR -->"),
+            Err(VerdictError::Format(_))
+        ));
+        assert!(matches!(
+            audit_verdict("<!-- AUDIT_REVIEW: CLEAR -->\n<!-- AUDIT_REVIEW: FINDINGS-OPEN -->"),
+            Err(VerdictError::Format(_))
+        ));
+        assert!(matches!(
+            audit_verdict("<!-- AUDIT_REVIEW: FINDINGS-OPEN -->"),
+            Err(VerdictError::Semantic(_))
+        ));
+    }
+
+    #[test]
+    fn verdict_kind_display_text_is_unchanged() {
+        let cases = [
+            (
+                test_verdict("Failed: 0"),
+                "missing Verdict field".to_string(),
+            ),
+            (
+                test_verdict("Verdict: PASS\nVerdict: PASS"),
+                "duplicate Verdict fields".to_string(),
+            ),
+            (
+                test_verdict("Verdict: FAIL"),
+                format!("Verdict must be PASS, found {:?}", "FAIL"),
+            ),
+            (
+                test_verdict("Verdict: OK"),
+                format!("Verdict must be PASS, found {:?}", "OK"),
+            ),
+            (
+                audit_verdict("<!-- AUDIT_REVIEW: FINDINGS-OPEN -->"),
+                "AUDIT_REVIEW is FINDINGS-OPEN".to_string(),
+            ),
+            (
+                audit_verdict("none"),
+                "missing AUDIT_REVIEW marker".to_string(),
+            ),
+            (
+                audit_verdict("<!-- AUDIT_REVIEW: CLEAR -->\n<!-- AUDIT_REVIEW: CLEAR -->"),
+                "AUDIT_REVIEW must contain exactly one marker".to_string(),
+            ),
+        ];
+        for (result, expected) in cases {
+            let error = result.expect_err("rejection");
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(String::from(error), expected);
+        }
+    }
+
+    #[test]
     fn test_and_audit_specs_include_receipt_contract_and_dispatch_binding() {
         let id = format!("T-{:02}", 8);
-        let body = format!("## Tasks\n\n- [ ] {id} — Verify the pipeline.\n");
+        let body =
+            format!("## Tasks\n\n- [ ] {id} — Verify the pipeline.\n  - **Files**: `src/lib.rs`\n");
         let mut input = strict_input(&body, &id);
         input.phase = "test";
         let spec = assemble_plan_task_spec(&input).unwrap().markdown;
@@ -2822,9 +3487,9 @@ P0
 
     #[test]
     fn phase_writeback_appends_retry_after_existing_attempt() {
-        let task_id = tid(2);
+        let task_id = format!("{}-{:02}", 'T', 2);
         let prompt = format!(
-            "# Plan\n\n## Test Results\n\n### [{task_id}] 2026-08-25\n\n**Verdict:** FAIL\n**Evidence:** first attempt\n\n## Tasks\n"
+            "# Plan\n\n## Test Results\n\n### [{task_id}] 2026-08-25\n\n**Verdict:** FAIL\n**Evidence:** first attempt\n\n## Tasks\n\n- [ ] **{task_id}** — Task.\n"
         );
         let receipt = format!(
             "### [{task_id}] 2026-08-26\n\n**Verdict:** PASS\n**Evidence:** retry attempt\n"
@@ -2840,12 +3505,15 @@ P0
 
     #[test]
     fn phase_writeback_accepts_headings_inside_fenced_payload() {
-        let task_id = tid(2);
-        let prompt = b"# Plan\n\n## Test Results\n\n## Tasks\n";
+        let task_id = format!("{}-{:02}", 'T', 2);
+        let prompt =
+            format!("# Plan\n\n## Test Results\n\n## Tasks\n\n- [ ] **{task_id}** — Task.\n");
         let receipt = format!(
             "### [{task_id}] 2026-08-26\n\n**Verdict:** PASS\n**Evidence:** coverage: complete\n\n```markdown\n## Example\n### Nested example\n```\n"
         );
-        assert!(render_phase_writeback(prompt, receipt.as_bytes(), "test", &task_id).is_ok());
+        assert!(
+            render_phase_writeback(prompt.as_bytes(), receipt.as_bytes(), "test", &task_id).is_ok()
+        );
     }
 
     #[test]
@@ -3644,7 +4312,7 @@ P0
     fn canonical_plan_and_generic_assembly_render_identically() {
         let scope = format!("T-{:02}", 1);
         let body = format!(
-            "## Files to Create or Modify\n\n- `crates/pipeline/src/lib.rs`\n\n## Tasks\n\n- [ ] {scope} — Update `crates/pipeline/src/lib.rs`.\n"
+            "## Files to Create or Modify\n\n- `crates/pipeline/src/lib.rs`\n\n## Tasks\n\n- [ ] {scope} — Update `crates/pipeline/src/lib.rs`.\n  - **Files**: `crates/pipeline/src/lib.rs`\n"
         );
         let input = base_input(&body, &scope, "implement");
 
@@ -3710,16 +4378,13 @@ P0
         ];
         for neighbor in &neighbors {
             let prompt = format!(
-                "## Files to Create or Modify\n\n- `src/allowed.rs`\n- `src/forbidden.rs`\n\n## Tasks\n\n- [ ] {id} allowed `src/allowed.rs`\n{neighbor}\n"
+                "## Files to Create or Modify\n\n- `src/allowed.rs`\n- `src/forbidden.rs`\n\n## Tasks\n\n- [ ] {id} allowed `src/allowed.rs`\n  - **Files**: `src/allowed.rs`\n{neighbor}\n"
             );
             assert!(
                 extract_plan_task_goal(&prompt, &id).is_err(),
                 "goal accepted: {neighbor:?}"
             );
-            assert!(
-                extract_plan_affected_file_paths(&prompt, &id).is_empty(),
-                "paths leaked: {neighbor:?}"
-            );
+            assert!(parse_plan_task_files(&prompt, &id).is_err());
             assert!(
                 assemble_plan_task_spec(&strict_input(&prompt, &id)).is_err(),
                 "assembly accepted: {neighbor:?}"
@@ -3732,15 +4397,29 @@ P0
         let id = format!("T-{:02}", 1);
         let other = format!("T-{:02}", 3);
         let prompt = format!(
-            "## Tasks\n\n- [ ] {id} — allowed `src/allowed.rs`\n  - **Depends on**: {other}.\n  - Tests cover the old t-test helper.\n  1. Step one.\n"
+            "## Tasks\n\n- [ ] {id} — allowed\n  - **Depends on**: {other}.\n  - Tests cover the old t-test helper.\n  1. Step one.\n  - **Files**: `src/allowed.rs`\n"
         );
         let goal = extract_plan_task_goal(&prompt, &id).unwrap();
         assert!(goal.contains("Depends on"));
         assert!(goal.contains("Step one."));
         assert_eq!(
-            extract_plan_affected_file_paths(&prompt, &id),
+            parse_plan_task_files(&prompt, &id).unwrap(),
             vec!["src/allowed.rs"]
         );
+    }
+
+    #[test]
+    fn allowlist_rows_skip_fenced_files_sections_and_rows() {
+        let id = format!("T-{:02}", 18);
+        let prompt = format!(
+            "```markdown\n## Files to Create or Modify\n- `src/real.rs` — fenced section\n```\n\n## Files to Create or Modify\n```text\n- `src/real.rs` — fenced row\n```\n- `src/real.rs` — real row\n\n## Tasks\n- [ ] {id} — Update.\n  - **Files**: `src/real.rs`\n"
+        );
+        let spec = assemble_plan_task_spec(&strict_input(&prompt, &id))
+            .unwrap()
+            .markdown;
+        assert!(spec.contains("- `src/real.rs` — real row"), "{spec}");
+        assert!(!spec.contains("fenced section"), "{spec}");
+        assert!(!spec.contains("fenced row"), "{spec}");
     }
 
     #[test]
@@ -3748,13 +4427,13 @@ P0
         let id = format!("T-{:02}", 4);
         let other = format!("T-{:02}", 5);
         let prompt = format!(
-            "## Files to Create or Modify\n\n- `src/first.rs`\n- `src/second.rs`\n\n## Tasks\n\n- [x] {id} — first `src/first.rs`\n- [ ] {other} — other `src/other.rs`\n- [ ] **{id}** — second `src/second.rs`\n"
+            "## Files to Create or Modify\n\n- `src/first.rs`\n- `src/second.rs`\n\n## Tasks\n\n- [x] {id} — first\n  - **Files**: `src/first.rs`\n- [ ] {other} — other\n  - **Files**: `src/other.rs`\n- [ ] **{id}** — second\n  - **Files**: `src/second.rs`\n"
         );
         assert!(extract_plan_task_goal(&prompt, &id).is_err());
-        assert!(extract_plan_affected_file_paths(&prompt, &id).is_empty());
+        assert!(parse_plan_task_files(&prompt, &id).is_err());
         assert!(assemble_plan_task_spec(&strict_input(&prompt, &id)).is_err());
         assert_eq!(
-            extract_plan_affected_file_paths(&prompt, &other),
+            parse_plan_task_files(&prompt, &other).unwrap(),
             vec!["src/other.rs"]
         );
     }
@@ -3809,7 +4488,7 @@ mod finalize_review_tests {
             sources: &sources,
             contract_body,
             contract_source: "plugins/gal-core/commands/gal-finalize/SKILL.template.md",
-            authoritative_command: "cargo test --workspace",
+            evidence_view: "Evidence view: path=demo/evidence-view.md sha256=0f",
             receipt_path: ".dev/pipeline/demo-plan/finalize-review/review.receipt.md",
         })
     }
@@ -3822,7 +4501,7 @@ mod finalize_review_tests {
             "R1 — Do the thing.",
             "It lands.",
             "| PROBE-A | unit |",
-            "cargo test --workspace",
+            "Evidence view: path=demo/evidence-view.md sha256=0f",
             "**Permitted inputs.** The plan Goal.",
             "**Forbidden inputs.** Every receipt.",
             "review.receipt.md",
@@ -3838,6 +4517,31 @@ mod finalize_review_tests {
         assert!(!spec.contains("Task Goal"));
         assert!(spec.contains("Receipt-Only Scope"));
         assert!(spec.contains("Review Independence: full"));
+    }
+
+    #[test]
+    fn finalize_review_evidence_contract_states_every_shape_rule() {
+        let spec = assemble_with(&contract()).unwrap().markdown;
+        for sentence in [
+            // Rule 1: one heading, the table header, and the row count.
+            "`## Review Results` holds exactly one `### Finalize Review ` heading, followed by a table whose header has the columns `Requirement`, `L1`, `L2`, `L3`, and `L4`. The data row count equals the number of lines in `## Requirements` that match `- [ ] R<digits> — ` or `- [x] R<digits> — `. Checked and unchecked boxes both count, and a requirement whose number carries a letter is not counted.",
+            // Rule 2: the layer cell format.
+            "Each layer cell is `PASS`, `FAIL`, or `N/A`, then `—` with one space on each side, then a non-empty explanation.",
+            // Rule 3: no pipe inside a cell.
+            "Cell content must not contain the `|` character.",
+            // Rule 4: where N/A is refused.
+            "L1 cannot be `N/A`, and the four layer cells of a row cannot all be `N/A`.",
+            // Rule 5: the L4 JSON.
+            "The text after the separator in an L4 cell is single-line JSON with no line break, code fence, or HTML comment marker. It is an object with only the keys `new-trust-boundaries` and `guard-preservation`, and each of these is an object with only `result`, `reason`, and `evidence`. `result` is `pass` or `not-applicable`, and `reason` is a non-empty string. `evidence` is a non-empty array of distinct `path:line` strings, also when `result` is `not-applicable`, and each entry names an existing file in the repository by its repository-relative path and an existing line number. When the L4 cell is `N/A`, both `result` values must be `not-applicable`. When it is `PASS`, they cannot both be `not-applicable`. It cannot be `FAIL`.",
+            // Rule 6: documentation L1.
+            "The documentation L1 rule applies to a requirement row when every Test Plan row mapped to it has the Type `documentation`, `grep`, or `manual`, and either at least one of them is `documentation` or `grep`, or the verification layers of every task are only `contract-doc`. L1 of such a row must contain the words `diff` and `output` and cite every documentation command that was actually selected.",
+            // Rule 7: identifier code spans.
+            "A code span in L1 that contains an underscore and looks like an identifier must be found in a `.rs` file under `crates/`. This check is skipped when the repository has no `crates/` directory.",
+            // Rule 8: the independence line.
+            "Exactly one `Review Independence:` line follows the table. For a review produced through dispatch, its value must exactly equal the required value, which is `full` for a dispatched review and `DEGRADED_HOST_SUBAGENT` for a host-subagent review.",
+        ] {
+            assert!(spec.contains(sentence), "missing shape rule: {sentence}");
+        }
     }
 
     #[test]
@@ -3877,7 +4581,7 @@ mod finalize_review_tests {
             sources: &sources,
             contract_body: &contract,
             contract_source: "src",
-            authoritative_command: "cargo test",
+            evidence_view: "Evidence view: path=v.md sha256=0f",
             receipt_path: "r.md",
         };
         assert!(assemble_finalize_review_spec(&base).is_ok());
@@ -3888,10 +4592,10 @@ mod finalize_review_tests {
             FinalizeReviewError::InvalidInput("receipt_path")
         );
         let mut multiline = base.clone();
-        multiline.authoritative_command = "cargo test\nrm -rf x";
+        multiline.evidence_view = "Evidence view: path=v.md\nsha256=0f";
         assert!(assemble_finalize_review_spec(&multiline).is_err());
         let mut fenced = base.clone();
-        fenced.authoritative_command = "echo ```";
+        fenced.evidence_view = "Evidence view: ```";
         assert!(assemble_finalize_review_spec(&fenced).is_err());
     }
 

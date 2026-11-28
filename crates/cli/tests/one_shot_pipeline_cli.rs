@@ -222,7 +222,7 @@ fn guarded_fixture() -> (TempDir, TempDir, TempDir, TempDir, PathBuf) {
     fs::write(
         &prompt,
         format!(
-            "# Route fixture\n\n## Files to Create or Modify\n\n- `route-evidence-target.txt`\n\n## Tasks\n\n- [ ] {task} — Run routed attempt.\n  - Targets: `route-evidence-target.txt`\n  - Change: Update the fixture target.\n  - Acceptance: The fixture target contains the executor result.\n  - **Verification Impact**: {{\"contract_docs\":false,\"code_logic\":true,\"cli_surface\":true,\"cross_boundary\":false}}\n\n## Verification Map\n\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {task} | unit | cargo test -p gal-cli --test one_shot_pipeline_cli | pass | TESTER | test output |\n| {task} | cli | cargo test -p gal-cli --test one_shot_pipeline_cli | pass | TESTER | test output |\n\n## Test Plan\n\n{probe} route fixture\n\n## Status\n\nWorkflow: IMPLEMENT\n"
+            "# Route fixture\n\n## Files to Create or Modify\n\n- `route-evidence-target.txt`\n\n## Tasks\n\n- [ ] {task} — Run routed attempt.\n  - Targets: `route-evidence-target.txt`\n  - **Files**: `route-evidence-target.txt`\n  - Change: Update the fixture target.\n  - Acceptance: The fixture target contains the executor result.\n  - **Verification Impact**: {{\"contract_docs\":false,\"code_logic\":true,\"cli_surface\":true,\"cross_boundary\":false}}\n\n## Verification Map\n\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {task} | unit | cargo test -p gal-cli --test one_shot_pipeline_cli | pass | TESTER | test output |\n| {task} | cli | cargo test -p gal-cli --test one_shot_pipeline_cli | pass | TESTER | test output |\n\n## Test Plan\n\n{probe} route fixture\n\n## Status\n\nWorkflow: IMPLEMENT\n"
         ),
     )
     .unwrap();
@@ -638,6 +638,31 @@ fn guarded_fix_phase_accepts_one_shot_route_flags_before_prompt_validation() {
     );
 }
 
+fn assert_pipeline_dir_holds_only_custody(dir: &std::path::Path) {
+    if !dir.exists() {
+        return;
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    for file in &files {
+        let name = file.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.contains("lock") || name.contains("custody"),
+            "only custody files may exist before the claim: {files:?}"
+        );
+    }
+}
+
 #[test]
 fn finalize_review_accepts_routed_overrides_before_prompt_validation() {
     let (temp, output) = run_pipeline(
@@ -655,7 +680,7 @@ fn finalize_review_accepts_routed_overrides_before_prompt_validation() {
         stderr.contains("prompt") || stderr.contains("plan"),
         "route parsing should reach prompt validation: {stderr}"
     );
-    assert!(!temp.path().join("workdir/.dev/pipeline").exists());
+    assert_pipeline_dir_holds_only_custody(&temp.path().join("workdir/.dev/pipeline"));
 }
 
 #[test]
@@ -678,7 +703,7 @@ fn finalize_review_rejects_host_selector_before_claim() {
         stderr.contains("finalize-review accepts routed one-shot overrides only"),
         "{stderr}"
     );
-    assert!(!temp.path().join("workdir/.dev/pipeline").exists());
+    assert_pipeline_dir_holds_only_custody(&temp.path().join("workdir/.dev/pipeline"));
 }
 
 #[test]
@@ -723,7 +748,7 @@ fn converge_rejects_route_flags_before_claim() {
         stderr.contains("converge does not accept one-shot route options"),
         "{stderr}"
     );
-    assert!(!temp.path().join("workdir/.dev/pipeline").exists());
+    assert_pipeline_dir_holds_only_custody(&temp.path().join("workdir/.dev/pipeline"));
 }
 
 #[test]

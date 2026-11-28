@@ -71,12 +71,24 @@ time. Restate the in-force per-task quality questions and answer them for every
 converted task so the pipeline task-check gate accepts the tasks without routing
 them back through the GAL planning chain.
 
-Require every `### T-NN` detail block under `## Tasks` to name each affected file
-as a backtick path. Collect the same paths in `## Files to Create or Modify`, also
-as backtick paths. `pipeline::task_spec::extract_affected_file_paths` recognizes
-these backtick paths and returns an empty list when neither the task detail nor the
-files section contains one; an empty list makes boundary checking report
-`boundary-allowlist` as `NotRun`, so never omit the paths.
+Require every task under `## Tasks` to carry a canonical `**Files**:` field as an
+indented sub-item of its `- [ ] T-NN` checkbox item.
+Put the Files field before any third-level or deeper heading.
+The task block ends at the next task item or at such a heading. Each entry is a
+backtick path, optionally followed by a colon and a description:
+
+```markdown
+- [ ] T-NN — <task title>
+  - **Files**:
+    - `path/to/file`: <what changes here>
+```
+
+Only these paths authorize the task. `boundary-check`, `prompt-check` and the
+dispatched worker refuse a task whose Files field is missing or malformed, so never
+omit the field. Give every task one `### T-NN` detail block under `## Tasks`,
+outside any code fence, because the assembly dry run requires it. Place the block
+after the task's checkbox item and all its sub-items. Collect the same paths in
+`## Files to Create or Modify`, also as backtick paths.
 
 Synthesize one `## Test Plan` row for every generated task from the source plan's
 acceptance criteria. Each row must name the task and an observable probe or expected
@@ -129,7 +141,8 @@ sections:
    marker only after that review approves the current stub. A revise or blocking
    verdict has no CLEAR marker.
 8. `## Test Plan` — mirror the prompt's per-task test-plan rows.
-9. `## Tasks` — mirror the prompt's complete task list and task detail blocks.
+9. `## Tasks` — mirror the prompt's complete task list, each task's `**Files**:`
+   field, and the task detail blocks.
 
 Running `/gal import-plan` is the owner's approval act for the imported scope. Record
 `Human approval: [approved]` for that reason. Design and business review remain

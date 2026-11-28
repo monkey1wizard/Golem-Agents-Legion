@@ -218,19 +218,15 @@ pub fn render_summary_json(run_id: &str, transport: &str, rows: &[ReportRow]) ->
 }
 
 /// Assemble the pipeline-shaped smoke task spec for one agent, reusing the
-/// real `pipeline::task_spec::assemble_task_spec` machinery (real-path
-/// fidelity — never a hand-rolled spec string). Phase is fixed to `"audit"` so
-/// the mandatory-receipt write-back clause is always present regardless of
-/// which real pipeline role the agent under test is routed to.
+/// smoke-specific task spec assembly machinery.
 pub fn assemble_smoke_spec(executor: &str, receipt_path: &str, generated: &str) -> String {
     let prompt_body = format!(
         "## Tasks\n\n\
          - [ ] T-SMOKE — Executor smoke self-test ({executor})\n\
          \x20 - Files: `{receipt_path}`\n\
          \x20 - Change: write the line `SMOKE_PASS` to the receipt file listed above \
-         to confirm this headless dispatch path works end-to-end. When the receipt instructions \
-         require a `### [T-SMOKE] YYYY-MM-DD` heading on the first line, write that heading first \
-         and `SMOKE_PASS` on the next line. Write nothing else, and do not modify any other file.\n"
+         to confirm this headless dispatch path works end-to-end. Write nothing else, \
+         and do not modify any other file.\n"
     );
     let input = pipeline::task_spec::TaskSpecInput {
         task_scope: "T-SMOKE",
@@ -245,9 +241,28 @@ pub fn assemble_smoke_spec(executor: &str, receipt_path: &str, generated: &str) 
         agent_contract_body: None,
         fix_mode: false,
     };
-    pipeline::task_spec::assemble_task_spec(&input)
+    pipeline::task_spec::assemble_smoke_task_spec(&input)
         .map(|spec| spec.markdown)
         .unwrap_or_else(|e| format!("# Executor smoke spec assembly failed: {e}"))
+}
+
+fn ssh_smoke_receipt_target(
+    receipt: &Path,
+    workdir: &Path,
+    remote_workdir: &str,
+) -> Option<String> {
+    let relative = dispatch::run::derive_receipt_rel_path(receipt, workdir)?;
+    if relative.is_empty()
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return None;
+    }
+    Some(dispatch::run::remote_receipt_path(
+        remote_workdir,
+        &relative,
+    ))
 }
 
 /// Smoke-only default model per executor, used solely to synthesize the
@@ -282,9 +297,8 @@ fn smoke_default_model(executor: &str) -> &'static str {
 }
 
 /// The synthetic routing role used for every smoke dispatch. Fixed to
-/// `"AUDITOR"` (`Phase::Audit`) purely so `assemble_smoke_spec`'s mandatory
-/// receipt clause is always present — unrelated to which real pipeline role
-/// the agent under test is routed to in the user's own config.
+/// `"AUDITOR"` (`Phase::Audit`) for the isolated smoke task, unrelated to which
+/// real pipeline role the agent under test is routed to in the user's config.
 const SMOKE_PHASE: &str = "audit";
 const SMOKE_ROLE_KEY: &str = "AUDITOR";
 
@@ -809,7 +823,6 @@ pub fn ssh_one_agent(
         };
     }
 
-    let spec = assemble_smoke_spec(executor, &receipt_path.display().to_string(), generated);
     let args = dispatch::cli::DispatchArgs {
         phase: dispatch::stage::Phase::from_str(SMOKE_PHASE)
             .unwrap_or(dispatch::stage::Phase::Audit),
@@ -824,6 +837,17 @@ pub fn ssh_one_agent(
         worker: None,
         ..Default::default()
     };
+
+    let Some(remote_receipt) =
+        ssh_smoke_receipt_target(&receipt_path, &args.workdir, remote_workdir)
+    else {
+        let mut row =
+            ssh_precondition_row(executor, auth.preflight_str(), SmokeStatus::ConfigError);
+        row.next_action_hint =
+            Some("failed to map smoke receipt to the remote workdir".to_string());
+        return row;
+    };
+    let spec = assemble_smoke_spec(executor, &remote_receipt, generated);
 
     let attempt_token = super::dispatch::new_attempt_token();
     let attempt_context = AttemptContext {
@@ -1168,10 +1192,8 @@ fn receipt_snapshot_matches(
 }
 
 /// A smoke receipt body is the single line `SMOKE_PASS`, optionally preceded
-/// by the `### [T-SMOKE] YYYY-MM-DD` heading. The smoke dispatches as an
-/// audit phase, whose generic receipt instruction requires that heading on
-/// the first line, so a compliant executor may write either form. Blank lines
-/// and CRLF line endings are tolerated. Any other content is rejected.
+/// by the `### [T-SMOKE] YYYY-MM-DD` heading. Blank lines and CRLF line endings
+/// are tolerated. Any other content is rejected.
 fn is_smoke_receipt_body(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
@@ -2030,6 +2052,37 @@ mod tests {
         );
         assert!(spec.contains("/tmp/receipt.md"));
         assert!(spec.contains("T-SMOKE"));
+        assert!(!spec.contains("one-line verdict"));
+    }
+
+    #[test]
+    fn ssh_smoke_target_uses_dispatch_workdir_and_preserves_local_spec() {
+        let root = std::env::temp_dir().join("smoke-report-root");
+        let store = RunStore::new(root.clone(), "20261117-120000Z".into(), "ssh");
+        let receipt = store.receipts_dir().join("codex.receipt.md");
+        let args = dispatch::cli::DispatchArgs {
+            workdir: root,
+            ..Default::default()
+        };
+        let target = ssh_smoke_receipt_target(&receipt, &args.workdir, "/remote/checkout").unwrap();
+        assert_eq!(
+            target,
+            "/remote/checkout/20261117/test-executor-smoke-120000Z/ssh/receipts/codex.receipt.md"
+        );
+        let remote_spec = assemble_smoke_spec("codex", &target, "now");
+        assert!(remote_spec.contains(&target));
+        assert!(!remote_spec.contains(&receipt.display().to_string()));
+        let local = receipt.display().to_string();
+        assert!(assemble_smoke_spec("codex", &local, "now").contains(&local));
+    }
+
+    #[test]
+    fn ssh_smoke_target_rejects_unmappable_or_empty_receipts() {
+        let root = std::env::temp_dir().join("smoke-report-root");
+        let outside = std::env::temp_dir().join("outside-receipt.md");
+        assert!(ssh_smoke_receipt_target(&outside, &root, "/remote").is_none());
+        assert!(ssh_smoke_receipt_target(&root, &root, "/remote").is_none());
+        assert!(ssh_smoke_receipt_target(&root.join("../outside"), &root, "/remote").is_none());
     }
 
     fn fixture_path(name: &str) -> String {

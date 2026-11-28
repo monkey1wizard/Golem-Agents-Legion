@@ -91,14 +91,6 @@ fn assemble_dry_run_checks(prompt_text: &str, prompt_path: &Path) -> Vec<CheckOu
                 );
             }
 
-            if pipeline::task_spec::extract_affected_file_paths(prompt_text, &task_id).is_empty() {
-                return anchor_outcome(
-                    &format!("assemble-dry-run-{task_id}"),
-                    false,
-                    &format!("{task_id}: affected-file allowlist is empty"),
-                );
-            }
-
             anchor_outcome(
                 &format!("assemble-dry-run-{task_id}"),
                 true,
@@ -123,6 +115,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--assemble-dry-run" => assemble_dry_run = true,
             "--receipt" => {
                 let value = it.next().ok_or("--receipt requires a path")?;
+                super::dispatch::reject_tracked_receipt_path(
+                    value,
+                    &std::env::current_dir().map_err(|e| e.to_string())?,
+                )?;
                 receipt = Some(PathBuf::from(value));
             }
             s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
@@ -297,9 +293,41 @@ fn has_duplicate_impact_keys(json: &str) -> bool {
     }
 }
 
-/// Validate task impact declarations and static Verification Map coverage.
-/// Proof commands are treated as opaque text and are never executed here.
-pub(crate) fn verification_map_checks(prompt_text: &str) -> Vec<CheckOutcome> {
+pub(crate) struct VerificationDeclarations<'a> {
+    pub(crate) tasks: Vec<(String, Vec<&'a str>)>,
+    pub(crate) map_rows: Vec<Vec<String>>,
+}
+
+/// Split one Verification Map row in a single left-to-right pass.
+/// A pipe is escaped when an odd number of consecutive backslashes precedes it.
+/// Cells keep their internal bytes and lose only outer whitespace.
+fn split_map_row(row: &str) -> Vec<String> {
+    let row = row.trim();
+    let row = row.strip_prefix('|').unwrap_or(row);
+    let mut cells = Vec::new();
+    let mut start = 0;
+    let mut backslashes = 0usize;
+    for (index, ch) in row.char_indices() {
+        match ch {
+            '\\' => backslashes += 1,
+            '|' => {
+                if backslashes % 2 == 0 {
+                    cells.push(row[start..index].trim().to_string());
+                    start = index + 1;
+                }
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+    }
+    let last = row[start..].trim();
+    if !last.is_empty() {
+        cells.push(last.to_string());
+    }
+    cells
+}
+
+pub(crate) fn verification_declarations(prompt_text: &str) -> VerificationDeclarations<'_> {
     let lines = non_fenced_lines(prompt_text);
     let mut tasks = Vec::<(String, Vec<&str>)>::new();
     let mut current: Option<usize> = None;
@@ -331,11 +359,7 @@ pub(crate) fn verification_map_checks(prompt_text: &str) -> Vec<CheckOutcome> {
                 tasks[index].1.push(line);
             }
         } else if in_map && trimmed.starts_with('|') {
-            let cells: Vec<String> = trimmed
-                .trim_matches('|')
-                .split('|')
-                .map(|cell| cell.trim().to_string())
-                .collect();
+            let cells = split_map_row(trimmed);
             if !cells.iter().all(|cell| {
                 cell.chars()
                     .all(|ch| ch == '-' || ch == ':' || ch.is_whitespace())
@@ -345,6 +369,49 @@ pub(crate) fn verification_map_checks(prompt_text: &str) -> Vec<CheckOutcome> {
         }
     }
 
+    VerificationDeclarations { tasks, map_rows }
+}
+
+pub(crate) fn required_verification_layers(detail: &[&str]) -> Option<Vec<&'static str>> {
+    let impacts: Vec<_> = detail
+        .iter()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("- **Verification Impact**:")
+                .map(str::trim)
+        })
+        .collect();
+    if impacts.len() != 1 {
+        return None;
+    }
+    let json = impacts[0].trim_matches('`').trim();
+    let value: Value = serde_json::from_str(json).ok()?;
+    let object = value.as_object()?;
+    let fields = [
+        ("contract_docs", "contract-doc"),
+        ("code_logic", "unit"),
+        ("cli_surface", "cli"),
+        ("cross_boundary", "integration"),
+    ];
+    if has_duplicate_impact_keys(json)
+        || object.len() != fields.len()
+        || !fields
+            .iter()
+            .all(|(key, _)| object.get(*key).is_some_and(Value::is_boolean))
+    {
+        return None;
+    }
+    let required: Vec<_> = fields
+        .iter()
+        .filter_map(|(key, layer)| (object[*key] == Value::Bool(true)).then_some(*layer))
+        .collect();
+    (!required.is_empty()).then_some(required)
+}
+
+/// Validate task impact declarations and static Verification Map coverage.
+/// Proof commands are treated as opaque text and are never executed here.
+pub(crate) fn verification_map_checks(prompt_text: &str) -> Vec<CheckOutcome> {
+    let VerificationDeclarations { tasks, map_rows } = verification_declarations(prompt_text);
     let mut outcomes = Vec::new();
     if tasks.is_empty() {
         return vec![anchor_outcome(
@@ -386,51 +453,9 @@ pub(crate) fn verification_map_checks(prompt_text: &str) -> Vec<CheckOutcome> {
             .or_default() += 1;
     }
     for (task_id, detail) in tasks {
-        let prefix = "- **Verification Impact**:";
-        let impacts: Vec<_> = detail
-            .iter()
-            .filter_map(|line| line.trim().strip_prefix(prefix).map(str::trim))
-            .collect();
-        let mut required = Vec::new();
-        let valid_impact = if impacts.len() != 1 {
-            false
-        } else if let Ok(value) = serde_json::from_str::<Value>(impacts[0].trim_matches('`').trim())
-        {
-            let expected = [
-                "contract_docs",
-                "code_logic",
-                "cli_surface",
-                "cross_boundary",
-            ];
-            let object = value.as_object();
-            if has_duplicate_impact_keys(impacts[0].trim_matches('`').trim())
-                || !object.is_some_and(|object| {
-                    object.len() == expected.len()
-                        && expected
-                            .iter()
-                            .all(|key| object.get(*key).is_some_and(Value::is_boolean))
-                })
-            {
-                false
-            } else {
-                let object = object.unwrap();
-                if object["contract_docs"] == Value::Bool(true) {
-                    required.push("contract-doc");
-                }
-                if object["code_logic"] == Value::Bool(true) {
-                    required.push("unit");
-                }
-                if object["cli_surface"] == Value::Bool(true) {
-                    required.push("cli");
-                }
-                if object["cross_boundary"] == Value::Bool(true) {
-                    required.push("integration");
-                }
-                !required.is_empty()
-            }
-        } else {
-            false
-        };
+        let required = required_verification_layers(&detail);
+        let valid_impact = required.is_some();
+        let required = required.unwrap_or_default();
         let covered = valid_impact
             && required.iter().all(|layer| {
                 coverage
@@ -586,8 +611,8 @@ pub(crate) fn criterion_source_parity(prompt_text: &str, prompt: &Path) -> Optio
                 prompt.display()
             ));
         }
-        let source_files = source_contract.files(&source_text);
-        let prompt_files = prompt_contract.files(prompt_text);
+        let source_files = source_contract.files(&source_text)?;
+        let prompt_files = prompt_contract.files(prompt_text)?;
         for task in prompt_contract.task_ids() {
             if source_files[&task] != prompt_files[&task] {
                 return Err(format!(
@@ -675,6 +700,9 @@ pub(crate) fn cmd_prompt_check(args: &[String]) -> ExitCode {
         "default",
         &parsed.receipt,
         &body,
+        super::dispatch::resolve_scope(&parsed.prompt)
+            .ok()
+            .as_deref(),
         || {
             if let Some(parent) = parsed.receipt.parent() {
                 if let Err(err) = std::fs::create_dir_all(parent) {
@@ -706,6 +734,20 @@ pub(crate) fn cmd_prompt_check(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate_scope_uses_resolved_target() {
+        let captured =
+            crate::commands::report_capture::probe_gate_scope("closed", |scope, receipt| {
+                super::cmd_prompt_check(&[
+                    "prompt-check".into(),
+                    format!(".dev/plans/{scope}.prompt.md"),
+                    "--receipt".into(),
+                    receipt.into(),
+                ]);
+            });
+        assert_eq!(captured, [false, true]);
+    }
+
     use super::*;
 
     #[test]
@@ -806,6 +848,152 @@ mod tests {
         assert!(verification_map_checks(&absent_table)
             .iter()
             .any(|check| check.state == CheckState::Fail));
+    }
+
+    fn map_prompt(impact: &str, rows: &[String]) -> String {
+        let id = tid(1);
+        let mut prompt = format!("## Tasks\n- [ ] {id} — work\n  - **Verification Impact**: `{impact}`\n\n## Verification Map\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n");
+        for row in rows {
+            prompt.push_str(row);
+            prompt.push('\n');
+        }
+        prompt
+    }
+
+    fn map_row(proof: &str) -> String {
+        format!("| {} | unit | {proof} | pass | TESTER | output |", tid(1))
+    }
+
+    fn all_pass(prompt: &str) -> bool {
+        verification_map_checks(prompt)
+            .iter()
+            .all(|check| check.state == CheckState::Pass)
+    }
+
+    fn any_fail(prompt: &str) -> bool {
+        verification_map_checks(prompt)
+            .iter()
+            .any(|check| check.state == CheckState::Fail)
+    }
+
+    #[test]
+    fn verification_map_split_counts_preceding_backslashes() {
+        for count in 0..=4usize {
+            let slashes = "\\".repeat(count);
+            let row = format!("| a{slashes}| b |");
+            let cells = split_map_row(&row);
+            if count % 2 == 0 {
+                assert_eq!(
+                    cells,
+                    vec![format!("a{slashes}"), "b".to_string()],
+                    "{count}"
+                );
+            } else {
+                assert_eq!(cells, vec![format!("a{slashes}| b")], "{count}");
+            }
+        }
+    }
+
+    #[test]
+    fn verification_map_split_handles_trailing_escape_and_borders() {
+        assert_eq!(split_map_row(r"| a | b \|"), vec!["a", r"b \|"]);
+        assert_eq!(split_map_row(r"| a | b \\|"), vec!["a", r"b \\"]);
+        assert_eq!(split_map_row(r"| a | b \\\|"), vec!["a", r"b \\\|"]);
+        assert_eq!(split_map_row("| a | b"), vec!["a", "b"]);
+        assert_eq!(split_map_row("  | a | b |  "), vec!["a", "b"]);
+        assert_eq!(split_map_row("| a ||"), vec!["a", ""]);
+        assert_eq!(split_map_row("|"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn verification_map_split_handles_unicode_next_to_pipes() {
+        assert_eq!(
+            split_map_row("| 日|本 | 🦀|é |"),
+            vec!["日", "本", "🦀", "é"]
+        );
+        assert_eq!(
+            split_map_row(r"| 日\|本 | x\ü | 🦀\\|ü |"),
+            vec![r"日\|本", r"x\ü", r"🦀\\", "ü"]
+        );
+    }
+
+    #[test]
+    fn verification_map_split_keeps_internal_bytes() {
+        let cell = "  a  b\tc \\n \\u007c \\\\ \\x  ";
+        let row = format!("|{cell}| next |");
+        assert_eq!(
+            split_map_row(&row),
+            vec![cell.trim().to_string(), "next".to_string()]
+        );
+    }
+
+    #[test]
+    fn verification_map_declarations_keep_six_columns_with_escaped_pipes() {
+        let row = map_row(r"`cargo test \| grep ok`");
+        let prompt = map_prompt(&impact_json(2), &[row]);
+        let declarations = verification_declarations(&prompt);
+        assert_eq!(declarations.map_rows.len(), 2);
+        let data = &declarations.map_rows[1];
+        assert_eq!(data.len(), 6);
+        assert_eq!(data[2], r"`cargo test \| grep ok`");
+        assert!(all_pass(&prompt));
+    }
+
+    #[test]
+    fn verification_map_rejects_malformed_rows_like_before() {
+        let impact = impact_json(2);
+        let id = tid(1);
+        let extra = map_row("`cargo test` | extra");
+        assert!(any_fail(&map_prompt(&impact, &[extra])));
+        let empty_framing = format!("| {id} | unit | `cargo test` | pass | TESTER | |");
+        assert!(any_fail(&map_prompt(&impact, &[empty_framing])));
+        let short = format!("| {id} | unit | `cargo test` | pass | TESTER |");
+        assert!(any_fail(&map_prompt(&impact, &[short])));
+        let odd_escape_shift = format!("| {id} | unit | `a` \\| pass | TESTER | output |");
+        assert!(any_fail(&map_prompt(&impact, &[odd_escape_shift])));
+    }
+
+    #[test]
+    fn verification_map_rejects_duplicate_unknown_and_missing_coverage() {
+        let impact = impact_json(2);
+        let row = map_row("`cargo test`");
+        assert!(any_fail(&map_prompt(&impact, &[row.clone(), row.clone()])));
+        let unknown = format!(
+            "| {} | unit | `cargo test` | pass | TESTER | output |",
+            tid(2)
+        );
+        assert!(any_fail(&map_prompt(&impact, &[unknown])));
+        assert!(any_fail(&map_prompt(&impact_json(2 | 4), &[row])));
+    }
+
+    #[test]
+    fn verification_map_keeps_criteria_json_escapes() {
+        let id = tid(1);
+        let expected = format!(r#"{{"criteria":"a{}u007cb \" c"}}"#, '\u{5c}');
+        let row = format!("| {id} | unit | `cargo test` | {expected} | TESTER | output |");
+        let prompt = map_prompt(&impact_json(2), &[row]);
+        let declarations = verification_declarations(&prompt);
+        assert_eq!(declarations.map_rows[1][3], expected);
+        assert!(all_pass(&prompt));
+    }
+
+    #[test]
+    fn verification_map_never_runs_proof_command() {
+        let sentinel =
+            std::env::temp_dir().join(format!("map-parser-sentinel-{}", std::process::id()));
+        let _ = std::fs::remove_file(&sentinel);
+        let proof = format!(r"`touch {} \| true`", sentinel.display());
+        let prompt = map_prompt(&impact_json(2), &[map_row(&proof)]);
+        assert!(all_pass(&prompt));
+        assert!(!sentinel.exists());
+    }
+
+    #[test]
+    fn verification_map_leaves_generic_markdown_splitter_unchanged() {
+        assert_eq!(
+            super::super::finalize_check::split_md_row(r"| a \| b | c |"),
+            vec![r"a \".to_string(), "b".to_string(), "c".to_string()]
+        );
     }
 
     #[test]
@@ -937,7 +1125,7 @@ mod tests {
         let id = tid(1);
         let checks = assemble_dry_run_checks(
             &dry_run_prompt(
-                &format!("### {id}\n- Change: update `src/lib.rs`."),
+                &format!("  - **Files**: `src/lib.rs`\n### {id}\n- Change: update `src/lib.rs`."),
                 "- `src/lib.rs`",
             ),
             Path::new(".dev/plans/example.prompt.md"),
@@ -976,10 +1164,13 @@ mod tests {
         let prompt = format!(
             "## Tasks\n\n\
 - [ ] {id1} — update library\n\
+  - **Files**: `src/lib.rs`\n\
 ### {id1}\n- Change: update `src/lib.rs`.\n\n\
 - [ ] {id2} — update tests\n\
+  - **Files**: `tests/lib.rs`\n\
 ### {id2}\n- Change: update `tests/lib.rs`.\n\n\
 - [ ] {id3} — update docs\n\
+  - **Files**: `docs/workflows.md`\n\
 ### {id3}\n- Change: update `docs/workflows.md`.\n\n\
 ## Files to Create or Modify\n\
 - `src/lib.rs`\n- `tests/lib.rs`\n- `docs/workflows.md`\n"
@@ -1017,7 +1208,26 @@ mod tests {
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].state, CheckState::Fail);
         assert!(checks[0].summary.contains(&id));
-        assert!(checks[0].summary.contains("allowlist"));
+        assert!(checks[0].summary.contains("Files field"));
+    }
+
+    #[test]
+    fn canonical_gate_dry_run_ignores_paths_outside_the_files_field() {
+        let id = tid(1);
+        for files in ["", "  - **Files**:\n", "  - **Files**: src/lib.rs\n"] {
+            let prompt = dry_run_prompt(
+                &format!("{files}### {id}\n- Change: update `src/lib.rs`."),
+                "- `src/lib.rs`",
+            );
+            let expected = pipeline::task_spec::parse_plan_task_files(&prompt, &id)
+                .expect_err("fixture must be refused by the parser")
+                .to_string();
+            let checks =
+                assemble_dry_run_checks(&prompt, Path::new(".dev/plans/example.prompt.md"));
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].state, CheckState::Fail, "{files:?}: {checks:?}");
+            assert!(checks[0].summary.contains(&expected), "{checks:?}");
+        }
     }
 
     #[test]

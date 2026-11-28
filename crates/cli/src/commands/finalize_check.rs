@@ -16,13 +16,14 @@ use super::finalize_hygiene::{
     check_contract_roster_parity, check_doc_link_resolution, check_project_md_bound,
     check_project_source_doc_existence, check_state_bound, is_gal_source_repo, HygieneMode,
 };
+use super::test_engine_build::ebuild_run_contained;
 use gal_engine::ExitCode;
 use regex::Regex;
 use sha2::Digest;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Terminal state of a single check. Advisory checks ran and reported a
 /// non-blocking finding, so they do not prevent the receipt from passing.
@@ -574,6 +575,8 @@ struct Args {
     mode: HygieneMode,
     durable_commit: Option<String>,
     scope: String,
+    /// Gate HEAD for the merge step, `--integration-merge <gate-head>`.
+    integration_merge: Option<String>,
 }
 
 /// Default receipt location: gitignored `.dev/pipeline/<scope>/` (reuses the area
@@ -595,11 +598,16 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut mode = HygieneMode::Full;
     let mut durable_commit: Option<String> = None;
     let mut scope = "standalone".to_string();
+    let mut integration_merge: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--receipt" => {
                 let v = it.next().ok_or("--receipt requires a path")?;
+                super::dispatch::reject_tracked_receipt_path(
+                    v,
+                    &std::env::current_dir().map_err(|e| e.to_string())?,
+                )?;
                 receipt = Some(PathBuf::from(v));
             }
             "--hygiene-only" => {
@@ -615,6 +623,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     .ok_or("--scope requires standalone or coordinator:<plan-scope>")?
                     .clone();
             }
+            "--integration-merge" => {
+                let v = it
+                    .next()
+                    .filter(|v| !v.starts_with("--"))
+                    .ok_or("--integration-merge requires the gate HEAD commit")?;
+                integration_merge = Some(v.clone());
+            }
             s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
             s => {
                 if target.is_none() {
@@ -626,9 +641,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         }
     }
     let target = target.ok_or("finalize-check requires a <plan-or-prompt> path")?;
-    let receipt = match receipt {
-        Some(path) => path,
-        None => default_receipt_path(&target, mode)?,
+    if integration_merge.is_some() && mode == HygieneMode::HygieneOnly {
+        return Err("--integration-merge and --hygiene-only are mutually exclusive".into());
+    }
+    let receipt = match (receipt, &integration_merge) {
+        (Some(path), _) => path,
+        (None, Some(_)) => resolve_receipt_path(
+            Some(&target),
+            None,
+            "finalize-check.integration-merge.receipt.md",
+        )
+        .map_err(|error| format!("receipt scope resolution: {error}"))?,
+        (None, None) => default_receipt_path(&target, mode)?,
     };
     Ok(Args {
         target,
@@ -636,6 +660,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         mode,
         durable_commit,
         scope,
+        integration_merge,
     })
 }
 
@@ -723,53 +748,427 @@ fn format_command_stream(label: &str, stream: &BoundedCommandStream) -> String {
     )
 }
 
+/// One non-test command run with its full output.
+#[derive(Debug, Clone)]
+pub(crate) struct CommandRun {
+    command: String,
+    passed: bool,
+    /// The exit status, or why the command never started.
+    status: Result<String, String>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    elapsed_ms: u64,
+    /// `None` for a compile command, which has no time limit.
+    deadline: Option<Duration>,
+    timed_out: bool,
+}
+
+/// Time limit of a non-test command that does not compile.
+const NON_TEST_COMMAND_LIMIT: Duration = Duration::from_secs(300);
+
+/// `cargo clippy`, `cargo build` and `cargo check`, with or without the `rtk` prefix.
+fn is_compile_command(command: &str) -> bool {
+    let mut words = command.split_whitespace().peekable();
+    words.next_if_eq(&"rtk");
+    words.next() == Some("cargo") && matches!(words.next(), Some("clippy" | "build" | "check"))
+}
+
+fn command_deadline(command: &str) -> Option<Duration> {
+    (!is_compile_command(command)).then_some(NON_TEST_COMMAND_LIMIT)
+}
+
 /// Execute one command **verbatim** (whitespace-split argv, no shell interpolation).
-/// Returns (passed, summary). A nonzero exit or spawn failure → not passed.
-pub(crate) fn run_command_verbatim(command: &str) -> (bool, String) {
+/// A nonzero exit, a spawn failure or a passed deadline → not passed. A command that
+/// passes its deadline is killed with its whole process tree.
+fn capture_command_run(command: &str, deadline: Option<Duration>) -> CommandRun {
+    let started = std::time::Instant::now();
     let parts: Vec<&str> = command.split_whitespace().collect();
-    let Some((program, rest)) = parts.split_first() else {
-        return (
-            false,
-            "spawn_error=empty command; stdout_bytes=0; stdout_truncated=false; stdout=\"\"; stderr_bytes=0; stderr_truncated=false; stderr=\"\""
-                .to_string(),
-        );
+    let mut run = CommandRun {
+        command: command.to_string(),
+        passed: false,
+        status: Err("empty command".to_string()),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        elapsed_ms: 0,
+        deadline,
+        timed_out: false,
     };
-    match std::process::Command::new(program).args(rest).output() {
-        Ok(out) => {
-            let stdout = capture_command_stream(&out.stdout);
-            let stderr = capture_command_stream(&out.stderr);
-            let status = out
-                .status
-                .code()
-                .map_or_else(|| "unknown".to_string(), |code| code.to_string());
-            (
-                out.status.success(),
-                format!(
-                    "exit_status={status}; {}; {}",
-                    format_command_stream("stdout", &stdout),
-                    format_command_stream("stderr", &stderr)
-                ),
-            )
-        }
-        Err(e) => (
-            false,
-            format!(
-                "spawn_error={}; stdout_bytes=0; stdout_truncated=false; stdout=\"\"; stderr_bytes=0; stderr_truncated=false; stderr=\"\"",
-                e
-            ),
-        ),
+    if let Some((program, rest)) = parts.split_first() {
+        let args: Vec<String> = rest.iter().map(|part| (*part).to_string()).collect();
+        let output = ebuild_run_contained(
+            Path::new(program),
+            &args,
+            Path::new("."),
+            &[],
+            deadline.unwrap_or(Duration::MAX),
+        );
+        run.passed = output.code == Some(0);
+        run.status = match output.spawn_error {
+            Some(error) => Err(error),
+            None => Ok(output
+                .code
+                .map_or_else(|| "unknown".to_string(), |code| code.to_string())),
+        };
+        run.stdout = output.stdout;
+        run.stderr = output.stderr;
+        run.timed_out = output.timed_out;
     }
+    run.elapsed_ms = started.elapsed().as_millis() as u64;
+    run
+}
+
+/// The bounded receipt summary of one command run.
+fn command_run_summary(run: &CommandRun) -> String {
+    let status = match (&run.status, run.deadline) {
+        (_, Some(deadline)) if run.timed_out => format!(
+            "timeout: the command exceeded its deadline of {} seconds and its process tree \
+             was killed",
+            deadline.as_secs()
+        ),
+        (Ok(status), Some(_)) => format!("exit_status={status}"),
+        (Ok(status), None) => format!("exit_status={status}; duration_ms={}", run.elapsed_ms),
+        (Err(error), _) => format!("spawn_error={error}"),
+    };
+    format!(
+        "{status}; {}; {}",
+        format_command_stream("stdout", &capture_command_stream(&run.stdout)),
+        format_command_stream("stderr", &capture_command_stream(&run.stderr))
+    )
+}
+
+/// Execute one command verbatim and return (passed, summary).
+pub(crate) fn run_command_verbatim(command: &str) -> (bool, String) {
+    let run = capture_command_run(command, command_deadline(command));
+    (run.passed, command_run_summary(&run))
 }
 
 /// check(a): read `<repo_root>/.dev/project.md` authoritative commands, run each
 /// verbatim, plus a naming-gate scan. Missing declaration → a single `NotRun`
 /// outcome (never a silent pass).
+#[cfg(test)]
 fn check_authoritative(repo_root: &Path) -> Vec<CheckOutcome> {
     let project_md = repo_root.join(".dev").join("project.md");
     let commands = std::fs::read_to_string(&project_md)
         .ok()
         .and_then(|md| locate_authoritative_commands(&md));
 
+    check_selected_commands(repo_root, commands)
+}
+
+/// Selection failed. Run only the non-test authoritative commands and block
+/// the test row. Finalize never falls back to the declared whole-suite command.
+fn check_unselected(repo_root: &Path, receipt: &Path, error: &str) -> Vec<CheckOutcome> {
+    use super::finalize_scope::is_test_command;
+    let commands = std::fs::read_to_string(repo_root.join(".dev").join("project.md"))
+        .ok()
+        .and_then(|md| locate_authoritative_commands(&md));
+    let Some(commands) = commands else {
+        return check_selected_commands(repo_root, None);
+    };
+    if !commands.iter().any(|c| is_test_command(c)) {
+        return check_selected_commands(repo_root, Some(commands));
+    }
+    let mut outcomes = vec![test_selection_blocker(error, receipt)];
+    let others: Vec<_> = commands
+        .into_iter()
+        .filter(|c| !is_test_command(c))
+        .collect();
+    if others.is_empty() {
+        outcomes.push(check_naming_gate(repo_root));
+    } else {
+        outcomes.append(&mut check_selected_commands(repo_root, Some(others)));
+    }
+    outcomes
+}
+
+fn git_value(repo: &Path, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .ok()?;
+    output.status.success().then_some(())?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// The finalize merge step. Finalize merged the declared integration branch
+/// into the feature branch with plain `git merge` after the full gate passed
+/// at `gate_head`. When nothing new arrived, HEAD still equals `gate_head` and
+/// the gate results stand. Otherwise only the checks the merge-induced diff
+/// `gate_head..HEAD` affects run, without fail-fast, and the integration side
+/// of the two-sided history check runs here on the incoming commits. The tests
+/// join the round ledger of the gate, which can replay them or stop the step.
+fn check_integration_merge(
+    repo: &Path,
+    prompt: &Path,
+    text: &str,
+    gate_head: &str,
+    receipt: &Path,
+) -> Vec<CheckOutcome> {
+    use super::finalize_scope::{is_test_command, merge_tests, run_planned_tests};
+    let row = |state, summary: String| CheckOutcome {
+        name: "integration-merge".into(),
+        command: None,
+        state,
+        summary,
+    };
+    let target = match super::integration_branch::resolve(repo, text) {
+        Ok(target) => target,
+        Err(error) => return vec![row(CheckState::Fail, error)],
+    };
+    let (branch, tip) = (target.branch, target.tip);
+    let commit = |revision: &str| {
+        (!revision.starts_with('-'))
+            .then(|| {
+                git_value(
+                    repo,
+                    &["rev-parse", "--verify", &format!("{revision}^{{commit}}")],
+                )
+            })
+            .flatten()
+    };
+    let (Some(gate), Some(head)) = (commit(gate_head), commit("HEAD")) else {
+        return vec![row(
+            CheckState::Fail,
+            format!("gate HEAD {gate_head:?} or HEAD is not a commit"),
+        )];
+    };
+    let ancestor = |older: &str, newer: &str| {
+        git_value(repo, &["merge-base", "--is-ancestor", older, newer]).is_some()
+    };
+    if !ancestor(&tip, &head) {
+        return vec![row(
+            CheckState::Fail,
+            format!("integration branch {branch} at {tip} is not merged into HEAD {head}; run `git merge {branch}` and rerun this step"),
+        )];
+    }
+    if head == gate {
+        return vec![row(
+            CheckState::Pass,
+            format!("nothing new arrived from {branch} at {tip}; the gate results at {gate} stand"),
+        )];
+    }
+    if !ancestor(&gate, &head) {
+        return vec![row(
+            CheckState::Fail,
+            format!(
+                "HEAD {head} does not contain the gate HEAD {gate}; rerun the full finalize gate"
+            ),
+        )];
+    }
+    let foreign = git_value(
+        repo,
+        &[
+            "rev-list",
+            "--no-merges",
+            &format!("{gate}..{head}"),
+            "--not",
+            &format!("refs/heads/{branch}"),
+        ],
+    );
+    if foreign.as_deref() != Some("") {
+        return vec![row(
+            CheckState::Fail,
+            format!("commits after the gate HEAD {gate} did not come from {branch}: {}; rerun the full finalize gate", foreign.unwrap_or_else(|| "unknown".into()).replace('\n', ", ")),
+        )];
+    }
+    let mut checks = vec![row(
+        CheckState::Pass,
+        format!("merged {branch} at {tip} into the gate HEAD {gate}; HEAD {head}"),
+    )];
+    let incoming_base = git_value(repo, &["merge-base", &gate, &tip]).unwrap_or_default();
+    let commands = match super::documentation_verification::integration_history_commands(
+        repo,
+        prompt,
+        text,
+        &branch,
+        &incoming_base,
+        &tip,
+    ) {
+        Ok(commands) => {
+            checks.push(CheckOutcome {
+                name: "integration-history".into(),
+                command: None,
+                state: CheckState::Pass,
+                summary: format!("incoming {incoming_base}..{tip} is documentation-only; documentation commands rerun"),
+            });
+            commands
+        }
+        Err(reason) => {
+            checks.push(CheckOutcome {
+                name: "integration-history".into(),
+                command: None,
+                state: CheckState::Pass,
+                summary: format!("{reason}; the merge-affected program checks run"),
+            });
+            std::fs::read_to_string(repo.join(".dev").join("project.md"))
+                .ok()
+                .and_then(|md| locate_authoritative_commands(&md))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|command| !is_test_command(command))
+                .collect()
+        }
+    };
+    let planned = match merge_tests(repo, prompt, text, &incoming_base, &gate, &head) {
+        Ok(planned) => {
+            let mut summary = format!(
+                "merge diff {gate}..{head} selects packages [{}]",
+                planned.summary.packages.join(", ")
+            );
+            if !planned.summary.skipped_paths.is_empty() {
+                let skipped: Vec<&str> = planned
+                    .summary
+                    .skipped_paths
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                summary.push_str(&format!(
+                    "; unclassified paths skipped [{}]",
+                    skipped.join(", ").replace('|', "/")
+                ));
+            }
+            if let Some(trigger) = &planned.trigger {
+                summary.push_str(&format!("; whole suite triggered by {trigger}"));
+            }
+            // A replay and a stop select no unit, so only the reason of the round is stated.
+            if planned.launches_nothing() {
+                summary = format!("merge diff {gate}..{head}");
+            }
+            summary.push_str(&format!("; {}", planned.test_reason));
+            checks.push(CheckOutcome {
+                name: "integration-merge-tests".into(),
+                command: None,
+                state: CheckState::Pass,
+                summary,
+            });
+            Some(planned)
+        }
+        Err(error) => {
+            checks.push(test_selection_blocker(&error, receipt));
+            None
+        }
+    };
+    // A replayed round and a stopped run give their own test rows.
+    let tests_selected = planned.as_ref().is_some_and(|planned| {
+        planned.launches_nothing()
+            || !planned.selection.units.is_empty()
+            || !planned.selection.issues.is_empty()
+    });
+    if !commands.is_empty() {
+        checks.append(&mut check_selected_commands(repo, Some(commands)));
+    } else if !tests_selected {
+        checks.push(CheckOutcome {
+            name: "authoritative-command".into(),
+            command: None,
+            state: CheckState::Pass,
+            summary: format!("no command is affected by the merge diff {gate}..{head}"),
+        });
+    }
+    if let Some(planned) = planned {
+        checks.extend(run_planned_tests(repo, prompt, planned));
+    }
+    checks
+}
+
+/// Run the merge step and write its receipt.
+fn integration_merge_command(
+    repo_root: &Path,
+    parsed: &Args,
+    gate_head: &str,
+    target_text: &str,
+    target_bytes: &[u8],
+) -> ExitCode {
+    let mut checks = check_integration_merge(
+        repo_root,
+        &parsed.target,
+        target_text,
+        gate_head,
+        &parsed.receipt,
+    );
+    checks.push(check_working_tree_clean(repo_root));
+    let receipt = Receipt { checks };
+    let mode = "integration-merge";
+    let rendered = render_finalize_receipt(&receipt, HygieneMode::Full).replacen(
+        "mode: full\n",
+        &format!("mode: {mode}\n"),
+        1,
+    );
+    let body =
+        match receipt_envelope(Some(&parsed.scope), Some(&parsed.target)).and_then(|envelope| {
+            let rendered = format!(
+                "{rendered}{}",
+                render_repair_dispositions_for_target(
+                    &receipt.checks,
+                    "finalize",
+                    mode,
+                    &parsed.target,
+                    target_bytes,
+                    None
+                )
+            );
+            bind_receipt(rendered, &envelope).map_err(|error| error.to_string())
+        }) {
+            Ok(body) => body,
+            Err(error) => {
+                eprintln!("gal finalize-check: cannot bind the merge-step receipt: {error}");
+                return ExitCode::Error;
+            }
+        };
+    let write = super::report_capture::write_gate_receipt(
+        "finalize",
+        mode,
+        &parsed.receipt,
+        &body,
+        super::dispatch::resolve_scope(&parsed.target)
+            .ok()
+            .as_deref(),
+        || {
+            if let Some(parent) = parsed.receipt.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&parsed.receipt, &body)
+        },
+    );
+    if let Err(error) = write {
+        eprintln!(
+            "gal finalize-check: cannot write receipt {}: {error}",
+            parsed.receipt.display()
+        );
+        return ExitCode::Error;
+    }
+    println!(
+        "gal finalize-check: {} ({} check(s)) → {}",
+        if receipt.passed() { "pass" } else { "fail" },
+        receipt.checks.len(),
+        parsed.receipt.display()
+    );
+    receipt.exit_code()
+}
+
+fn test_selection_blocker(error: &str, receipt: &Path) -> CheckOutcome {
+    CheckOutcome {
+        name: "authoritative-command".to_string(),
+        command: None,
+        state: CheckState::NotRun,
+        summary: format!(
+            "BLOCKER finalize-test-selection-unavailable: {error}; record={}; next=repair the selection input and run gal finalize-check once more. The whole suite runs only when the owner sets {}=1",
+            receipt.display(),
+            super::finalize_scope::FULL_SUITE_ENV
+        ),
+    }
+}
+
+fn check_selected_commands(repo_root: &Path, commands: Option<Vec<String>>) -> Vec<CheckOutcome> {
+    check_selected_commands_recording(repo_root, commands, &mut Vec::new())
+}
+
+/// [`check_selected_commands`] that also keeps the full output of every command in `runs`.
+fn check_selected_commands_recording(
+    repo_root: &Path,
+    commands: Option<Vec<String>>,
+    runs: &mut Vec<CommandRun>,
+) -> Vec<CheckOutcome> {
     let mut outcomes = Vec::new();
     match commands {
         None => outcomes.push(CheckOutcome {
@@ -787,17 +1186,18 @@ fn check_authoritative(repo_root: &Path) -> Vec<CheckOutcome> {
         }),
         Some(cmds) => {
             for cmd in cmds {
-                let (passed, summary) = run_command_verbatim(&cmd);
+                let run = capture_command_run(&cmd, command_deadline(&cmd));
                 outcomes.push(CheckOutcome {
                     name: "authoritative-command".to_string(),
                     command: Some(cmd),
-                    state: if passed {
+                    state: if run.passed {
                         CheckState::Pass
                     } else {
                         CheckState::Fail
                     },
-                    summary,
+                    summary: command_run_summary(&run),
                 });
+                runs.push(run);
             }
         }
     }
@@ -938,25 +1338,7 @@ fn check_naming_gate(repo_root: &Path) -> CheckOutcome {
     }
 }
 
-/// A `[x]` task line's recorded commit short-hash, if any. Looks for the `*(hash)*`
-/// commit-note convention on a completed task line. `converge_check`'s
-/// `check_task_commit` is the production caller.
-pub(crate) fn commit_note_hash(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with("- [x]") {
-        return None;
-    }
-    let open = line.rfind("*(")?;
-    let rest = &line[open + 2..];
-    let close = rest.find(")*")?;
-    let token = rest[..close].trim();
-    // A commit hash is hex, 7..=40 chars. Reject prose like "(verify-only)".
-    if (7..=40).contains(&token.len()) && token.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(token.to_string())
-    } else {
-        None
-    }
-}
+pub(crate) use pipeline::task_spec::commit_note_hash;
 
 /// Ordered blocking task ids projected from the real `## Tasks` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1627,7 +2009,805 @@ fn check_finalize_review_shape(target: &Path, repo_root: &Path) -> CheckOutcome 
             summary: format!("resolved prompt not found: {}", prompt_path.display()),
         };
     };
-    evaluate_finalize_review_text(&text, repo_root, ReviewIndependenceRule::Any)
+    let selected = recorded_selection_commands(repo_root, &prompt_path);
+    let shape = evaluate_finalize_review_for_selection(
+        &text,
+        repo_root,
+        ReviewIndependenceRule::Any,
+        selected.as_deref(),
+    );
+    if shape.state != CheckState::Pass {
+        return shape;
+    }
+    if let Err(error) = verify_landing_approval(repo_root, &prompt_path, &text) {
+        return CheckOutcome {
+            name: FINALIZE_REVIEW_SHAPE_CHECK.to_string(),
+            command: None,
+            state: CheckState::Fail,
+            summary: format!("landing approval: {error}"),
+        };
+    }
+    shape
+}
+
+/// Record the dispatcher writes beside its review receipt.
+const REVIEW_APPROVAL_RECORD: &str = "review-approval.json";
+
+/// The text of the managed review block, up to the next heading.
+fn finalize_review_block(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|line| !line.starts_with("### Finalize Review "))
+        .skip(1)
+        .take_while(|line| !line.starts_with("## ") && !line.starts_with("### "))
+        .collect()
+}
+
+/// A review approves landing when it has no `FAIL` cell and no blocking finding.
+fn review_approves_landing(review: &str) -> bool {
+    !finalize_review_block(review).iter().any(|line| {
+        let plain = line.replace(['*', '`'], "").to_ascii_lowercase();
+        plain.contains("blocking: yes")
+            || (plain.trim_start().starts_with('|') && plain.contains("| fail — "))
+    })
+}
+
+fn review_dispatch_path(repo_root: &Path, prompt: &Path, name: &str) -> Result<PathBuf, String> {
+    Ok(repo_root.join(super::dispatch::resolve_receipt_path(
+        Some(prompt),
+        Some("finalize-review"),
+        name,
+    )?))
+}
+
+/// Records the landing decision of one dispatched review, bound to the selection it
+/// reviewed. `rendered` is the prompt text that holds the placed review block.
+pub(crate) fn publish_review_approval(
+    repo_root: &Path,
+    prompt: &Path,
+    selection_binding: &str,
+    review: &[u8],
+    rendered: &str,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let path = review_dispatch_path(repo_root, prompt, REVIEW_APPROVAL_RECORD)?;
+    let approves = review_approves_landing(rendered);
+    let record = serde_json::json!({
+        "version": 1,
+        "selection_sha256": format!("{:x}", Sha256::digest(selection_binding.as_bytes())),
+        "review_sha256": format!("{:x}", Sha256::digest(review)),
+        "verdict": if approves { "approve" } else { "revise" },
+        "landing_approval": approves,
+    });
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(&path, record.to_string())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// A dispatched review grants landing only through its approving record. An in-process
+/// review of an absent route has no dispatcher and therefore no record.
+fn verify_landing_approval(repo_root: &Path, prompt: &Path, text: &str) -> Result<(), String> {
+    if finalize_review_block(text)
+        .iter()
+        .any(|line| line.trim() == "Review Independence: DEGRADED_SAME_RUNTIME")
+    {
+        return Ok(());
+    }
+    // A prompt outside the canonical plan layout has no dispatch directory.
+    let Ok(record) = review_dispatch_path(repo_root, prompt, REVIEW_APPROVAL_RECORD) else {
+        return Ok(());
+    };
+    let receipt = review_dispatch_path(repo_root, prompt, "finalize-review.receipt.md")?;
+    let bytes = match std::fs::read(&record) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !receipt.exists() => {
+            return Ok(());
+        }
+        Err(error) => return Err(format!("review approval record unavailable: {error}")),
+    };
+    let record: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("review approval record is invalid: {error}"))?;
+    if record["version"] != 1 {
+        return Err("review approval record has an unsupported version".into());
+    }
+    if record["landing_approval"] != true || record["verdict"] != "approve" {
+        return Err("the dispatched review did not approve landing".into());
+    }
+    Ok(())
+}
+
+/// The bounded raw evidence view that the gate writes beside the review receipt.
+const REVIEW_EVIDENCE_VIEW: &str = "evidence-view.md";
+/// The most bytes of the fixed-range diff that the view embeds.
+const REVIEW_DIFF_BUDGET: usize = 2_097_152;
+/// The most bytes of raw output that the view keeps.
+const REVIEW_OUTPUT_BUDGET: usize = 4_194_304;
+
+/// What produced a pair of output streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewStageKind {
+    Build,
+    Metadata,
+    List,
+    ListIgnored,
+    Sysroot,
+    CaseUnit,
+    OtherUnit,
+    Command,
+}
+
+/// One output stream with the digest recorded for it. A stream whose original output no longer
+/// exists has no content.
+#[derive(Debug, Clone)]
+struct ReviewStream {
+    label: &'static str,
+    digest: String,
+    content: Option<Vec<u8>>,
+}
+
+/// One stage, unit or command of the view.
+#[derive(Debug, Clone)]
+struct ReviewEntry {
+    kind: ReviewStageKind,
+    /// The heading that groups the entry.
+    section: String,
+    name: String,
+    facts: Vec<String>,
+    /// Exit 0 for a stage or command, and a passed result for a unit.
+    passed: bool,
+    /// Passed in an earlier round and was not rerun in the last one.
+    earlier_pass: bool,
+    cited: bool,
+    streams: Vec<ReviewStream>,
+}
+
+/// The kind of a recorded stage process.
+fn review_evidence_stage_kind(kind: &str) -> Option<ReviewStageKind> {
+    Some(match kind {
+        "build" => ReviewStageKind::Build,
+        "metadata" => ReviewStageKind::Metadata,
+        "list" => ReviewStageKind::List,
+        "list-ignored" => ReviewStageKind::ListIgnored,
+        "sysroot" => ReviewStageKind::Sysroot,
+        _ => return None,
+    })
+}
+
+/// True when the view shows only the size and digest of the streams of `entry`. A cited unit
+/// always has its output attached.
+fn review_stream_is_compact(entry: &ReviewEntry) -> bool {
+    use ReviewStageKind::{Build, CaseUnit, Command, Metadata};
+    use ReviewStageKind::{List, ListIgnored, Sysroot};
+    !entry.cited
+        && !matches!(entry.kind, List | ListIgnored | Sysroot)
+        && (entry.earlier_pass
+            || entry.passed && matches!(entry.kind, Build | Metadata | CaseUnit | Command))
+}
+
+/// Raw output as an indented block, so that no output line can pose as a line of the view.
+fn review_evidence_text(content: &[u8]) -> String {
+    String::from_utf8_lossy(content)
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect()
+}
+
+/// Renders every entry. Each stream is compared with its recorded digest first, and the kept
+/// output has to fit the budget as a whole. Nothing is truncated.
+fn review_evidence_streams(entries: &[ReviewEntry]) -> Result<String, String> {
+    let mut text = String::new();
+    let mut section = "";
+    let mut kept = 0usize;
+    let mut sizes = Vec::new();
+    for entry in entries {
+        if entry.section != section {
+            section = &entry.section;
+            text.push_str(&format!("## {section}\n\n"));
+        }
+        let compact = review_stream_is_compact(entry);
+        text.push_str(&format!("### {}\n\n", entry.name));
+        for fact in &entry.facts {
+            text.push_str(&format!("- {fact}\n"));
+        }
+        let mut size = 0usize;
+        for stream in &entry.streams {
+            let Some(content) = &stream.content else {
+                text.push_str(&format!(
+                    "- {}: sha256 {}; the original output no longer exists\n",
+                    stream.label, stream.digest
+                ));
+                continue;
+            };
+            let digest = format!("{:x}", sha2::Sha256::digest(content));
+            if digest != stream.digest {
+                return Err(format!(
+                    "finalize-review-evidence-invalid: the {} of {} has sha256 {digest}, and the recorded digest is {}",
+                    stream.label, entry.name, stream.digest
+                ));
+            }
+            size += content.len();
+            text.push_str(&format!(
+                "- {}: {} B; sha256 {digest}\n",
+                stream.label,
+                content.len()
+            ));
+            if !compact {
+                kept += content.len();
+                // The block stays empty for an empty stream.
+                if !content.is_empty() {
+                    text.push('\n');
+                    text.push_str(&review_evidence_text(content));
+                    text.push('\n');
+                }
+            }
+        }
+        sizes.push(format!("{}={size} B", entry.name));
+        text.push('\n');
+    }
+    if kept > REVIEW_OUTPUT_BUDGET {
+        return Err(format!(
+            "finalize-review-evidence-over-budget: the kept raw output is {kept} B and the budget is {REVIEW_OUTPUT_BUDGET} B; bytes of every stage and unit: [{}]; no evidence view was written",
+            sizes.join("; ")
+        ));
+    }
+    Ok(text)
+}
+
+/// The diff of one file, or of one excluded workflow-state file.
+type ReviewDiffFile = (String, Vec<u8>);
+
+/// Workflow state that the reviewed diff leaves out. The list is closed.
+fn review_evidence_is_workflow_state(path: &str) -> bool {
+    path == ".dev/state.md" || path.starts_with(".dev/plans/") && path.ends_with(".md")
+}
+
+/// The diff of each changed file from `base` to `head`, renames shown as two files.
+fn review_evidence_diff(
+    repo: &Path,
+    base: &str,
+    head: &str,
+) -> Result<Vec<ReviewDiffFile>, String> {
+    let git = |format: &[&str]| -> Result<Vec<u8>, String> {
+        let output = super::test_engine::testrun_git_command(repo)
+            .args(["-c", "core.quotepath=false", "diff", "--no-color"])
+            .args(["--no-ext-diff", "--no-textconv", "--no-renames"])
+            .args(format)
+            .args([base, head, "--"])
+            .output()
+            .map_err(|error| format!("finalize-review-evidence-invalid: git diff: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "finalize-review-evidence-invalid: git diff {base} {head} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(output.stdout)
+    };
+    let names = git(&["--name-status", "-z"])?;
+    let patch = git(&["--patch"])?;
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in patch.split_inclusive(|byte| *byte == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    let ends = starts.iter().skip(1).copied().chain([patch.len()]);
+    let mut chunks = starts.iter().copied().zip(ends);
+    let mismatch = || {
+        "finalize-review-evidence-invalid: the diff does not match its list of changed files"
+            .to_string()
+    };
+    let mut fields = names.split(|byte| *byte == 0);
+    let mut files = Vec::new();
+    while let Some(status) = fields.next().filter(|status| !status.is_empty()) {
+        let path = String::from_utf8_lossy(fields.next().ok_or_else(mismatch)?).into_owned();
+        // A change of the file type is printed as a removal and an addition.
+        let parts = if status == b"T" { 2 } else { 1 };
+        let mut content = Vec::new();
+        for _ in 0..parts {
+            let (start, end) = chunks.next().ok_or_else(mismatch)?;
+            content.extend_from_slice(&patch[start..end]);
+        }
+        files.push((path, content));
+    }
+    if chunks.next().is_some() {
+        return Err(mismatch());
+    }
+    Ok(files)
+}
+
+/// The diff part of the view. A diff over its budget is not embedded, and the reviewer reads the
+/// fixed range with git. The excluded files follow the diff.
+fn review_evidence_diff_section(
+    range: &str,
+    included: &[ReviewDiffFile],
+    excluded: &[ReviewDiffFile],
+) -> String {
+    let bytes: usize = included.iter().map(|(_, content)| content.len()).sum();
+    let mut text = format!("## Diff\n\nRange: {range}\nBytes: {bytes}\n\n");
+    if bytes > REVIEW_DIFF_BUDGET {
+        text.push_str(&format!(
+            "The diff is over the budget of {REVIEW_DIFF_BUDGET} B, so this view does not hold it. The reviewer reads the fixed-range diff {range} with git. Bytes per file:\n\n"
+        ));
+        for (path, content) in included {
+            text.push_str(&format!("- {path}: {} B\n", content.len()));
+        }
+    } else {
+        for (_, content) in included {
+            text.push_str(&review_evidence_text(content));
+        }
+    }
+    text.push_str("\n### Excluded Paths\n\n");
+    if excluded.is_empty() {
+        text.push_str("None.\n");
+    }
+    for (path, content) in excluded {
+        text.push_str(&format!(
+            "- {path}: {} B; workflow state is left out of the reviewed diff\n",
+            content.len()
+        ));
+    }
+    text
+}
+
+/// The digest that the shared evidence index recorded for one stream of a unit result.
+fn review_evidence_index_digest(
+    repo: &Path,
+    unit_key: &str,
+    run_record: &str,
+    unit_id: &str,
+    label: &str,
+) -> Result<String, String> {
+    let missing = || {
+        format!(
+            "finalize-review-evidence-invalid: no recorded {label} digest for unit {unit_id} of {run_record}"
+        )
+    };
+    if unit_key.is_empty() || !unit_key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(missing());
+    }
+    let folder = super::test_evidence_index::index_dir(repo)
+        .ok_or_else(missing)?
+        .join(unit_key);
+    std::fs::read_dir(folder)
+        .map_err(|_| missing())?
+        .filter_map(|file| std::fs::read(file.ok()?.path()).ok())
+        .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .find(|entry| entry["run_record"] == run_record && entry["unit_id"] == unit_id)
+        .and_then(|entry| {
+            entry["output"][format!("{label}_sha256")]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .ok_or_else(missing)
+}
+
+/// One unit of a run record as a view entry. `earlier` names the round of a result that the last
+/// round did not rerun.
+fn review_evidence_unit(
+    repo: &Path,
+    record_path: &str,
+    record: &serde_json::Value,
+    unit: &serde_json::Value,
+    section: &str,
+    earlier: Option<&str>,
+) -> Result<ReviewEntry, String> {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or("unknown").to_owned();
+    let id = text(&unit["unit_id"]);
+    let status = text(&unit["status"]);
+    let command = record["selection"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some((entry["id"].as_str()?, entry)))
+        .filter(|(owner, _)| super::test_engine::testrun_ledger_id_covers(&id, owner))
+        .max_by_key(|(owner, _)| owner.len())
+        .map(|(_, entry)| text(&entry["command"]));
+    let kind = if id.starts_with("list-") {
+        ReviewStageKind::List
+    } else if unit["case"].is_string() {
+        ReviewStageKind::CaseUnit
+    } else {
+        ReviewStageKind::OtherUnit
+    };
+    let mut facts = Vec::new();
+    if let Some(command) = command {
+        facts.push(format!("command: {command}"));
+    }
+    if let Some(case) = unit["case"].as_str() {
+        facts.push(format!("case: {case}"));
+    }
+    facts.push(format!("result: {status}"));
+    facts.push(format!("duration_ms: {}", unit["elapsed_ms"]));
+    let earlier_pass = earlier.is_some() && matches!(status.as_str(), "passed" | "skipped");
+    if let Some(round) = earlier.filter(|_| earlier_pass) {
+        facts.push(format!("passed in {round} and was not rerun after it"));
+    }
+    let citation = unit.get("citation");
+    if let Some(citation) = citation {
+        facts.push(format!(
+            "cited: original tested commit {}; original build ID {}; original unit {}; the stream sha256 values are the recorded output hashes",
+            text(&citation["original_tested_commit"]),
+            text(&citation["original_build_id"]),
+            text(&citation["original_unit_id"])
+        ));
+    }
+    let unit_key = unit["evidence"]["unit_key_digest"]
+        .as_str()
+        .unwrap_or_default();
+    let mut streams = Vec::new();
+    for label in ["stdout", "stderr"] {
+        let (digest, path) = match citation {
+            Some(citation) => {
+                let original = text(&citation["original_run_record"]);
+                let original_id = text(&citation["original_unit_id"]);
+                let digest =
+                    review_evidence_index_digest(repo, unit_key, &original, &original_id, label)?;
+                let folder = Path::new(&original)
+                    .parent()
+                    .map(|run| run.join("units").join(&original_id))
+                    .filter(|folder| folder.is_dir());
+                (
+                    digest,
+                    folder.map(|folder| folder.join(format!("{label}.log"))),
+                )
+            }
+            None => {
+                let digest = match unit[format!("{label}_sha256")].as_str() {
+                    Some(digest) => digest.to_owned(),
+                    None => review_evidence_index_digest(repo, unit_key, record_path, &id, label)?,
+                };
+                let run = Path::new(record_path).parent().unwrap_or(repo);
+                (
+                    digest,
+                    Some(run.join(unit[label].as_str().unwrap_or_default())),
+                )
+            }
+        };
+        let content = path
+            .map(|path| {
+                std::fs::read(&path).map_err(|error| {
+                    format!(
+                        "finalize-review-evidence-invalid: cannot read {}: {error}",
+                        path.display()
+                    )
+                })
+            })
+            .transpose()?;
+        streams.push(ReviewStream {
+            label,
+            digest,
+            content,
+        });
+    }
+    Ok(ReviewEntry {
+        kind,
+        section: section.to_owned(),
+        name: id,
+        facts,
+        passed: status == "passed",
+        earlier_pass,
+        cited: citation.is_some(),
+        streams,
+    })
+}
+
+/// The recorded processes of every stage of one run record as view entries.
+fn review_evidence_stages(
+    record_path: &str,
+    record: &serde_json::Value,
+    section: &str,
+) -> Result<Vec<ReviewEntry>, String> {
+    let invalid = |what: String| format!("finalize-review-evidence-invalid: {what}");
+    let run = Path::new(record_path).parent().unwrap_or(Path::new("."));
+    let mut entries = Vec::new();
+    for stage in record["stages"].as_array().into_iter().flatten() {
+        let stage_name = stage["name"].as_str().unwrap_or("unknown");
+        let processes = stage["processes"].as_array().into_iter().flatten();
+        for (position, process) in processes.enumerate() {
+            let run_id = record["run_id"].as_str().unwrap_or("unknown");
+            let name = format!("stage {stage_name} process {position} of {run_id}");
+            let kind = process["kind"]
+                .as_str()
+                .and_then(review_evidence_stage_kind)
+                .ok_or_else(|| invalid(format!("unknown stage kind of {name}")))?;
+            let mut streams = Vec::new();
+            for label in ["stdout", "stderr"] {
+                let (Some(file), Some(digest)) = (
+                    process[label].as_str(),
+                    process[format!("{label}_sha256")].as_str(),
+                ) else {
+                    return Err(invalid(format!("no recorded {label} of {name}")));
+                };
+                let path = run.join(file);
+                let content = std::fs::read(&path)
+                    .map_err(|error| invalid(format!("cannot read {}: {error}", path.display())))?;
+                streams.push(ReviewStream {
+                    label,
+                    digest: digest.to_owned(),
+                    content: Some(content),
+                });
+            }
+            let passed = process["exit_code"].as_i64() == Some(0);
+            let command = process["command"].as_str().unwrap_or("unknown");
+            entries.push(ReviewEntry {
+                kind,
+                section: section.to_owned(),
+                name,
+                facts: vec![
+                    format!("command: {command}"),
+                    format!(
+                        "result: {}; exit code {}",
+                        if passed { "passed" } else { "failed" },
+                        process["exit_code"]
+                    ),
+                ],
+                passed,
+                earlier_pass: false,
+                cited: false,
+                streams,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// The test units of every ledger round in round order, each result under the last round that ran
+/// it, and the notes about results that have no output to show.
+fn review_evidence_rounds(
+    repo: &Path,
+    prompt: &Path,
+) -> Result<(Vec<ReviewEntry>, Vec<String>), String> {
+    let rounds = match super::finalize_scope::rounds_ledger_values(repo, prompt) {
+        Ok(rounds) => rounds,
+        Err(error) => return Ok((Vec::new(), vec![format!("round ledger: {error}")])),
+    };
+    let mut seen = BTreeSet::new();
+    let mut found: Vec<Vec<ReviewEntry>> = Vec::new();
+    let mut notes = Vec::new();
+    for (index, round) in rounds.iter().enumerate().rev() {
+        let head = round["head"].as_str().unwrap_or("unknown");
+        let name = format!("round {} at HEAD {head}", round["round"]);
+        let earlier = (index + 1 < rounds.len()).then_some(name.as_str());
+        // The gate run comes first, then the runs of the merge steps.
+        let records = [&round["run_record"]]
+            .into_iter()
+            .chain(round["folded_run_records"].as_array().into_iter().flatten())
+            .chain([&round["merge"]["run_record"]])
+            .filter_map(serde_json::Value::as_str);
+        let mut entries = Vec::new();
+        let mut stages = Vec::new();
+        let mut ran = BTreeSet::new();
+        for record_path in records.collect::<Vec<_>>().into_iter().rev() {
+            if !Path::new(record_path).exists() {
+                notes.push(format!(
+                    "{name}: the run record {record_path} no longer exists, so the view holds no result or output of it"
+                ));
+                continue;
+            }
+            let record: serde_json::Value = std::fs::read(record_path)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
+                .map_err(|error| {
+                    format!("finalize-review-evidence-invalid: cannot read {record_path}: {error}")
+                })?;
+            // The records are read newest first, so each one goes in front.
+            let section = format!("Engine Stages, {name}");
+            let mut own_stages = review_evidence_stages(record_path, &record, &section)?;
+            own_stages.append(&mut stages);
+            stages = own_stages;
+            let section = format!("Test Units, {name}");
+            let mut own = Vec::new();
+            for unit in record["units"].as_array().into_iter().flatten() {
+                let entry =
+                    review_evidence_unit(repo, record_path, &record, unit, &section, earlier)?;
+                ran.extend(
+                    entry
+                        .facts
+                        .iter()
+                        .filter_map(|fact| fact.strip_prefix("command: "))
+                        .map(str::to_owned),
+                );
+                // A listing belongs to its run, and a later run of a unit replaces this one.
+                let key = if entry.kind == ReviewStageKind::List {
+                    format!("{record_path}\0{}", entry.name)
+                } else if let Some(key) = unit["evidence"]["unit_key_digest"].as_str() {
+                    key.to_owned()
+                } else {
+                    // The first fact of such a unit names its command.
+                    format!("{:?}\0{}", entry.facts.first(), unit["case"])
+                };
+                if seen.insert(key) {
+                    own.push(entry);
+                }
+            }
+            own.append(&mut entries);
+            entries = own;
+        }
+        let failed = [&round["failed_units"], &round["merge"]["failed_units"]]
+            .into_iter()
+            .filter_map(serde_json::Value::as_array)
+            .flatten();
+        for unit in failed {
+            let command = unit["command"].as_str().unwrap_or("unknown");
+            if earlier.is_none() && !ran.contains(command) {
+                notes.push(format!(
+                    "{name}: failed without a result to show: {command}"
+                ));
+            }
+        }
+        stages.append(&mut entries);
+        found.push(stages);
+    }
+    found.reverse();
+    notes.reverse();
+    Ok((found.into_iter().flatten().collect(), notes))
+}
+
+/// The path of the evidence view of `prompt`.
+pub(crate) fn review_evidence_view_path(
+    repo_root: &Path,
+    prompt: &Path,
+) -> Result<PathBuf, String> {
+    review_dispatch_path(repo_root, prompt, REVIEW_EVIDENCE_VIEW)
+}
+
+fn review_evidence_view_discard(repo_root: &Path, prompt: &Path) -> Result<(), String> {
+    // A prompt outside the canonical plan layout has no dispatch directory.
+    let Ok(path) = review_evidence_view_path(repo_root, prompt) else {
+        return Ok(());
+    };
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!(
+            "finalize-review-evidence-invalid: cannot remove {}: {error}",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Writes the evidence view of one gate: the bound selection, the non-test commands, the test
+/// units by ledger round and the fixed-range diff. It holds no review result. Nothing is written
+/// when a stream differs from its digest or the kept output is over the budget.
+pub(crate) fn review_evidence_view_write(
+    repo_root: &Path,
+    prompt: &Path,
+    selection: &super::documentation_verification::FinalizeVerificationSelection,
+    commands: &[CommandRun],
+) -> Result<PathBuf, String> {
+    let path = review_evidence_view_path(repo_root, prompt)?;
+    let mut entries: Vec<ReviewEntry> = commands
+        .iter()
+        .map(|run| {
+            let status = match (&run.status, run.deadline) {
+                (_, Some(deadline)) if run.timed_out => {
+                    format!("timeout after {} seconds", deadline.as_secs())
+                }
+                (Ok(status), _) => format!("exit status {status}"),
+                (Err(error), _) => format!("spawn error {error}"),
+            };
+            let result = if run.passed { "passed" } else { "failed" };
+            let stream = |label, content: &Vec<u8>| ReviewStream {
+                label,
+                digest: format!("{:x}", sha2::Sha256::digest(content)),
+                content: Some(content.clone()),
+            };
+            ReviewEntry {
+                kind: ReviewStageKind::Command,
+                section: "Non-Test Commands".into(),
+                name: run.command.clone(),
+                facts: vec![
+                    format!("result: {result}; {status}"),
+                    format!("duration_ms: {}", run.elapsed_ms),
+                ],
+                passed: run.passed,
+                earlier_pass: false,
+                cited: false,
+                streams: vec![stream("stdout", &run.stdout), stream("stderr", &run.stderr)],
+            }
+        })
+        .collect();
+    let (units, notes) = review_evidence_rounds(repo_root, prompt)?;
+    entries.extend(units);
+    let base = selection.diff_base.as_deref();
+    let head = selection.head.as_deref();
+    let (excluded, included): (Vec<_>, Vec<_>) = match base.zip(head) {
+        Some((base, head)) => review_evidence_diff(repo_root, base, head)?
+            .into_iter()
+            .partition(|(path, _)| review_evidence_is_workflow_state(path)),
+        None => Default::default(),
+    };
+    let excluded_state: Vec<_> = excluded
+        .iter()
+        .map(|(path, content)| serde_json::json!({"path": path, "bytes": content.len()}))
+        .collect();
+    let mut text = format!(
+        "# Finalize Review Evidence View\n\n## Binding\n\nSelection binding: {}\nHEAD: {}\nTree: {}\nCommon base: {}\nexcluded_workflow_state: {}\n\n",
+        selection.binding(),
+        head.unwrap_or("unavailable"),
+        selection.tree.as_deref().unwrap_or("unavailable"),
+        base.unwrap_or("unavailable"),
+        serde_json::Value::from(excluded_state)
+    );
+    text.push_str(&review_evidence_streams(&entries)?);
+    if !notes.is_empty() {
+        text.push_str("## Round Notes\n\n");
+        for note in notes {
+            text.push_str(&format!("- {note}\n"));
+        }
+        text.push('\n');
+    }
+    match base.zip(head) {
+        Some((base, head)) => text.push_str(&review_evidence_diff_section(
+            &format!("{base}..{head}"),
+            &included,
+            &excluded,
+        )),
+        None => text.push_str(
+            "## Diff\n\nNo fixed range is available. Full verification is required before review.\n",
+        ),
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    super::pipeline_driver::atomic_write(&path, text.as_bytes()).map_err(|error| {
+        format!(
+            "finalize-review-evidence-invalid: cannot write {}: {error}",
+            path.display()
+        )
+    })?;
+    Ok(path)
+}
+
+/// The failed gate row of an evidence view that was not written.
+fn review_evidence_row(error: &str) -> CheckOutcome {
+    CheckOutcome {
+        name: "finalize-review-evidence".into(),
+        command: None,
+        state: CheckState::Fail,
+        summary: format!("BLOCKER {error}; next=repair the cause and rerun gal finalize-check")
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .replace('|', "\\|"),
+    }
+}
+
+/// The ordered documentation commands that the full-mode receipt's
+/// `verification-selection` row bound for this prompt. Hygiene-only mode reads
+/// this recorded binding instead of selecting again. A row without the field
+/// yields no value.
+pub(crate) fn recorded_selection_commands(repo_root: &Path, prompt: &Path) -> Option<Vec<String>> {
+    let path = default_receipt_path(prompt, HygieneMode::Full).ok()?;
+    let path = if path.is_absolute() {
+        path
+    } else {
+        repo_root.join(path)
+    };
+    let text = std::fs::read_to_string(path).ok()?;
+    let binding = text
+        .lines()
+        .find_map(|line| line.strip_prefix("| verification-selection | pass | — | "))?
+        .strip_suffix(" |")?;
+    let binding: serde_json::Value = serde_json::from_str(binding).ok()?;
+    binding["documentation_commands"]
+        .as_array()?
+        .iter()
+        .map(|command| command.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Test entry point that requires every declared documentation command.
+#[cfg(test)]
+pub(crate) fn evaluate_finalize_review_text(
+    text: &str,
+    repo_root: &Path,
+    independence: ReviewIndependenceRule,
+) -> CheckOutcome {
+    evaluate_finalize_review_for_selection(text, repo_root, independence, None)
 }
 
 /// Check id shared by the hygiene row and the dispatch-time candidate validation.
@@ -1652,10 +2832,15 @@ pub(crate) enum ReviewIndependenceRule {
 /// hygiene check reads the prompt file and calls this. The dispatcher calls it with
 /// the candidate prompt before replacing the real file, so both paths accept and
 /// reject the same review fixtures.
-pub(crate) fn evaluate_finalize_review_text(
+/// Validate the finalize review shape. `selected` is the ordered documentation
+/// command list of the verification selection the review ran under. A
+/// documentation row's L1 must cite every command in it, and the project config
+/// is not read. `None` requires every documentation command the config declares.
+pub(crate) fn evaluate_finalize_review_for_selection(
     text: &str,
     repo_root: &Path,
     independence: ReviewIndependenceRule,
+    selected: Option<&[String]>,
 ) -> CheckOutcome {
     let name = FINALIZE_REVIEW_SHAPE_CHECK.to_string();
     let fail = |summary: String| CheckOutcome {
@@ -1783,6 +2968,71 @@ pub(crate) fn evaluate_finalize_review_text(
         }
         if layer_cells.iter().all(|(_, c)| c.starts_with("N/A")) {
             return fail(format!("row {row_id} has all four layer cells N/A"));
+        }
+        let test_rows = super::test_plan_table::scan_test_plan_rows(text);
+        let documentation_rows: Vec<_> = test_rows
+            .iter()
+            .filter(|row| {
+                row.criteria_cell
+                    .as_ref()
+                    .and_then(|cell| serde_json::from_str::<serde_json::Value>(cell).ok())
+                    .and_then(|criteria| criteria.as_array().cloned())
+                    .is_some_and(|criteria| {
+                        criteria.iter().any(|criterion| {
+                            criterion["requirements"]
+                                .as_array()
+                                .is_some_and(|requirements| {
+                                    requirements.iter().any(|requirement| {
+                                        requirement.as_str() == Some(row_id.as_str())
+                                    })
+                                })
+                        })
+                    })
+                    || (row.criteria_cell.is_none()
+                        && test_rows.iter().all(|row| {
+                            matches!(row.type_cell.as_str(), "documentation" | "grep" | "manual")
+                        }))
+            })
+            .collect();
+        if !documentation_rows.is_empty()
+            && documentation_rows
+                .iter()
+                .all(|row| matches!(row.type_cell.as_str(), "documentation" | "grep" | "manual"))
+            && (documentation_rows
+                .iter()
+                .any(|row| matches!(row.type_cell.as_str(), "documentation" | "grep"))
+                || {
+                    let declarations = super::prompt_check::verification_declarations(text);
+                    !declarations.tasks.is_empty()
+                        && declarations.tasks.iter().all(|(_, detail)| {
+                            super::prompt_check::required_verification_layers(detail).as_deref()
+                                == Some(&["contract-doc"][..])
+                        })
+                })
+        {
+            let configured: Option<Vec<String>>;
+            let required = match selected {
+                Some(selected) => Some(selected),
+                None => {
+                    configured = std::fs::read_to_string(repo_root.join(".dev/project.md"))
+                        .ok()
+                        .and_then(|project| {
+                            super::documentation_verification::parse_documentation_config(&project)
+                        })
+                        .map(|config| config.commands.iter().map(|c| c.join(" ")).collect());
+                    configured.as_deref()
+                }
+            };
+            if !l1_cell.contains("diff")
+                || !l1_cell.contains("output")
+                || required.is_none_or(|commands| {
+                    commands
+                        .iter()
+                        .any(|command| !l1_cell.contains(command.as_str()))
+                })
+            {
+                return fail(format!("row {row_id} documentation L1 must cite the current diff and the output in the evidence view of every selected documentation command"));
+            }
         }
         for cap in backtick_re.captures_iter(l1_cell) {
             let token = &cap[1];
@@ -1973,6 +3223,7 @@ fn write_full_gate_receipt(repo: &Path, parsed: &Args, body: &str) -> std::io::R
                     host: "gal".into(),
                     host_session: None,
                     owner_pid: Some(std::process::id()),
+                    plan_scope: super::dispatch::resolve_scope(&parsed.target).ok(),
                 },
             )
             .map_err(|e| e.to_string())?
@@ -2023,6 +3274,9 @@ fn write_full_gate_receipt(repo: &Path, parsed: &Args, body: &str) -> std::io::R
             "full",
             &parsed.receipt,
             body,
+            super::dispatch::resolve_scope(&parsed.target)
+                .ok()
+                .as_deref(),
             || {
                 if let Some(parent) = parsed.receipt.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -2136,7 +3390,7 @@ pub(crate) fn cmd_finalize_check(args: &[String]) -> ExitCode {
             return ExitCode::Usage;
         }
     };
-    let _target_text = match String::from_utf8(target_bytes.clone()) {
+    let target_text = match String::from_utf8(target_bytes.clone()) {
         Ok(text) => text,
         Err(error) => {
             eprintln!("gal finalize-check: target is not UTF-8: {error}");
@@ -2144,9 +3398,94 @@ pub(crate) fn cmd_finalize_check(args: &[String]) -> ExitCode {
         }
     };
 
+    if let Some(gate_head) = &parsed.integration_merge {
+        return integration_merge_command(
+            &repo_root,
+            &parsed,
+            gate_head,
+            &target_text,
+            &target_bytes,
+        );
+    }
+
     let mut checks = Vec::new();
     if parsed.mode == HygieneMode::Full {
-        checks.append(&mut check_authoritative(&repo_root));
+        // A view of an earlier gate never stands for this one.
+        if let Err(error) = review_evidence_view_discard(&repo_root, &parsed.target) {
+            checks.push(review_evidence_row(&error));
+        }
+        let mut command_runs = Vec::new();
+        match super::documentation_verification::select_finalize_planned(
+            &repo_root,
+            &parsed.target,
+            &target_text,
+            None,
+        ) {
+            Ok((selection, planned)) => {
+                checks.push(CheckOutcome {
+                    name: "verification-selection".into(),
+                    command: None,
+                    state: CheckState::Pass,
+                    summary: selection.binding(),
+                });
+                if let Some(blocker) = &selection.test_blocker {
+                    checks.push(test_selection_blocker(blocker, &parsed.receipt));
+                }
+                // A replayed round and a stopped run give their own test rows.
+                let has_test_rows = selection
+                    .test_units
+                    .as_ref()
+                    .is_some_and(|units| units.count > 0)
+                    || selection.round.is_some()
+                    || selection.test_stop.is_some();
+                if selection.commands.is_empty() && has_test_rows {
+                    checks.push(check_naming_gate(&repo_root));
+                } else {
+                    checks.append(&mut check_selected_commands_recording(
+                        &repo_root,
+                        Some(selection.commands.clone()),
+                        &mut command_runs,
+                    ));
+                }
+                let inputs = planned.as_ref().map(|planned| planned.inputs.clone());
+                if let Some(planned) = planned {
+                    checks.extend(super::finalize_scope::run_planned_tests(
+                        &repo_root,
+                        &parsed.target,
+                        planned,
+                    ));
+                }
+                let current = std::fs::read_to_string(&parsed.target)
+                    .map_err(|error| error.to_string())
+                    .and_then(|text| {
+                        super::documentation_verification::select_finalize_planned(
+                            &repo_root,
+                            &parsed.target,
+                            &text,
+                            inputs.as_ref(),
+                        )
+                        .map(|(selection, _)| selection)
+                    });
+                if current.as_ref() != Ok(&selection) {
+                    checks.push(CheckOutcome {
+                        name: "verification-selection-current".into(),
+                        command: None,
+                        state: CheckState::Fail,
+                        summary:
+                            "verification inputs changed while commands ran; reselect and re-verify"
+                                .into(),
+                    });
+                } else if let Err(error) = review_evidence_view_write(
+                    &repo_root,
+                    &parsed.target,
+                    &selection,
+                    &command_runs,
+                ) {
+                    checks.push(review_evidence_row(&error));
+                }
+            }
+            Err(error) => checks.append(&mut check_unselected(&repo_root, &parsed.receipt, &error)),
+        }
         {
             let root = repo_root.clone();
             checks.push(check_sync_idempotency(&repo_root, move || {
@@ -2215,6 +3554,7 @@ pub(crate) fn cmd_finalize_check(args: &[String]) -> ExitCode {
             parsed.mode.as_str(),
             &parsed.receipt,
             &body,
+            Some(&plan_scope),
             || {
                 if let Some(parent) = parsed.receipt.parent() {
                     if let Err(e) = std::fs::create_dir_all(parent) {
@@ -2348,6 +3688,150 @@ fn archive_command(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prior_proof_validation() {
+        let _guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(temp.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        // The removed source worktree stays closed while main holds no association.
+        let closures = root.join(".git/gal/archive/v1/closures");
+        std::fs::create_dir_all(&closures).unwrap();
+        std::fs::write(
+            closures.join("prior.json"),
+            serde_json::json!({"source_worktree":root.join("removed"),"scope":"closeout",
+                "run_id":"closeout-run","boundary":"worktree-remove"})
+            .to_string(),
+        )
+        .unwrap();
+        let run = root.join(".git/gal/evidence/v1/closeout-run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join(".closed"), "closed\n").unwrap();
+        let original = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        let parsed = parse_args(&[
+            ".dev/plans/closeout.prompt.md".into(),
+            "--receipt".into(),
+            ".dev/pipeline/closeout/finalize-check.receipt.md".into(),
+        ])
+        .unwrap();
+        let written = write_full_gate_receipt(&root, &parsed, "overall: pass\n");
+        std::env::set_current_dir(original).unwrap();
+        assert!(written.is_ok());
+        assert_eq!(std::fs::read_dir(&run).unwrap().count(), 1);
+        std::fs::remove_dir_all(&run).unwrap();
+        let entries: Vec<_> = std::fs::read_dir(root.join(".git/gal/evidence/v1"))
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        assert!(!entries.is_empty());
+        assert!(
+            entries.iter().all(|name| name.starts_with("entry-")),
+            "{entries:?}"
+        );
+    }
+    #[test]
+    fn gate_scope_uses_resolved_target() {
+        let captured =
+            crate::commands::report_capture::probe_gate_scope("closed", |scope, receipt| {
+                super::cmd_finalize_check(&[
+                    "finalize-check".into(),
+                    format!(".dev/plans/{scope}.prompt.md"),
+                    "--hygiene-only".into(),
+                    "--receipt".into(),
+                    receipt.into(),
+                ]);
+            });
+        assert_eq!(captured, [false, true]);
+
+        // The command refuses a closed target first, so the merge step is called directly.
+        let captured =
+            crate::commands::report_capture::probe_gate_scope("closed", |scope, receipt| {
+                let head = "a".repeat(40);
+                let parsed = super::parse_args(&[
+                    format!(".dev/plans/{scope}.prompt.md"),
+                    "--integration-merge".into(),
+                    head.clone(),
+                    "--receipt".into(),
+                    receipt.into(),
+                ])
+                .unwrap();
+                let root = std::env::current_dir().unwrap();
+                super::integration_merge_command(&root, &parsed, &head, "# Plan\n", b"# Plan\n");
+            });
+        assert_eq!(captured, [false, true]);
+    }
+
+    #[test]
+    fn capture_target_policy() {
+        let _guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(temp.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let closures = root.join(".git/gal/archive/v1/closures");
+        std::fs::create_dir_all(&closures).unwrap();
+        std::fs::write(
+            closures.join("closed.json"),
+            serde_json::json!({"source_worktree":root,"scope":"closed","boundary":"pipeline-clean"})
+                .to_string(),
+        )
+        .unwrap();
+        let original = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        // The receipt directory deliberately names another scope than the target.
+        let written = ["closed", "open"].map(|scope| {
+            let receipt = PathBuf::from(format!(".dev/pipeline/{scope}/preflight.receipt.md"));
+            std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+            std::fs::write(&receipt, format!("run_id: {scope}-run\n")).unwrap();
+            let parsed = parse_args(&[
+                format!(".dev/plans/{scope}.prompt.md"),
+                "--receipt".into(),
+                format!(".dev/pipeline/elsewhere/{scope}.receipt.md"),
+            ])
+            .unwrap();
+            let written = write_full_gate_receipt(&root, &parsed, "overall: pass\n").is_ok();
+            (written, parsed.receipt.is_file())
+        });
+        std::env::set_current_dir(original).unwrap();
+        // Capture refusal for the closed target never changes the receipt write.
+        assert_eq!(written, [(true, true), (true, true)]);
+        let store = pipeline::report::EvidenceStore::open(&root.join(".git")).unwrap();
+        let gates: Vec<_> = std::fs::read_dir(root.join(".git/gal/evidence/v1"))
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with("entry-"))
+            .flat_map(|entry| {
+                store
+                    .list_page(&entry, None, 256)
+                    .unwrap()
+                    .entries
+                    .into_iter()
+                    .map(move |item| (entry.clone(), item.record_id))
+            })
+            .map(|(entry, id)| store.read(&entry, &id).unwrap())
+            .filter(|record| record.source_kind == "gate-result")
+            .collect();
+        assert_eq!(gates.len(), 1);
+        assert!(gates[0].content["receipt_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("open.receipt.md"));
+    }
     use super::*;
     use tempfile::TempDir;
 
@@ -3028,6 +4512,88 @@ mod tests {
     }
 
     #[test]
+    fn non_test_command_times_out_as_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("heartbeat-probe"), "").unwrap();
+        let program = std::env::current_exe().unwrap().display().to_string();
+        assert!(!program.contains(char::is_whitespace), "{program}");
+        let command = format!(
+            "{program} --exact commands::test_engine_build::tests::heartbeat_probe_beats \
+             --nocapture"
+        );
+        let _guard = CwdGuard::enter(tmp.path());
+
+        let started = std::time::Instant::now();
+        let run = capture_command_run(&command, Some(std::time::Duration::from_secs(2)));
+        let elapsed = started.elapsed();
+
+        let summary = command_run_summary(&run);
+        assert!(!run.passed, "{summary}");
+        assert!(elapsed.as_secs() < 10, "{elapsed:?}");
+        assert!(summary.starts_with("timeout: "), "{summary}");
+        assert!(summary.contains("deadline of 2 seconds"), "{summary}");
+        let heartbeat = tmp.path().join("heartbeat");
+        let at_return = std::fs::read_to_string(&heartbeat).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert_eq!(std::fs::read_to_string(&heartbeat).unwrap(), at_return);
+    }
+
+    #[test]
+    fn non_test_command_within_the_deadline_keeps_its_result() {
+        let _guard = CwdGuard::enter_current();
+        for (command, passes) in [
+            ("git --version", true),
+            ("git definitely-not-a-subcommand", false),
+        ] {
+            let mut words = command.split_whitespace();
+            let direct = std::process::Command::new(words.next().unwrap())
+                .args(words)
+                .output()
+                .unwrap();
+            let code = direct.status.code().unwrap();
+            let run = capture_command_run(command, command_deadline(command));
+            assert_eq!(run.passed, passes, "{command}");
+            assert_eq!(run.stdout, direct.stdout, "{command}");
+            assert_eq!(run.stderr, direct.stderr, "{command}");
+            assert_eq!(run.status, Ok(code.to_string()), "{command}");
+            let summary = command_run_summary(&run);
+            let expected = format!("exit_status={code}; stdout_bytes={};", direct.stdout.len());
+            assert!(summary.starts_with(&expected), "{summary}");
+            let stderr_bytes = format!("stderr_bytes={};", direct.stderr.len());
+            assert!(summary.contains(&stderr_bytes), "{summary}");
+        }
+    }
+
+    #[test]
+    fn non_test_command_classifies_compile_commands() {
+        for command in [
+            "cargo clippy --workspace",
+            "cargo build",
+            "cargo check -p gal-cli",
+            "rtk cargo clippy --workspace",
+            "rtk cargo build",
+            "rtk cargo check",
+        ] {
+            assert!(is_compile_command(command), "{command}");
+            assert_eq!(command_deadline(command), None, "{command}");
+        }
+        for command in [
+            "cargo fmt --check",
+            "rtk cargo fmt --check",
+            "node tools/writing/check.mjs --required",
+        ] {
+            assert!(!is_compile_command(command), "{command}");
+            let deadline = command_deadline(command).map(|limit| limit.as_secs());
+            assert_eq!(deadline, Some(300), "{command}");
+        }
+        let _guard = CwdGuard::enter_current();
+        // A compile command records its duration. `--help` compiles nothing.
+        let (passed, summary) = run_command_verbatim("cargo check --help");
+        assert!(passed, "{summary}");
+        assert!(summary.contains("; duration_ms="), "{summary}");
+    }
+
+    #[test]
     fn check_authoritative_not_run_when_fence_absent() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".dev")).unwrap();
@@ -3107,22 +4673,6 @@ mod tests {
     // (naming-gate provenance rule: plan-task IDs belong only in .dev).
     fn tid(n: u32) -> String {
         format!("T-{n:02}")
-    }
-
-    #[test]
-    fn commit_note_hash_extracts_only_hex() {
-        assert_eq!(
-            commit_note_hash(&format!("- [x] {} — do thing. *(ff62d9c)*", tid(1))),
-            Some("ff62d9c".to_string())
-        );
-        assert_eq!(
-            commit_note_hash(&format!("- [x] {} — verify. *(verify-only)*", tid(5))),
-            None
-        );
-        assert_eq!(
-            commit_note_hash(&format!("- [ ] {} — pending *(ff62d9c)*", tid(2))),
-            None
-        );
     }
 
     #[test]
@@ -3558,6 +5108,220 @@ mod tests {
         let prompt = write_prompt_with_review(&tmp, VALID_REVIEW_BODY);
         let out = check_finalize_review_shape(&prompt, tmp.path());
         assert_eq!(out.state, CheckState::Pass, "summary: {}", out.summary);
+    }
+
+    /// Places `body` in a prompt and records it as a dispatched review.
+    fn dispatched_review(tmp: &TempDir, body: &str) -> PathBuf {
+        write_resolvable_fn(tmp, "probe_one_behavior");
+        let prompt = write_prompt_with_review(tmp, body);
+        let text = std::fs::read_to_string(&prompt).unwrap();
+        publish_review_approval(tmp.path(), &prompt, "binding", body.as_bytes(), &text).unwrap();
+        prompt
+    }
+
+    fn full_review_body() -> String {
+        VALID_REVIEW_BODY.replace("DEGRADED_SAME_RUNTIME", "full")
+    }
+
+    #[test]
+    fn landing_approval_passes_an_approving_dispatched_review() {
+        let tmp = TempDir::new().unwrap();
+        let prompt = dispatched_review(&tmp, &full_review_body());
+        let out = check_finalize_review_shape(&prompt, tmp.path());
+        assert_eq!(out.state, CheckState::Pass, "summary: {}", out.summary);
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                tmp.path()
+                    .join(".dev/pipeline/demo/finalize-review/review-approval.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["landing_approval"], true);
+        assert_eq!(record["verdict"], "approve");
+        assert_eq!(record["selection_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(record["review_sha256"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn landing_approval_refuses_a_fail_cell_and_a_blocking_finding() {
+        for body in [
+            full_review_body().replace("PASS — see hunk", "FAIL — missing behavior"),
+            full_review_body().replace("blocking: no", "blocking: yes"),
+            full_review_body().replace("blocking: no", "**blocking:** yes"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let prompt = dispatched_review(&tmp, &body);
+            let out = check_finalize_review_shape(&prompt, tmp.path());
+            assert_eq!(out.state, CheckState::Fail, "summary: {}", out.summary);
+            assert!(out.summary.contains("did not approve"), "{}", out.summary);
+        }
+    }
+
+    #[test]
+    fn landing_approval_requires_the_record_of_a_dispatched_receipt() {
+        let tmp = TempDir::new().unwrap();
+        write_resolvable_fn(&tmp, "probe_one_behavior");
+        let prompt = write_prompt_with_review(&tmp, &full_review_body());
+        let out = check_finalize_review_shape(&prompt, tmp.path());
+        assert_eq!(out.state, CheckState::Pass, "summary: {}", out.summary);
+        let directory = tmp.path().join(".dev/pipeline/demo/finalize-review");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("finalize-review.receipt.md"), "review").unwrap();
+        let out = check_finalize_review_shape(&prompt, tmp.path());
+        assert_eq!(out.state, CheckState::Fail, "summary: {}", out.summary);
+        assert!(out.summary.contains("unavailable"), "{}", out.summary);
+    }
+
+    #[test]
+    fn landing_approval_does_not_apply_to_an_in_process_review() {
+        let tmp = TempDir::new().unwrap();
+        let body = VALID_REVIEW_BODY.replace("blocking: no", "blocking: yes");
+        let prompt = dispatched_review(&tmp, &body);
+        let out = check_finalize_review_shape(&prompt, tmp.path());
+        assert_eq!(out.state, CheckState::Pass, "summary: {}", out.summary);
+    }
+
+    #[test]
+    fn finalize_review_documentation_l1_requires_current_diff_and_command_output() {
+        let tmp = TempDir::new().unwrap();
+        let evidence = "diff docs/guide.rst and `node --version` output v24";
+        let body = VALID_REVIEW_BODY
+            .replace("`probe_one_behavior` proves it", evidence)
+            .replace("see hunk", evidence);
+        let prompt = write_prompt_with_review(&tmp, &body);
+        let task = format!("T-{:02}", 1);
+        let text = format!("{}\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| content-check | documentation | Inspect the guide | {task} |\n", std::fs::read_to_string(&prompt).unwrap());
+        std::fs::write(tmp.path().join(".dev/project.md"), "<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"git --version\"],\"documentation\":{\"paths\":[\"docs/\"],\"command\":[\"node --version\"]}}\n```\n").unwrap();
+        assert_eq!(
+            evaluate_finalize_review_text(&text, tmp.path(), ReviewIndependenceRule::Any).state,
+            CheckState::Pass
+        );
+        for missing in ["diff", "node --version", "output"] {
+            let result = evaluate_finalize_review_text(
+                &text.replace(missing, "omitted"),
+                tmp.path(),
+                ReviewIndependenceRule::Any,
+            );
+            assert_eq!(
+                result.state,
+                CheckState::Fail,
+                "{missing}: {}",
+                result.summary
+            );
+        }
+    }
+
+    #[test]
+    fn finalize_review_documentation_l1_reads_the_recorded_documentation_commands() {
+        let tmp = TempDir::new().unwrap();
+        let evidence = "diff docs/guide.rst and `node --version` output v24";
+        let body = VALID_REVIEW_BODY
+            .replace("`probe_one_behavior` proves it", evidence)
+            .replace("see hunk", evidence);
+        let prompt = write_prompt_with_review(&tmp, &body);
+        let task = format!("T-{:02}", 1);
+        let text = format!("{}\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| content-check | documentation | Inspect the guide | {task} |\n", std::fs::read_to_string(&prompt).unwrap());
+        let evaluate = |text: &str, selected: &[String]| {
+            evaluate_finalize_review_for_selection(
+                text,
+                tmp.path(),
+                ReviewIndependenceRule::Any,
+                Some(selected),
+            )
+        };
+        let selected = vec!["node --version".to_string()];
+        let project = tmp.path().join(".dev/project.md");
+        let other = "<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"git --version\"],\"documentation\":{\"paths\":[\"docs/\"],\"command\":[\"doc-extra --check\"]}}\n```\n";
+        for config in [Some(other), None] {
+            match config {
+                Some(config) => {
+                    std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+                    std::fs::write(&project, config).unwrap();
+                }
+                None => std::fs::remove_file(&project).unwrap(),
+            }
+            let out = evaluate(&text, &selected);
+            assert_eq!(out.state, CheckState::Pass, "{}", out.summary);
+            for missing in ["diff", "node --version", "output"] {
+                let out = evaluate(&text.replace(missing, "omitted"), &selected);
+                assert_eq!(out.state, CheckState::Fail, "{missing}: {}", out.summary);
+                assert!(
+                    out.summary.contains("the output in the evidence view"),
+                    "{}",
+                    out.summary
+                );
+            }
+            // An empty list requires only the two words.
+            let out = evaluate(&text.replace("node --version", "omitted"), &[]);
+            assert_eq!(out.state, CheckState::Pass, "{}", out.summary);
+            for missing in ["diff", "output"] {
+                let out = evaluate(&text.replace(missing, "omitted"), &[]);
+                assert_eq!(out.state, CheckState::Fail, "{missing}: {}", out.summary);
+            }
+        }
+    }
+
+    /// A program command outside the recorded documentation list is not required.
+    #[test]
+    fn finalize_review_documentation_l1_requires_only_selected_commands() {
+        let tmp = TempDir::new().unwrap();
+        let evidence = "diff docs/guide.rst and `node --version` output v24";
+        let body = VALID_REVIEW_BODY
+            .replace("`probe_one_behavior` proves it", evidence)
+            .replace("see hunk", evidence);
+        let prompt = write_prompt_with_review(&tmp, &body);
+        let task = format!("T-{:02}", 1);
+        let text = format!("{}\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| content-check | documentation | Inspect the guide | {task} |\n", std::fs::read_to_string(&prompt).unwrap());
+        std::fs::write(&prompt, &text).unwrap();
+        std::fs::write(tmp.path().join(".dev/project.md"), "<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"git --version\",\"node --version\"],\"documentation\":{\"paths\":[\"docs/\"],\"command\":[\"node --version\",\"doc-extra --check\"]}}\n```\n").unwrap();
+        let program = vec!["node --version".to_string()];
+        let documentation = vec![
+            "node --version".to_string(),
+            "doc-extra --check".to_string(),
+        ];
+        let evaluate = |selected: Option<&[String]>| {
+            evaluate_finalize_review_for_selection(
+                &text,
+                tmp.path(),
+                ReviewIndependenceRule::Any,
+                selected,
+            )
+        };
+        let out = evaluate(Some(&program));
+        assert_eq!(out.state, CheckState::Pass, "{}", out.summary);
+        assert_eq!(evaluate(Some(&documentation)).state, CheckState::Fail);
+        assert_eq!(evaluate(None).state, CheckState::Fail);
+
+        // Hygiene-only mode reads the binding the full-mode receipt recorded.
+        assert_eq!(
+            check_finalize_review_shape(&prompt, tmp.path()).state,
+            CheckState::Fail
+        );
+        let receipt = default_receipt_path(&prompt, HygieneMode::Full).unwrap();
+        let receipt = tmp.path().join(receipt);
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        let write_binding = |binding: serde_json::Value| {
+            std::fs::write(
+                &receipt,
+                format!("| verification-selection | pass | — | {binding} |\n"),
+            )
+            .unwrap();
+        };
+        // A row without the field yields no value, so the config decides.
+        write_binding(serde_json::json!({"route":"program","commands":program}));
+        assert_eq!(recorded_selection_commands(tmp.path(), &prompt), None);
+        assert_eq!(
+            check_finalize_review_shape(&prompt, tmp.path()).state,
+            CheckState::Fail
+        );
+        write_binding(serde_json::json!({
+            "route":"program",
+            "commands":["git --version","node --version"],
+            "documentation_commands":program,
+        }));
+        let out = check_finalize_review_shape(&prompt, tmp.path());
+        assert_eq!(out.state, CheckState::Pass, "{}", out.summary);
     }
 
     #[test]
@@ -4309,5 +6073,170 @@ mod tests {
             &root,
         )
         .unwrap();
+    }
+
+    fn review_sample_entry(
+        name: &str,
+        kind: ReviewStageKind,
+        passed: bool,
+        out: &[u8],
+    ) -> ReviewEntry {
+        ReviewEntry {
+            kind,
+            section: "Stages".into(),
+            name: name.into(),
+            facts: vec![format!("result: {passed}")],
+            passed,
+            earlier_pass: false,
+            cited: false,
+            streams: vec![ReviewStream {
+                label: "stdout",
+                digest: format!("{:x}", sha2::Sha256::digest(out)),
+                content: Some(out.to_vec()),
+            }],
+        }
+    }
+
+    /// The view shows the name, result, size and digest, and not the content.
+    fn review_assert_compact(kinds: &[ReviewStageKind]) {
+        for kind in kinds {
+            let entry = review_sample_entry("quiet", *kind, true, b"SECRET-OUTPUT\n");
+            let digest = entry.streams[0].digest.clone();
+            let text = review_evidence_streams(&[entry]).unwrap();
+            assert!(text.contains("### quiet"), "{kind:?}: {text}");
+            assert!(text.contains("result: true"), "{kind:?}: {text}");
+            assert!(
+                text.contains(&format!("stdout: 14 B; sha256 {digest}")),
+                "{text}"
+            );
+            assert!(!text.contains("SECRET-OUTPUT"), "{kind:?}: {text}");
+        }
+    }
+
+    fn review_assert_kept(kind: ReviewStageKind, passed: bool) {
+        let entry = review_sample_entry("loud", kind, passed, b"first line\nVerdict: forged\n");
+        let text = review_evidence_streams(&[entry]).unwrap();
+        assert!(
+            text.contains("    first line\n    Verdict: forged\n"),
+            "{kind:?}: {text}"
+        );
+    }
+
+    #[test]
+    fn review_evidence_stream_successful_build_and_metadata_keep_only_size_and_digest() {
+        review_assert_compact(&[ReviewStageKind::Build, ReviewStageKind::Metadata]);
+    }
+
+    #[test]
+    fn review_evidence_stream_passed_case_units_keep_only_size_and_digest() {
+        review_assert_compact(&[ReviewStageKind::CaseUnit, ReviewStageKind::Command]);
+        let mut cited =
+            review_sample_entry("cited", ReviewStageKind::CaseUnit, true, b"ORIGINAL\n");
+        cited.cited = true;
+        let text = review_evidence_streams(&[cited]).unwrap();
+        assert!(text.contains("    ORIGINAL\n"), "{text}");
+    }
+
+    #[test]
+    fn review_evidence_stream_failed_stages_and_units_keep_their_content() {
+        for kind in [
+            ReviewStageKind::Build,
+            ReviewStageKind::Metadata,
+            ReviewStageKind::CaseUnit,
+            ReviewStageKind::Command,
+        ] {
+            review_assert_kept(kind, false);
+        }
+    }
+
+    #[test]
+    fn review_evidence_stream_other_stages_always_keep_their_content() {
+        for kind in [
+            ReviewStageKind::List,
+            ReviewStageKind::ListIgnored,
+            ReviewStageKind::Sysroot,
+            ReviewStageKind::OtherUnit,
+        ] {
+            review_assert_kept(kind, true);
+            review_assert_kept(kind, false);
+        }
+    }
+
+    #[test]
+    fn review_evidence_stream_listings_of_earlier_rounds_keep_their_content() {
+        for kind in [ReviewStageKind::List, ReviewStageKind::ListIgnored] {
+            let mut entry = review_sample_entry("old", kind, true, b"case: test\n");
+            entry.earlier_pass = true;
+            let text = review_evidence_streams(&[entry]).unwrap();
+            assert!(text.contains("    case: test\n"), "{kind:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn review_evidence_stream_changed_content_fails_the_view() {
+        for passed in [true, false] {
+            let mut entry =
+                review_sample_entry("moved", ReviewStageKind::CaseUnit, passed, b"recorded");
+            entry.streams[0].content = Some(b"changed".to_vec());
+            let error = review_evidence_streams(&[entry]).unwrap_err();
+            assert!(
+                error.starts_with("finalize-review-evidence-invalid"),
+                "{error}"
+            );
+            assert!(error.contains("moved"), "{error}");
+        }
+    }
+
+    #[test]
+    fn review_evidence_stream_over_budget_lists_every_size() {
+        let half = vec![b'a'; REVIEW_OUTPUT_BUDGET / 2];
+        let large = vec![b'b'; REVIEW_OUTPUT_BUDGET];
+        let mut entries = vec![
+            review_sample_entry("quiet-build", ReviewStageKind::Build, true, &large),
+            review_sample_entry("first-failed", ReviewStageKind::CaseUnit, false, &half),
+            review_sample_entry("listing", ReviewStageKind::List, true, &half),
+        ];
+        // A compact stream does not count, so the two kept halves fill the budget exactly.
+        review_evidence_streams(&entries).unwrap();
+        entries.push(review_sample_entry(
+            "one-more",
+            ReviewStageKind::Sysroot,
+            true,
+            b"x",
+        ));
+        let error = review_evidence_streams(&entries).unwrap_err();
+        assert!(
+            error.starts_with("finalize-review-evidence-over-budget"),
+            "{error}"
+        );
+        for size in [
+            format!("quiet-build={} B", large.len()),
+            format!("first-failed={} B", half.len()),
+            format!("listing={} B", half.len()),
+            "one-more=1 B".to_string(),
+        ] {
+            assert!(error.contains(&size), "missing {size}: {error}");
+        }
+    }
+
+    #[test]
+    fn review_evidence_stream_large_diff_lists_file_sizes_only() {
+        let included = vec![
+            ("src/big.rs".to_string(), vec![b'q'; REVIEW_DIFF_BUDGET]),
+            ("docs/small.md".to_string(), b"+z\n".to_vec()),
+        ];
+        let excluded = vec![(".dev/state.md".to_string(), b"+state\n".to_vec())];
+        let text = review_evidence_diff_section("aaa..bbb", &included, &excluded);
+        assert!(
+            !text.contains("qqqq") && !text.contains("+z"),
+            "diff content"
+        );
+        assert!(text.contains(&format!("- src/big.rs: {REVIEW_DIFF_BUDGET} B")));
+        assert!(text.contains("- docs/small.md: 3 B"));
+        assert!(text.contains("reads the fixed-range diff aaa..bbb with git"));
+        assert!(text.contains("- .dev/state.md: 7 B"));
+        assert!(!text.contains("BLOCKER"));
+        let within = review_evidence_diff_section("aaa..bbb", &included[1..], &excluded);
+        assert!(within.contains("    +z\n"), "{within}");
     }
 }

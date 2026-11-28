@@ -484,6 +484,43 @@ Use these options to adjust the smoke test:
 
 For routing and model configuration, see [configuration.md](configuration.md#executor-routing-executorrouting). For execution workflows, see [workflows.md](workflows.md#task-execution-cycle-and-roles).
 
+### Disable the Antigravity CLI Background Updater
+
+The host owner manages the Antigravity CLI installation and its update behavior. To disable its background updater for a launch, set `AGY_CLI_DISABLE_AUTO_UPDATE` to the exact value `true` in the environment used to start `agy`. Configure and verify the environment for each launch path, including direct launches, GAL dispatch, and remote execution when used.
+
+On Windows, set the variable for the current user in PowerShell:
+
+```powershell
+[Environment]::SetEnvironmentVariable("AGY_CLI_DISABLE_AUTO_UPDATE", "true", "User")
+```
+
+Environment changes apply to new processes. Start a new PowerShell process and check its inherited value before launching `agy`:
+
+```powershell
+$env:AGY_CLI_DISABLE_AUTO_UPDATE
+```
+
+The output must be exactly `true`. Restart any launcher that was already running when you changed the user environment. If the value is blank or different, stop and correct the environment for that launch path before proceeding.
+
+On POSIX systems, put the export in startup configuration that the actual launcher loads, then start a new process:
+
+```sh
+export AGY_CLI_DISABLE_AUTO_UPDATE=true
+printenv AGY_CLI_DISABLE_AUTO_UPDATE
+```
+
+The output must be exactly `true`. A noninteractive shell may not load interactive startup files, so configure the environment through the service, launcher, or shell startup path used to start `agy`. If the value is blank or different, stop and correct that launch environment before proceeding.
+
+For noninteractive SSH execution, check the remote environment from the same account used for dispatch:
+
+```sh
+ssh -o BatchMode=yes <target> 'printenv AGY_CLI_DISABLE_AUTO_UPDATE'
+```
+
+The command must return exactly `true`. If it does not, update the environment used by the remote launcher and repeat the check before dispatching `agy`. Then run the normal `agy` workload from each verified environment. These checks confirm environment propagation only. For SSH setup and executor smoke tests, see the options above. For help with updater locks and failures, see [Google's CLI troubleshooting guide](https://antigravity.google/docs/cli/troubleshooting#resolve-self-updater-locks-and-failures).
+
+Confirm updater behavior separately for each launch. On Windows, inspect `~/.gemini/antigravity-cli/log/` for a disabled event that matches the launch time and process. If the installed version does not emit that event, trace for a `--bg-updater` process after the update-check interval has elapsed and when no update lock exists. A child updater means the check failed. When verifying the Windows flash, record both updater and window behavior. If neither evidence path is available, record the verified environment value separately and leave updater behavior unverified.
+
 ## Runtime Invocation Syntax and Caching
 
 ### Command Syntax per Runtime

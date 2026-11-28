@@ -18,6 +18,12 @@ status: stable
 
 [English](../../configuration.md) · **繁體中文** · [日本語](../ja/configuration.ja.md)
 
+## 儲存庫驗證
+
+`.dev/project.md` 的 `gal:authoritative-check` JSON 區塊可選擇加入 `documentation` 物件，內含非空的 `paths` 與 `command` 陣列。路徑相對於儲存庫根目錄。結尾為斜線的路徑依目錄元件比對，其他路徑則精確比對單一檔案。指令以空白分隔執行檔與引數，不使用 shell 語法。此範圍只能包含確認為唯讀的文件。程式來源、設定、工作流程合約及其他供程式讀取的文件仍不符合資格。
+
+例如，GAL 儲存庫宣告 `"paths": ["README.md"]` 與 `"command": ["node tools/writing/check.mjs --required"]`。其他儲存庫可以宣告任何格式的合格文件。設定變更本身必須執行完整驗證。只有相同設定存在於可信任的基底、整合分支版本與目前版本時，文件路由才適用。缺少證據、混合或未涵蓋的變更、未提交的變更及其他無法證明符合資格的情況，仍使用完整驗證。快速修正仍使用完整的 `command` 清單。
+
 ## 本機設定檔 (config.json)
 
 GAL 的本機設定集中在 `~/.gal/config/config.json`。這些設定值僅屬於當前機器，請勿將本機設定值寫入任何受追蹤的文件、指令範本或原始碼檔案。已知設定鍵包含 `galSkills`、`memoryHarvest`、`executorRouting` 與 `hostSubagentModels`。勤務時間的行為不是 `config.json` 的物件。代理程式在本機設定啟用時，會套用 [working-hours.md](../../../plugins/gal-core/conventions/working-hours.md) 所描述的值。`crates/` 底下沒有任何 crate 會讀取這些值。GAL 會從各執行環境自身的設定偵測外掛註冊狀態。既有的 `pluginMode` 屬性已退役且會忽略，`gal doctor` 會將它列為過時鍵。`schemaVersion` 屬於 `plugins.lock.json`，不屬於 `config.json`。`enabledPlugins` 是 GitHub Copilot 自身 `settings.json` 的設定，GAL 會將它作為註冊依據讀取。
@@ -306,7 +312,7 @@ GAL 不會修改下列執行環境自己的 MCP 設定檔：`claude_desktop_conf
 
 封存內容會遮蔽憑證、授權標頭及已知機密值，並保留遮蔽規則版本、範圍、原始長度與原始雜湊。不會自動收集未知環境變數或帳戶資料。封存只保存在儲存庫本機的 Git common directory，不會自動傳送至遠端或納入 Git 追蹤。
 
-若 preflight 收據沒有 `run_id:` 行，finalize 會略過封存命令，並以兩個引數呼叫 `gal pipeline-clean <plan-or-prompt>`。若清理回傳 `refused`，finalize 會在報告記錄結果。這些範圍由擁有者手動處理。
+若 preflight 收據沒有 `run_id:` 行，也沒有 worktree proof，finalize 會略過封存命令，並以兩個引數呼叫 `gal pipeline-clean <plan-or-prompt>`。完成 worktree 封存後，即使 main 沒有 `run_id:` 行，main 仍以該 worktree proof 進行封存。兩個引數的形式會拒絕已繫結 run 或無法判定 run 關聯的範圍。若 Git common directory 保有同一範圍的 worktree 封存或 closure，或該儲存區無法讀取，它同樣拒絕。若清理回傳 `refused`，finalize 會在報告記錄結果。這些範圍由擁有者手動處理。
 
 執行 `gal usage collect` 時，用量記帳會讀取兩個可選的逐次執行輸入檔。這兩個檔案都不屬於 `~/.gal/config/config.json`，也都不含權杖或成本計數。合約是 [`usage-accounting.md`](../../../plugins/gal-core/conventions/usage-accounting.md)。
 

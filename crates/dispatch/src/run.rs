@@ -674,6 +674,7 @@ pub fn run_dispatch_with_context(
         process: None,
         ownership: crate::dispatch::OwnershipVerdict::Unknown,
         provider_session: None,
+        worktree_observation: None,
     };
     let degraded = |exit_code: u8, reason: &str| DispatchOutcome {
         exit_code,
@@ -1179,16 +1180,12 @@ pub fn run_dispatch_with_context(
         .and_then(|context| context.canonical_prompt.as_deref())
         .and_then(red_proof_scope);
     if is_remote_dispatch && bound_test_scope.is_some() {
-        if let Some(command) = cfg.executor_args.last_mut() {
-            let workdir = entry.remote_workdir.as_deref().unwrap_or_default();
-            *command = format!(
-                "CARGO_TARGET_DIR={}; export CARGO_TARGET_DIR; {}",
-                shell_quote(&format!(
-                    "{}/.dev/pipeline/.cargo-target",
-                    workdir.trim_end_matches('/')
-                )),
-                command
-            );
+        let workdir = entry.remote_workdir.as_deref().unwrap_or_default();
+        let target_prefix = context
+            .and_then(|context| context.canonical_prompt.as_deref())
+            .and_then(|prompt| remote_target_dir_prefix(workdir, prompt));
+        if let (Some(prefix), Some(command)) = (target_prefix, cfg.executor_args.last_mut()) {
+            *command = format!("{prefix}{command}");
         }
     }
 
@@ -1602,6 +1599,7 @@ fn open_host_attempt(
             process: None,
             ownership: crate::dispatch::OwnershipVerdict::Unknown,
             provider_session: None,
+            worktree_observation: None,
         },
         quota: DispatchQuota::NotAttempted,
         usage: crate::dispatch::DispatchUsage::not_attempted(),
@@ -1814,6 +1812,7 @@ fn open_host_attempt(
             process: None,
             ownership: crate::dispatch::OwnershipVerdict::Owned,
             provider_session: None,
+            worktree_observation: None,
         },
         quota: DispatchQuota::NotAttempted,
         usage: crate::dispatch::DispatchUsage::not_attempted(),
@@ -1895,7 +1894,6 @@ pub fn close_host_attempt_with_typed_placement<E: Into<HostAttemptPlacementFailu
         .map_err(|_| HostAttemptCloseError::Claim)?;
     let mut placement_called = false;
     let mut cleanup_complete = false;
-    let mut red_proof_cleanup_failed = false;
     let mut attached_receipt: Option<PreparedReceipt> = None;
     let mut attached_prompt: Option<crate::dispatch::PromptWriterLease> = None;
     let result = (|| {
@@ -1938,7 +1936,6 @@ pub fn close_host_attempt_with_typed_placement<E: Into<HostAttemptPlacementFailu
             let scope = red_proof_scope(&state.prompt).ok_or(HostAttemptCloseError::Cleanup)?;
             remove_red_proof_worktrees(worktree, scope, expected_task).map_err(|error| {
                 eprintln!("red-proof cleanup failed: {error}");
-                red_proof_cleanup_failed = true;
                 HostAttemptCloseError::Cleanup
             })?;
         }
@@ -2076,18 +2073,6 @@ pub fn close_host_attempt_with_typed_placement<E: Into<HostAttemptPlacementFailu
         cleanup_complete = true;
         Ok(verified.session_id)
     })();
-    let receipt_absent = state
-        .receipt_path
-        .as_deref()
-        .is_some_and(|path| !path.exists());
-    if !placement_called && receipt_absent && !red_proof_cleanup_failed {
-        if let Some(receipt) = attached_receipt.as_mut() {
-            let _ = receipt.release_reattached_checked();
-        }
-        if let Some(prompt) = attached_prompt.as_mut() {
-            let _ = prompt.release_confirmed();
-        }
-    }
     if cleanup_complete || !placement_called {
         let _ = std::fs::remove_dir(claim);
     }
@@ -2107,7 +2092,36 @@ pub fn abandon_host_attempt(
     host: &str,
     hooks: &HostAttemptAbandonHooks,
 ) -> Result<(), HostAttemptAbandonError> {
+    abandon_host_attempt_with_recovery(
+        worktree,
+        task_scope_dir,
+        task_scope,
+        attempt_id,
+        expected_task,
+        phase,
+        host,
+        None,
+        hooks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn abandon_host_attempt_with_recovery(
+    worktree: &Path,
+    task_scope_dir: &Path,
+    task_scope: &str,
+    attempt_id: &str,
+    expected_task: &str,
+    phase: &str,
+    host: &str,
+    orphan_request: Option<&OrdinaryHostAbandonRequest>,
+    hooks: &HostAttemptAbandonHooks,
+) -> Result<(), HostAttemptAbandonError> {
     use crate::host_attempt_state::{HostAttemptState, HostTerminalState};
+
+    if let Some(request) = orphan_request {
+        validate_ordinary_host_request_paths(request)?;
+    }
 
     let expected_scope = worktree.join(".dev/pipeline");
     if !task_scope_dir.starts_with(&expected_scope)
@@ -2119,6 +2133,13 @@ pub fn abandon_host_attempt(
     }
     let manifest_path = HostAttemptState::manifest_path_for(task_scope_dir, attempt_id)
         .map_err(|_| HostAttemptAbandonError::Manifest)?;
+    if orphan_request.is_some() {
+        reject_recovery_links(&manifest_path).map_err(|_| HostAttemptAbandonError::Manifest)?;
+        match std::fs::symlink_metadata(&manifest_path) {
+            Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {}
+            _ => return Err(HostAttemptAbandonError::Manifest),
+        }
+    }
     let state = HostAttemptState::load(&manifest_path, attempt_id)
         .map_err(|_| HostAttemptAbandonError::Manifest)?;
     state
@@ -2127,40 +2148,131 @@ pub fn abandon_host_attempt(
     if state.task != task_scope {
         return Err(HostAttemptAbandonError::Identity);
     }
-    if state.profile == "codex_stop_v1" {
-        return Err(HostAttemptAbandonError::CoordinatorOwned);
-    }
+    let orphan_receipt = if let Some(request) = orphan_request {
+        if state.mode != "host-subagent" {
+            return Err(HostAttemptAbandonError::Identity);
+        }
+        reject_recovery_links(&state.prompt).map_err(|_| HostAttemptAbandonError::Manifest)?;
+        if state
+            .prompt
+            .canonicalize()
+            .map_err(|_| HostAttemptAbandonError::Identity)?
+            != request
+                .prompt
+                .canonicalize()
+                .map_err(|_| HostAttemptAbandonError::Identity)?
+        {
+            return Err(HostAttemptAbandonError::Identity);
+        }
+        let Some(recorded_receipt) = state.receipt_path.as_deref() else {
+            return Err(HostAttemptAbandonError::Identity);
+        };
+        let resolved_receipt = resolve_under_worktree(&state.worktree, recorded_receipt);
+        reject_recovery_links(&resolved_receipt).map_err(|_| HostAttemptAbandonError::Manifest)?;
+        if normalize_recovery_path(&resolved_receipt) != normalize_recovery_path(&request.receipt) {
+            return Err(HostAttemptAbandonError::Identity);
+        }
+        if state.profile == "codex_stop_v1" {
+            return Err(HostAttemptAbandonError::CoordinatorOwned);
+        }
+        ensure_coordinator_absent(task_scope_dir)?;
+        let custody_path = HostAttemptState::custody_lock_path_for(task_scope_dir, attempt_id)
+            .map_err(|_| HostAttemptAbandonError::Manifest)?;
+        reject_recovery_links(&custody_path).map_err(|_| HostAttemptAbandonError::Manifest)?;
+        Some(resolved_receipt)
+    } else {
+        if state.profile == "codex_stop_v1" {
+            return Err(HostAttemptAbandonError::CoordinatorOwned);
+        }
+        None
+    };
 
     let _custody = state
         .acquire_custody_lock_at(task_scope_dir)
         .map_err(|_| HostAttemptAbandonError::Mutex)?;
     let claim = manifest_path.with_extension("close-claim");
-    let claim_was_present = match std::fs::symlink_metadata(&claim) {
-        Ok(metadata) => {
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(HostAttemptAbandonError::Claim);
+    let claim_was_present = if orphan_request.is_some() {
+        reject_recovery_links(&claim).map_err(|_| HostAttemptAbandonError::Claim)?;
+        match std::fs::symlink_metadata(&claim) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&claim).map_err(|_| HostAttemptAbandonError::Claim)?;
+                false
             }
-            true
+            _ => return Err(HostAttemptAbandonError::Claim),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&claim).map_err(|_| HostAttemptAbandonError::Claim)?;
-            false
+    } else {
+        match std::fs::symlink_metadata(&claim) {
+            Ok(metadata) => {
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err(HostAttemptAbandonError::Claim);
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&claim).map_err(|_| HostAttemptAbandonError::Claim)?;
+                false
+            }
+            Err(_) => return Err(HostAttemptAbandonError::Claim),
         }
-        Err(_) => return Err(HostAttemptAbandonError::Claim),
     };
     (hooks.boundary)(HostAttemptAbandonBoundary::ClaimCreated);
 
     let mut may_have_written = false;
+    let mut receipt_lease: Option<crate::dispatch::PreparedReceipt> = None;
+    let mut prompt_lease: Option<crate::dispatch::PromptWriterLease> = None;
+    let mut orphan_rollback: Option<(bool, bool, String)> = None;
     let result = (|| {
-        let terminal = read_host_terminal(&state.log_path)?;
-        let cleanup_terminal = matches!(
-            terminal,
-            Some(HostTerminalState::Completed | HostTerminalState::Abandoned)
-        );
+        let (terminal, cleanup_terminal) = if let (Some(request), Some(state_receipt)) =
+            (orphan_request, orphan_receipt.as_deref())
+        {
+            verify_orphan_preconditions(
+                request,
+                &state,
+                task_scope_dir,
+                &manifest_path,
+                &claim,
+                state_receipt,
+            )?;
+            let acquired = crate::dispatch::acquire_orphan_host_leases_same_owner(
+                &state.worktree,
+                &state.prompt,
+                state_receipt,
+                &state.attempt_id,
+            )
+            .map_err(|_| HostAttemptAbandonError::Lease)?;
+            orphan_rollback = Some((
+                acquired.prompt_created,
+                acquired.receipt_created,
+                acquired.owner_token,
+            ));
+            receipt_lease = Some(acquired.receipt);
+            prompt_lease = Some(acquired.prompt);
+            (hooks.boundary)(HostAttemptAbandonBoundary::OrphanLeasesAcquired);
+            verify_orphan_preconditions(
+                request,
+                &state,
+                task_scope_dir,
+                &manifest_path,
+                &claim,
+                state_receipt,
+            )?;
+            (None, false)
+        } else {
+            let terminal = read_host_terminal(&state.log_path)?;
+            let cleanup_terminal = matches!(
+                terminal,
+                Some(HostTerminalState::Completed | HostTerminalState::Abandoned)
+            );
 
-        let mut receipt_lease = attach_receipt_lease(worktree, &state)?;
-        let mut prompt_lease = attach_prompt_lease(worktree, &state)?;
-        validate_cleanup_artifacts(&state)?;
+            receipt_lease = attach_receipt_lease(worktree, &state)?;
+            prompt_lease = attach_prompt_lease(worktree, &state)?;
+            validate_cleanup_artifacts(&state)?;
+
+            if !cleanup_terminal && (receipt_lease.is_none() || prompt_lease.is_none()) {
+                return Err(HostAttemptAbandonError::Lease);
+            }
+            (terminal, cleanup_terminal)
+        };
 
         if phase == "test" {
             let scope = red_proof_scope(&state.prompt).ok_or(HostAttemptAbandonError::Cleanup)?;
@@ -2171,9 +2283,6 @@ pub fn abandon_host_attempt(
         }
 
         if !cleanup_terminal {
-            if receipt_lease.is_none() || prompt_lease.is_none() {
-                return Err(HostAttemptAbandonError::Lease);
-            }
             validate_snapshot(&state)?;
             validate_spec(&state)?;
             // From this point an I/O error can follow a partial prompt replacement.
@@ -2219,8 +2328,22 @@ pub fn abandon_host_attempt(
         Ok(())
     })();
 
-    if result.is_err() && !claim_was_present && !may_have_written {
-        let _ = std::fs::remove_dir(&claim);
+    if result.is_err() && !may_have_written {
+        if let Some((prompt_created, receipt_created, owner_token)) = orphan_rollback {
+            if receipt_created {
+                if let Some(lease) = receipt_lease.as_mut() {
+                    let _ = lease.release_owned_checked(&owner_token);
+                }
+            }
+            if prompt_created {
+                if let Some(lease) = prompt_lease.as_mut() {
+                    let _ = lease.release_confirmed();
+                }
+            }
+        }
+        if !claim_was_present {
+            let _ = std::fs::remove_dir(&claim);
+        }
     }
     result
 }
@@ -2237,6 +2360,7 @@ pub struct OrdinaryHostAbandonRequest {
     phase: String,
     host: String,
     receipt: PathBuf,
+    recover_missing_leases: bool,
 }
 
 impl OrdinaryHostAbandonRequest {
@@ -2269,7 +2393,13 @@ impl OrdinaryHostAbandonRequest {
             phase: phase.to_owned(),
             host: host.to_owned(),
             receipt: receipt.to_path_buf(),
+            recover_missing_leases: false,
         }
+    }
+
+    pub fn with_missing_lease_recovery(mut self) -> Self {
+        self.recover_missing_leases = true;
+        self
     }
 }
 
@@ -2301,7 +2431,7 @@ pub fn abandon_ordinary_host_attempt(
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return Err(HostAttemptAbandonError::Manifest);
             }
-            return abandon_host_attempt(
+            return abandon_host_attempt_with_recovery(
                 &request.worktree,
                 &request.task_scope_dir,
                 &request.task_scope,
@@ -2309,44 +2439,19 @@ pub fn abandon_ordinary_host_attempt(
                 &request.expected_task,
                 &request.phase,
                 &request.host,
+                request.recover_missing_leases.then_some(request),
                 hooks,
             );
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if request.recover_missing_leases {
+                return Err(HostAttemptAbandonError::Manifest);
+            }
+        }
         Err(_) => return Err(HostAttemptAbandonError::Manifest),
     }
-    for path in [
-        &request.raw_worktree,
-        &request.worktree,
-        &request.task_scope_dir,
-        &request.raw_prompt,
-        &request.prompt,
-        &request.receipt,
-    ] {
-        reject_recovery_links(path).map_err(|_| HostAttemptAbandonError::Manifest)?;
-    }
-    let canonical_worktree = request
-        .raw_worktree
-        .canonicalize()
-        .map_err(|_| HostAttemptAbandonError::Identity)?;
-    let canonical_prompt = request
-        .raw_prompt
-        .canonicalize()
-        .map_err(|_| HostAttemptAbandonError::Identity)?;
-    if canonical_worktree
-        != request
-            .worktree
-            .canonicalize()
-            .map_err(|_| HostAttemptAbandonError::Identity)?
-        || canonical_prompt
-            != request
-                .prompt
-                .canonicalize()
-                .map_err(|_| HostAttemptAbandonError::Identity)?
-    {
-        return Err(HostAttemptAbandonError::Identity);
-    }
-    if !legacy_host_attempt_id(&request.attempt_id) || request.task_scope != request.expected_task {
+    validate_ordinary_host_request_paths(request)?;
+    if !legacy_host_attempt_id(&request.attempt_id) {
         return Err(HostAttemptAbandonError::Identity);
     }
     let deterministic_receipt = request.task_scope_dir.join(format!(
@@ -2511,6 +2616,237 @@ fn reject_recovery_link_ancestors(path: &Path, cwd: Option<&Path>) -> std::io::R
     Ok(())
 }
 
+fn validate_ordinary_host_request_paths(
+    request: &OrdinaryHostAbandonRequest,
+) -> Result<(), HostAttemptAbandonError> {
+    for path in [
+        &request.raw_worktree,
+        &request.worktree,
+        &request.task_scope_dir,
+        &request.raw_prompt,
+        &request.prompt,
+        &request.receipt,
+    ] {
+        reject_recovery_links(path).map_err(|_| HostAttemptAbandonError::Manifest)?;
+    }
+    let canonical_worktree = request
+        .raw_worktree
+        .canonicalize()
+        .map_err(|_| HostAttemptAbandonError::Identity)?;
+    let canonical_prompt = request
+        .raw_prompt
+        .canonicalize()
+        .map_err(|_| HostAttemptAbandonError::Identity)?;
+    if canonical_worktree
+        != request
+            .worktree
+            .canonicalize()
+            .map_err(|_| HostAttemptAbandonError::Identity)?
+        || canonical_prompt
+            != request
+                .prompt
+                .canonicalize()
+                .map_err(|_| HostAttemptAbandonError::Identity)?
+        || request.task_scope != request.expected_task
+    {
+        return Err(HostAttemptAbandonError::Identity);
+    }
+    Ok(())
+}
+
+fn resolve_under_worktree(worktree: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        worktree.join(path)
+    }
+}
+
+fn ensure_coordinator_absent(task_scope_dir: &Path) -> Result<(), HostAttemptAbandonError> {
+    let plan_scope_dir = task_scope_dir
+        .parent()
+        .ok_or(HostAttemptAbandonError::Manifest)?;
+    for name in ["coordinator.json", ".coordinator-revision-lock"] {
+        let path = plan_scope_dir.join(name);
+        reject_recovery_links(&path).map_err(|_| HostAttemptAbandonError::Manifest)?;
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(HostAttemptAbandonError::CoordinatorOwned),
+        }
+    }
+    Ok(())
+}
+
+fn parse_attempt_timestamp_millis(value: &str) -> Option<u128> {
+    let secs = crate::host_session::epoch_seconds(value).ok()? as u128;
+    if value.len() == 24 && value.as_bytes()[19] == b'.' && value.as_bytes()[23] == b'Z' {
+        let millis: u128 = value[20..23].parse().ok()?;
+        Some(secs * 1000 + millis)
+    } else {
+        Some(secs * 1000)
+    }
+}
+
+fn parse_complete_host_log_header(
+    log_path: &Path,
+    state: &crate::host_attempt_state::HostAttemptState,
+) -> Result<String, HostAttemptAbandonError> {
+    reject_recovery_links(log_path).map_err(|_| HostAttemptAbandonError::Manifest)?;
+    let log = std::fs::read_to_string(log_path).map_err(|_| HostAttemptAbandonError::Log)?;
+    let mut lines = log.lines();
+    if lines.next() != Some("GAL-DISPATCH-LOG v1") {
+        return Err(HostAttemptAbandonError::Log);
+    }
+    let mut header = std::collections::BTreeMap::new();
+    let mut header_ended = false;
+    for line in lines {
+        if line == "---STDOUT---" {
+            header_ended = true;
+            break;
+        }
+        let (key, value) = line.split_once(':').ok_or(HostAttemptAbandonError::Log)?;
+        if header.insert(key, value.trim()).is_some() {
+            return Err(HostAttemptAbandonError::Log);
+        }
+    }
+    if !header_ended {
+        return Err(HostAttemptAbandonError::Log);
+    }
+    for (key, expected) in [
+        ("attempt_id", state.attempt_id.as_str()),
+        ("executor", "host-subagent"),
+        ("host", state.host.as_str()),
+        ("task_id", state.task.as_str()),
+        ("phase", state.phase.as_str()),
+        ("timestamp_start", state.started_at.as_str()),
+    ] {
+        if header.get(key).copied() != Some(expected) {
+            return Err(HostAttemptAbandonError::Log);
+        }
+    }
+    header
+        .get("terminal_state")
+        .copied()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or(HostAttemptAbandonError::Log)
+}
+
+fn verify_same_task_attempts_clear(
+    task_scope_dir: &Path,
+    state: &crate::host_attempt_state::HostAttemptState,
+) -> Result<(), HostAttemptAbandonError> {
+    use crate::host_attempt_state::{HostAttemptState, HostTerminalState};
+
+    let attempts_dir = task_scope_dir.join("host-attempts");
+    reject_recovery_links(&attempts_dir).map_err(|_| HostAttemptAbandonError::Manifest)?;
+    let self_started_ms = parse_attempt_timestamp_millis(&state.started_at)
+        .ok_or(HostAttemptAbandonError::Manifest)?;
+    let entries =
+        std::fs::read_dir(&attempts_dir).map_err(|_| HostAttemptAbandonError::Manifest)?;
+    for entry in entries {
+        let entry = entry.map_err(|_| HostAttemptAbandonError::Manifest)?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        reject_recovery_links(&path).map_err(|_| HostAttemptAbandonError::Manifest)?;
+        let metadata =
+            std::fs::symlink_metadata(&path).map_err(|_| HostAttemptAbandonError::Manifest)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(HostAttemptAbandonError::Manifest);
+        }
+        let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+            return Err(HostAttemptAbandonError::Manifest);
+        };
+        if stem == state.attempt_id {
+            continue;
+        }
+        let other =
+            HostAttemptState::load(&path, stem).map_err(|_| HostAttemptAbandonError::Manifest)?;
+        if other.worktree != state.worktree || other.task != state.task {
+            return Err(HostAttemptAbandonError::Manifest);
+        }
+        let other_started_ms = parse_attempt_timestamp_millis(&other.started_at)
+            .ok_or(HostAttemptAbandonError::Manifest)?;
+        if other_started_ms > self_started_ms {
+            return Err(HostAttemptAbandonError::LaterOrUnfinishedAttempt);
+        }
+        let other_log = resolve_under_worktree(&other.worktree, &other.log_path);
+        let Ok(other_terminal) = parse_complete_host_log_header(&other_log, &other) else {
+            return Err(HostAttemptAbandonError::LaterOrUnfinishedAttempt);
+        };
+        if !matches!(
+            HostTerminalState::parse(&other_terminal),
+            Some(HostTerminalState::Completed | HostTerminalState::Abandoned)
+        ) {
+            return Err(HostAttemptAbandonError::LaterOrUnfinishedAttempt);
+        }
+    }
+    Ok(())
+}
+
+fn verify_orphan_preconditions(
+    request: &OrdinaryHostAbandonRequest,
+    state: &crate::host_attempt_state::HostAttemptState,
+    task_scope_dir: &Path,
+    manifest_path: &Path,
+    claim: &Path,
+    state_receipt: &Path,
+) -> Result<(), HostAttemptAbandonError> {
+    validate_ordinary_host_request_paths(request)?;
+    ensure_coordinator_absent(task_scope_dir)?;
+    let custody_path = crate::host_attempt_state::HostAttemptState::custody_lock_path_for(
+        task_scope_dir,
+        &state.attempt_id,
+    )
+    .map_err(|_| HostAttemptAbandonError::Manifest)?;
+    let lease_root = state.worktree.join(LEASE_ROOT);
+    let prompt_writers_dir = lease_root.join("prompt-writers");
+    for path in [
+        &state.worktree,
+        &state.prompt,
+        &state.snapshot_path,
+        &state.spec_path,
+        &state.log_path,
+        state_receipt,
+        manifest_path,
+        &custody_path,
+        claim,
+        &lease_root,
+        &prompt_writers_dir,
+    ] {
+        reject_recovery_links(path).map_err(|_| HostAttemptAbandonError::Manifest)?;
+    }
+
+    let terminal = parse_complete_host_log_header(&state.log_path, state)?;
+    if terminal != "started" {
+        return Err(HostAttemptAbandonError::Log);
+    }
+
+    verify_same_task_attempts_clear(task_scope_dir, state)?;
+
+    validate_snapshot(state)?;
+    validate_spec(state)?;
+
+    for receipt_path in [state_receipt, request.receipt.as_path()] {
+        match std::fs::symlink_metadata(receipt_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(HostAttemptAbandonError::ExistingReceipt),
+        }
+    }
+
+    let prompt_bytes =
+        std::fs::read(&state.prompt).map_err(|_| HostAttemptAbandonError::PromptMismatch)?;
+    let snapshot_bytes =
+        std::fs::read(&state.snapshot_path).map_err(|_| HostAttemptAbandonError::Snapshot)?;
+    if prompt_bytes != snapshot_bytes {
+        return Err(HostAttemptAbandonError::PromptMismatch);
+    }
+
+    Ok(())
+}
+
 fn read_host_terminal(
     path: &Path,
 ) -> Result<Option<crate::host_attempt_state::HostTerminalState>, HostAttemptAbandonError> {
@@ -2618,6 +2954,7 @@ pub struct HostAttemptAbandonHooks {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostAttemptAbandonBoundary {
     ClaimCreated,
+    OrphanLeasesAcquired,
     Restore,
     Restored,
     Publication,
@@ -2649,6 +2986,12 @@ pub enum HostAttemptAbandonError {
     Mutex,
     #[error("host attempt claim is invalid or unavailable")]
     Claim,
+    #[error("a later or unfinished host attempt exists for this task")]
+    LaterOrUnfinishedAttempt,
+    #[error("host attempt prompt does not match original snapshot")]
+    PromptMismatch,
+    #[error("host attempt receipt already exists")]
+    ExistingReceipt,
     #[error("coordinator-owned host attempts cannot be abandoned")]
     CoordinatorOwned,
     #[error("host attempt log is missing or malformed")]
@@ -2871,7 +3214,12 @@ fn apply_session_evidence_failure(
     reason: &mut Option<String>,
     token: &str,
 ) {
-    result.terminal_state = TerminalState::DisconnectedPartial;
+    if !matches!(
+        result.terminal_state,
+        TerminalState::Timeout | TerminalState::TimeoutNoOutput | TerminalState::TimeoutMidrun
+    ) {
+        result.terminal_state = TerminalState::DisconnectedPartial;
+    }
     append_post_reason(reason, token);
     if !result.stderr.is_empty() {
         result.stderr.push('\n');
@@ -3182,6 +3530,20 @@ pub fn remote_command(workdir: &str, executor: &str, args: &[String]) -> String 
         cmd.push_str(&shell_quote(a));
     }
     cmd
+}
+
+/// Shell prefix that exports the remote TESTER `CARGO_TARGET_DIR` as slot 0 of the plan under
+/// the remote workdir. It is absent when the plan scope is refused.
+fn remote_target_dir_prefix(remote_workdir: &str, prompt: &Path) -> Option<String> {
+    let scope = crate::dispatch::plan_scope_from_prompt(prompt).ok()?;
+    Some(format!(
+        "CARGO_TARGET_DIR={}; export CARGO_TARGET_DIR; ",
+        shell_quote(&format!(
+            "{}/{}",
+            remote_workdir.trim_end_matches('/'),
+            crate::dispatch::plan_slot_relative_dir(&scope, 0)
+        ))
+    ))
 }
 
 /// Compose the remote executor command with a same-shell receipt freshness
@@ -3895,6 +4257,37 @@ mod remote_command_tests {
     }
 
     #[test]
+    fn remote_shared_target_uses_slot_zero_under_the_remote_workdir() {
+        let prefix =
+            remote_target_dir_prefix("/srv/repo/", Path::new(".dev/plans/feat-one.prompt.md"))
+                .unwrap();
+        assert_eq!(
+            prefix,
+            "CARGO_TARGET_DIR='/srv/repo/.dev/pipeline/feat-one/cargo-target-base'; \
+             export CARGO_TARGET_DIR; "
+        );
+        assert!(!prefix.contains(".cargo-target"));
+    }
+
+    #[test]
+    fn remote_shared_target_scope_matches_the_local_scope_for_odd_slugs_and_md_sources() {
+        let odd =
+            remote_target_dir_prefix("/srv/repo", Path::new(".dev/plans/feat one!.md")).unwrap();
+        assert!(odd.contains("/srv/repo/.dev/pipeline/feat-one/cargo-target-base"));
+        let local =
+            crate::dispatch::plan_scope_from_prompt(Path::new(".dev/plans/feat one!.md")).unwrap();
+        assert_eq!(local, "feat-one");
+    }
+
+    #[test]
+    fn remote_shared_target_is_absent_for_a_refused_scope() {
+        for name in [".hidden.prompt.md", "12345678.prompt.md", ".md"] {
+            let path = Path::new(".dev/plans").join(name);
+            assert_eq!(remote_target_dir_prefix("/srv/repo", &path), None, "{name}");
+        }
+    }
+
+    #[test]
     fn remote_command_composes_cd_and_executor_with_args() {
         let cmd = remote_command(
             "/home/user/gal-remote",
@@ -4271,6 +4664,47 @@ mod remote_command_tests {
         assert!(updated.contains("terminal_state:  no-receipt"));
         assert!(updated.contains("fresh stderr evidence"));
         assert!(!updated.contains("terminal_state:  completed"));
+    }
+
+    fn session_evidence_result(state: TerminalState) -> crate::dispatch::DispatchResult {
+        crate::dispatch::DispatchResult {
+            terminal_state: state,
+            log_path: std::path::PathBuf::new(),
+            session_id: None,
+            exit_code: None,
+            duration_ms: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            usage: crate::dispatch::DispatchUsage::not_attempted(),
+            quota: crate::dispatch::DispatchQuota::NotAttempted,
+        }
+    }
+
+    #[test]
+    fn session_evidence_failure_keeps_timeout_states_and_records_reason() {
+        for state in [
+            TerminalState::Timeout,
+            TerminalState::TimeoutNoOutput,
+            TerminalState::TimeoutMidrun,
+        ] {
+            let mut result = session_evidence_result(state.clone());
+            let mut reason = None;
+            apply_session_evidence_failure(&mut result, &mut reason, "session-evidence-missing");
+            assert_eq!(result.terminal_state, state);
+            assert_eq!(reason.as_deref(), Some("session-evidence-missing"));
+            assert!(result.stderr.contains("session-evidence-missing"));
+        }
+    }
+
+    #[test]
+    fn session_evidence_failure_downgrades_non_timeout_states() {
+        for state in [TerminalState::Completed, TerminalState::NoReceipt] {
+            let mut result = session_evidence_result(state);
+            let mut reason = None;
+            apply_session_evidence_failure(&mut result, &mut reason, "session-evidence-missing");
+            assert_eq!(result.terminal_state, TerminalState::DisconnectedPartial);
+            assert_eq!(reason.as_deref(), Some("session-evidence-missing"));
+        }
     }
 }
 

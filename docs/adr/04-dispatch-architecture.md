@@ -21,7 +21,19 @@ The dispatch engine must address four core operational challenges simultaneously
 
 Embed the task specification directly into self-contained contract bytes. Enclose child processes in containment groups before launching execution. Enforce role boundaries through two independent structural mechanisms. Run cross-machine execution through synchronous SSH connections. Apply a two-stage write-back flow where executors return only execution receipts while the control node validates and places all updates. Flag every degraded state explicitly.
 
+### Smoke Receipt Assembly and Remote Paths
+
+Local and SSH executor smoke use `pipeline::task_spec::assemble_smoke_task_spec`. This public entry requires the audit phase, the smoke task scope, fix mode off and a nonempty receipt path. It selects the private smoke receipt policy in the shared renderer. General task and plan assembly still select the general policy, including structured TEST/AUDIT receipts and evidence binding. A task name alone never enables the smoke policy.
+
+The smoke receipt contains only `SMOKE_PASS`, optionally preceded by `### [T-SMOKE] YYYY-MM-DD`. Normal agent and file boundaries remain part of the spec. The CLI keeps its existing strict UTF-8 and receipt-body validation. A successful executor exit without an accepted receipt does not produce smoke PASS.
+
+For SSH smoke, `ssh_smoke_receipt_target` derives the target relative to the actual `DispatchArgs.workdir`, using `derive_receipt_rel_path`, then joins it to the dedicated remote checkout using `remote_receipt_path`. The spec and dispatcher fetch therefore use the same remote file. The controller report root can differ from the repository root, so no extra report-directory prefix may be assumed. Invalid, empty, dot or dot-dot components produce `CONFIG_ERROR` before dispatch, without a controller-path fallback. Local report paths, remote leases, symlink checks, HEAD parity and clean-tree guards retain their existing behavior.
+
+The Windows integration test `ssh_smoke_writes_the_spec_target_and_fetches_the_same_receipt` drives the production CLI through an SSH fixture. The fixture writes only the target named by the spec. The test compares remote and fetched bytes and SHA-256, then checks extra-footer and invalid-UTF-8 rejection. This fixture establishes the path and receipt contract. Live provider and real-machine acceptance remain separate evidence. Operator commands and status meanings are in [Executor Smoke Tests](../workflows.md#executor-smoke-tests-gal-doctor---executor-smoke).
+
 ## Rejected Alternatives
+
+**Reuse general TEST/AUDIT receipt instructions for executor smoke.** General receipts require structured evidence and phase write-back. The smoke validator accepts only `SMOKE_PASS`, optionally preceded by a dated heading. Combining these contracts asks an executor to produce content that the smoke validator rejects. A dedicated smoke entry selects a private receipt policy while general entry points retain their existing evidence requirements.
 
 **Deliver contracts through remote file staging, resolver traits, contract hashes, or CLI flags.** Each of these approaches introduces secondary failure states, including partial uploads and incomplete cleanups. Directly embedding contract bytes requires only a single parsing step on receipt. While this increases individual phase payload size by roughly 6 to 14 KB, the predictability outweighs the payload overhead.
 

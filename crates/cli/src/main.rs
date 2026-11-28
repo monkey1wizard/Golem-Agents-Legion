@@ -40,11 +40,12 @@ use commands::system::{
     cmd_commit_msg, cmd_filter_transform, cmd_init, cmd_naming_gate, cmd_render_adapters,
     cmd_translation_freshness,
 };
+use commands::test_engine::cmd_test_run;
 use commands::usage::cmd_usage;
 use gal_engine::{classify_args, Action, CommandKind, ExitCode};
 use std::process::ExitCode as ProcessExitCode;
 
-const TRUST_BEARING_COMMANDS: [CommandKind; 10] = [
+const TRUST_BEARING_COMMANDS: [CommandKind; 11] = [
     CommandKind::Pipeline,
     CommandKind::PipelinePreflight,
     CommandKind::BoundaryCheck,
@@ -55,6 +56,7 @@ const TRUST_BEARING_COMMANDS: [CommandKind; 10] = [
     CommandKind::PromptCheck,
     CommandKind::FinalizeCheck,
     CommandKind::NamingGate,
+    CommandKind::TestRun,
 ];
 
 fn private_fast_path_is_valid(
@@ -65,11 +67,17 @@ fn private_fast_path_is_valid(
     current.starts_with(private_root) && !recovered
 }
 
+fn handoff_applies(kind: CommandKind, args: &[String]) -> bool {
+    TRUST_BEARING_COMMANDS.contains(&kind)
+        || kind.as_str() == "format-repair"
+        || (kind == CommandKind::Usage && commands::usage::usage_requires_handoff(args))
+}
+
 fn trusted_handoff(args: &[String]) -> Option<i32> {
     let Action::NotWired(kind) = classify_args(args) else {
         return None;
     };
-    if !TRUST_BEARING_COMMANDS.contains(&kind) && kind.as_str() != "format-repair" {
+    if !handoff_applies(kind, args) {
         return None;
     }
     let start = match std::env::current_dir().and_then(std::fs::canonicalize) {
@@ -282,6 +290,7 @@ fn handler_for(name: &str) -> Option<Handler> {
         "quickfix-check" => cmd_quickfix_check,
         "quickfix-run" => cmd_quickfix_run,
         "quickfix-hook" => cmd_quickfix_hook,
+        "test-run" => cmd_test_run,
         _ => return None,
     };
     Some(handler)
@@ -356,6 +365,33 @@ fn main() -> ProcessExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_applies_to_valid_usage_writes_and_existing_commands() {
+        let end = [
+            "usage",
+            "end",
+            "--operation",
+            "op-0123456789abcdef",
+            "--status",
+            "completed",
+        ]
+        .map(str::to_owned);
+        let report = ["usage", "report"].map(str::to_owned);
+        assert!(handoff_applies(CommandKind::Usage, &end));
+        assert!(!handoff_applies(CommandKind::Usage, &report));
+        for kind in TRUST_BEARING_COMMANDS {
+            assert!(handoff_applies(kind, &[]));
+        }
+        assert!(handoff_applies(CommandKind::FormatRepair, &[]));
+    }
+
+    #[test]
+    fn test_run_is_trust_bearing() {
+        assert!(TRUST_BEARING_COMMANDS.contains(&CommandKind::TestRun));
+        assert_eq!(TRUST_BEARING_COMMANDS.len(), 11);
+        assert!(handoff_applies(CommandKind::TestRun, &[]));
+    }
 
     #[test]
     fn recovery_forces_rebinding_from_an_existing_private_executable() {

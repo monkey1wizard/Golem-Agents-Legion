@@ -7,6 +7,10 @@
 #[allow(dead_code)]
 mod usage_capture;
 
+#[path = "../src/commands/pipeline_execution.rs"]
+#[allow(dead_code)]
+mod pipeline_execution;
+
 use pipeline::usage::UsageStore;
 use serde_json::json;
 use std::fs;
@@ -18,6 +22,18 @@ use usage_capture::AttemptUsage;
 const RUN: &str = "run-lifecycle";
 const SCOPE: &str = "feat-lifecycle";
 const NOW: u64 = 1_792_000_000_000;
+const BASE_REPORT: (i32, &str) = (
+    64,
+    "gal usage: run `run-lifecycle` has no published snapshot\n",
+);
+const BASE_END: (i32, &str) = (
+    64,
+    "usage: gal usage begin --phase planning --invocation <invocation-id> --worktree <absolute-path> --host <host> [--host-session <host:id>]\nusage: gal usage end --operation <operation-id> --status <completed|stopped> [--plan <source-plan-path>] [--reason <code>]\n",
+);
+const BASE_UNKNOWN: (i32, &str) = (
+    64,
+    "gal usage: usage: gal usage report --run <run-id> [--snapshot <snapshot-id>] [--assessment <assessment-id>] [--json]\n",
+);
 
 fn gal(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gal"))
@@ -34,6 +50,56 @@ fn git_init(root: &Path) {
         .status()
         .expect("git runs");
     assert!(status.success(), "git init succeeds");
+}
+
+#[test]
+fn usage_handoff_read_only_and_invalid_args_do_not_build_in_checkout() {
+    let root = TempDir::new().unwrap();
+    git_init(root.path());
+    let cli = root.path().join("crates/cli");
+    fs::create_dir_all(&cli).unwrap();
+    fs::write(cli.join("Cargo.toml"), "[package]\nname = \"gal-cli\"\n").unwrap();
+    assert!(pipeline_execution::is_gal_source_checkout(root.path()));
+    for (args, (code, stderr)) in [
+        (&["usage", "report", "--run", RUN][..], BASE_REPORT),
+        (&["usage", "end"][..], BASE_END),
+        (&["usage", "unknown"][..], BASE_UNKNOWN),
+    ] {
+        let output = gal(root.path(), args);
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        assert_eq!(output.stderr, stderr.as_bytes(), "{args:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("gal handoff:"));
+        assert!(!root.path().join("target/gal-pipeline").exists());
+    }
+}
+
+#[test]
+fn usage_handoff_write_in_non_gal_repo_stays_local() {
+    let root = TempDir::new().unwrap();
+    git_init(root.path());
+    let output = gal(
+        root.path(),
+        &[
+            "usage",
+            "begin",
+            "--phase",
+            "planning",
+            "--invocation",
+            "invocation-local",
+            "--worktree",
+            root.path().to_str().unwrap(),
+            "--host",
+            "test",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("gal handoff:"));
+    assert!(!root.path().join("target/gal-pipeline").exists());
 }
 
 fn output_attempt(attempt_id: &str, output: u64) -> AttemptUsage {

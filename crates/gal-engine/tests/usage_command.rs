@@ -14,7 +14,7 @@ fn usage_is_registered_exactly_once() {
         .filter(|kind| **kind == CommandKind::Usage)
         .count();
     assert_eq!(count, 1);
-    assert_eq!(CommandKind::ALL.len(), 37);
+    assert_eq!(CommandKind::ALL.len(), 38);
 }
 
 #[test]

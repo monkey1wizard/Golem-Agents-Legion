@@ -1,22 +1,25 @@
 //! `gal boundary-check` — pipeline-internal 2c pre-commit allowlist check.
 //!
-//! Resolves the task's affected-files allowlist via the shared
-//! `pipeline::task_spec` parser (the same set the dispatch spec shows the
-//! executor: task-block backtick paths, falling back to
-//! `## Files to Create or Modify`) and compares it against `git diff
-//! --name-only` plus untracked files from `git status --porcelain`.
+//! Resolves the task's affected-files allowlist through the shared
+//! `pipeline::task_spec` parsers and compares it against `git diff
+//! --name-only` plus untracked files from `git status --porcelain`. A plan
+//! (execution prompt or source plan) authorizes only the paths in the task's
+//! canonical `**Files**` field. A raw spec keeps the generic extraction
+//! (task-block backtick paths, falling back to
+//! `## Files to Create or Modify`).
 //!
 //! ## Critical contract (architect blocking requirement)
 //!
-//! When the task names no affected files at all → `CheckState::NotRun` (exit
-//! non-zero). This is an INVARIANT of the binary's judgment body, NOT just a
+//! When the task names no affected files at all, or a plan's `**Files**` field
+//! is missing, empty or malformed → `CheckState::NotRun` (exit non-zero). This
+//! is an INVARIANT of the binary's judgment body, NOT just a
 //! Verify note. Degrading to "no allowlist → allow everything" would silently
 //! bypass the entire boundary gate for any task that forgets to declare its
 //! allowlist.
 //!
 //! Not a public `/gal` slash command (peer of `finalize-check`/`converge-check`).
 
-use super::dispatch::resolve_receipt_path;
+use super::dispatch::{resolve_pipeline_input, resolve_receipt_path, PipelineInput};
 use super::finalize_check::{CheckOutcome, CheckState, Receipt};
 use gal_engine::ExitCode;
 use std::collections::HashSet;
@@ -75,6 +78,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--receipt" => {
                 let v = it.next().ok_or("--receipt requires a path")?;
+                super::dispatch::reject_tracked_receipt_path(
+                    v,
+                    &std::env::current_dir().map_err(|e| e.to_string())?,
+                )?;
                 receipt = Some(PathBuf::from(v));
             }
             "--range" => {
@@ -124,22 +131,40 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 /// Resolve the nominated task's affected-files allowlist as a set of bare path
-/// tokens, reusing the shared `pipeline::task_spec` parser so this allowlist
-/// equals the one the dispatch spec shows the executor — by construction. No
-/// second, drift-prone parser lives here (the prior `Affected:` /
-/// `## Affected Files`-only parser was the source of the template `not-run`
-/// drift).
+/// tokens, reusing the shared `pipeline::task_spec` parsers. No second,
+/// drift-prone parser lives here.
 ///
-/// Returns `None` when neither the task block nor the
-/// `## Files to Create or Modify` section names any path — mapped to `NotRun`,
-/// never allow-all.
-fn parse_affected_files(task: &str, prompt_text: &str) -> Option<HashSet<String>> {
-    let paths = pipeline::task_spec::extract_affected_file_paths(prompt_text, task);
+/// A plan reads only the canonical `**Files**` field of the raw prompt text,
+/// with no fallback. A raw spec keeps the generic extraction over the text with
+/// trusted proof commands removed.
+///
+/// `Err` carries the reason no allowlist exists — mapped to `NotRun`, never
+/// allow-all.
+fn parse_affected_files(
+    task: &str,
+    prompt_text: &str,
+    repo_root: &Path,
+    prompt_path: &Path,
+) -> Result<HashSet<String>, String> {
+    let paths = match resolve_pipeline_input(prompt_path) {
+        PipelineInput::Prompt | PipelineInput::SourcePlan => {
+            pipeline::task_spec::parse_plan_task_files(prompt_text, task)
+                .map_err(|error| format!("{task}: {error} — refusing to allow-all"))?
+        }
+        PipelineInput::RawSpec => {
+            let proof_stripped = super::documentation_verification::without_trusted_proof_spans(
+                repo_root,
+                prompt_text,
+            );
+            pipeline::task_spec::extract_affected_file_paths(&proof_stripped, task)
+        }
+    };
     if paths.is_empty() {
-        None
-    } else {
-        Some(paths.into_iter().collect())
+        return Err(format!(
+            "{task}: no affected files named (no task-block backtick paths, no `## Files to Create or Modify` entries) — refusing to allow-all"
+        ));
     }
+    Ok(paths.into_iter().collect())
 }
 /// Get changed files from `git diff --name-only` (staged + unstaged) and
 /// untracked files from `git status --porcelain` in `repo_root`.
@@ -228,7 +253,7 @@ fn changed_files(repo_root: &Path, range: Option<&str>) -> Result<Vec<String>, S
 
 /// check: compare actual changed files against the `## Affected Files` allowlist.
 ///
-/// Allowlist missing/empty → `NotRun` (non-zero, never allow-all).
+/// Allowlist missing, empty or unparseable → `NotRun` (non-zero, never allow-all).
 /// Any changed file outside the allowlist → `Fail`.
 /// All within allowlist → `Pass`.
 fn check_boundary(
@@ -241,18 +266,16 @@ fn check_boundary(
     let name = "boundary-allowlist".to_string();
     let slug = derive_plan_slug(prompt_path);
 
-    let allowlist = match parse_affected_files(task, prompt_text) {
-        None => {
+    let allowlist = match parse_affected_files(task, prompt_text, repo_root, prompt_path) {
+        Err(summary) => {
             return CheckOutcome {
                 name,
                 command: None,
                 state: CheckState::NotRun,
-                summary: format!(
-                    "{task}: no affected files named (no task-block backtick paths, no `## Files to Create or Modify` entries) — refusing to allow-all"
-                ),
+                summary,
             };
         }
-        Some(set) => set,
+        Ok(set) => set,
     };
 
     let command = || match range {
@@ -602,6 +625,9 @@ pub(crate) fn cmd_boundary_check(args: &[String]) -> ExitCode {
             .unwrap_or("task"),
         &parsed.receipt,
         &content,
+        super::dispatch::resolve_scope(&parsed.prompt)
+            .ok()
+            .as_deref(),
         || {
             if let Some(parent) = parsed.receipt.parent() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
@@ -633,6 +659,22 @@ pub(crate) fn cmd_boundary_check(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate_scope_uses_resolved_target() {
+        let captured =
+            crate::commands::report_capture::probe_gate_scope("closed", |scope, receipt| {
+                super::cmd_boundary_check(&[
+                    "boundary-check".into(),
+                    format!(".dev/plans/{scope}.prompt.md"),
+                    "--task".into(),
+                    format!("T-{:02}", 1),
+                    "--receipt".into(),
+                    receipt.into(),
+                ]);
+            });
+        assert_eq!(captured, [false, true]);
+    }
+
     use super::*;
 
     #[test]
@@ -681,7 +723,7 @@ mod tests {
     // `## Affected Files`. Task id composed at runtime (never a literal).
     fn template_prompt(task: &str) -> String {
         format!(
-            "## Files to Create or Modify\n\n- `crates/cli/src/commands/boundary_check.rs`\n\n## Tasks\n\n- [ ] {task} — Do the work in `crates/cli/src/commands/boundary_check.rs`. Verify: green.\n"
+            "## Files to Create or Modify\n\n- `crates/cli/src/commands/boundary_check.rs`\n\n## Tasks\n\n- [ ] {task} — Do the work in `crates/cli/src/commands/boundary_check.rs`. Verify: green.\n  - **Files**: `crates/cli/src/commands/boundary_check.rs`\n"
         )
     }
 
@@ -789,8 +831,13 @@ mod tests {
     #[test]
     fn template_shape_prompt_resolves_nonempty_allowlist() {
         let task = format!("T-{}", 42usize);
-        let set = parse_affected_files(&task, &template_prompt(&task))
-            .expect("template-shape prompt must resolve a non-empty allowlist");
+        let set = parse_affected_files(
+            &task,
+            &template_prompt(&task),
+            Path::new("."),
+            Path::new("plan.prompt.md"),
+        )
+        .expect("template-shape prompt must resolve a non-empty allowlist");
         assert!(allowlist_contains(
             &set,
             "crates/cli/src/commands/boundary_check.rs"
@@ -801,13 +848,17 @@ mod tests {
     #[test]
     fn template_shape_prompt_rejects_out_of_allowlist_file() {
         let task = format!("T-{}", 42usize);
-        let set =
-            parse_affected_files(&task, &template_prompt(&task)).expect("non-empty allowlist");
+        let set = parse_affected_files(
+            &task,
+            &template_prompt(&task),
+            Path::new("."),
+            Path::new("plan.prompt.md"),
+        )
+        .expect("non-empty allowlist");
         assert!(!allowlist_contains(&set, "docs/workflows.md"));
     }
 
-    // invariant: a task that names no path anywhere (no backtick paths, no
-    // `## Files to Create or Modify`) → NotRun, never allow-all.
+    // invariant: a task that declares no usable path → NotRun, never allow-all.
     #[test]
     fn template_task_with_no_paths_is_not_run() {
         let task = format!("T-{}", 42usize);
@@ -980,7 +1031,7 @@ mod tests {
 
         let slug = format!("plan-{}", 3usize);
         let other_slug = format!("plan-{}", 4usize);
-        let task = format!("T-{}", 3usize);
+        let task = format!("T-{:02}", 3usize);
 
         std::fs::create_dir_all(repo_root.join(".dev/plans")).unwrap();
         std::fs::write(
@@ -1128,7 +1179,7 @@ mod tests {
         init_temp_git_repo(repo_root);
 
         let slug = format!("plan-{}", 7usize);
-        let task = format!("T-{}", 7usize);
+        let task = format!("T-{:02}", 7usize);
 
         std::fs::create_dir_all(repo_root.join(".dev/plans")).unwrap();
         std::fs::write(
@@ -1161,7 +1212,7 @@ mod tests {
         init_temp_git_repo(repo_root);
 
         let slug = format!("plan-{}", 8usize);
-        let task = format!("T-{}", 8usize);
+        let task = format!("T-{:02}", 8usize);
 
         std::fs::create_dir_all(repo_root.join(".dev/plans")).unwrap();
         std::fs::write(
@@ -1300,6 +1351,80 @@ mod tests {
         assert!(
             outcome.summary.contains("docs/workflows.md"),
             "expected the out-of-scope file in the violation summary, got {}",
+            outcome.summary
+        );
+    }
+
+    fn narrative_prompt(task: &str, files: &str) -> String {
+        format!(
+            "## Files to Create or Modify\n\n- `docs/fallback.md`\n\n## Tasks\n\n- [ ] {task} — Work.\n{files}  - **Change**: Touch `docs/narrative.md`.\n"
+        )
+    }
+
+    #[test]
+    fn canonical_gate_boundary_plan_reads_only_the_files_field() {
+        let task = format!("T-{:02}", 1);
+        let prompt = narrative_prompt(&task, "  - **Files**: `src/declared.rs`\n");
+        for path in [".dev/plans/scope.prompt.md", ".dev/plans/scope.md"] {
+            let set =
+                parse_affected_files(&task, &prompt, Path::new("."), Path::new(path)).unwrap();
+            assert_eq!(
+                set,
+                HashSet::from(["src/declared.rs".to_string()]),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_gate_boundary_unusable_plan_files_are_not_run() {
+        let task = format!("T-{:02}", 1);
+        for files in ["", "  - **Files**:\n", "  - **Files**: src/declared.rs\n"] {
+            let prompt = narrative_prompt(&task, files);
+            let expected = pipeline::task_spec::parse_plan_task_files(&prompt, &task)
+                .expect_err("fixture must be refused by the parser")
+                .to_string();
+            let outcome = check_boundary(
+                &task,
+                &prompt,
+                Path::new("."),
+                Path::new("plan.prompt.md"),
+                None,
+            );
+            assert_eq!(outcome.state, CheckState::NotRun, "{files:?}");
+            assert!(outcome.summary.contains(&expected), "{}", outcome.summary);
+        }
+    }
+
+    #[test]
+    fn canonical_gate_boundary_raw_spec_keeps_generic_extraction() {
+        let task = format!("T-{:02}", 1);
+        let prompt = narrative_prompt(&task, "");
+        let set = parse_affected_files(
+            &task,
+            &prompt,
+            Path::new("."),
+            Path::new(".dev/generated/task-specs/scope.md"),
+        )
+        .unwrap();
+        assert_eq!(set, HashSet::from(["docs/narrative.md".to_string()]));
+    }
+
+    #[test]
+    fn canonical_gate_boundary_raw_spec_without_paths_is_not_run() {
+        let task = format!("T-{:02}", 1);
+        let prompt = format!("## Tasks\n\n- [ ] {task} — A task naming no paths.\n");
+        let outcome = check_boundary(
+            &task,
+            &prompt,
+            Path::new("."),
+            Path::new(".dev/generated/task-specs/scope.md"),
+            None,
+        );
+        assert_eq!(outcome.state, CheckState::NotRun);
+        assert!(
+            outcome.summary.contains("no affected files named"),
+            "{}",
             outcome.summary
         );
     }

@@ -76,6 +76,66 @@ pub struct ActiveAttempt {
     pub route_binding: Option<RouteBinding>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryOperationKind {
+    Regression,
+    Fix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationRecoveryRequest {
+    pub expected_revision: u64,
+    pub operation: RecoveryOperationKind,
+    pub plan_scope: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub phase: String,
+    pub predecessor_attempt_id: String,
+    pub operation_key: String,
+    pub prompt_sha256: String,
+    pub execution_binding_sha256: String,
+    pub commit: String,
+    pub recovery_evidence_sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryTerminalFact {
+    NotStarted,
+    RegressionTerminatedAndCleaned,
+}
+
+#[derive(Debug, Clone)]
+pub struct OperationRecoveryFacts {
+    observed_binding: OperationRecoveryRequest,
+    original_lineage: String,
+    successor_exists: bool,
+    terminal: RecoveryTerminalFact,
+    driver_attempt: Option<ActiveAttempt>,
+    provider_not_launched: bool,
+}
+
+impl OperationRecoveryFacts {
+    pub fn new(
+        observed_binding: OperationRecoveryRequest,
+        original_lineage: String,
+        successor_exists: bool,
+        terminal: RecoveryTerminalFact,
+        driver_attempt: Option<ActiveAttempt>,
+        provider_not_launched: bool,
+    ) -> Self {
+        Self {
+            observed_binding,
+            original_lineage,
+            successor_exists,
+            terminal,
+            driver_attempt,
+            provider_not_launched,
+        }
+    }
+}
+
 /// Versioned digest identifying the route selected for one attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteBinding {
@@ -155,6 +215,7 @@ pub enum CheckpointKind {
     TaskQuality,
     BoundaryWidening,
     GoalBackward,
+    DocumentationVerification,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +361,119 @@ impl std::error::Error for CoordinatorError {}
 
 impl CoordinatorState {
     pub const SCHEMA_VERSION: u32 = 2;
+
+    pub fn accept_operation_recovery(
+        &mut self,
+        request: &OperationRecoveryRequest,
+        facts: &OperationRecoveryFacts,
+    ) -> Result<u64, CoordinatorError> {
+        self.reject_design_stop()?;
+        let invalid =
+            || CoordinatorError::InvalidTransition("operation recovery is not authorized");
+        let valid_digest = |value: &str| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        if self.schema_version != Self::SCHEMA_VERSION
+            || self.profile != ContinuationProfile::CodexStopV1
+            || self
+                .activation_digest
+                .as_ref()
+                .is_none_or(|v| v.trim().is_empty())
+            || request != &facts.observed_binding
+            || request.expected_revision != self.revision
+            || request.plan_scope != self.plan_scope
+            || request.task_id != self.task_id
+            || request.phase != self.phase
+            || request.prompt_sha256 != self.prompt_sha256
+            || request.execution_binding_sha256 != self.execution_binding_digest()?
+            || self.accounting_run.as_ref().is_some_and(|run| {
+                run.run_id != request.run_id
+                    || run.plan_scope != request.plan_scope
+                    || run.validate().is_err()
+            })
+            || [
+                &request.plan_scope,
+                &request.run_id,
+                &request.task_id,
+                &request.phase,
+                &request.predecessor_attempt_id,
+                &request.commit,
+            ]
+            .iter()
+            .any(|v| v.trim().is_empty())
+            || [
+                &request.operation_key,
+                &request.prompt_sha256,
+                &request.execution_binding_sha256,
+                &request.recovery_evidence_sha256,
+            ]
+            .iter()
+            .any(|v| !valid_digest(v))
+            || facts.original_lineage != request.predecessor_attempt_id
+            || facts.successor_exists
+            || (facts.terminal == RecoveryTerminalFact::NotStarted && !facts.provider_not_launched)
+            || !matches!(
+                (request.operation, request.phase.as_str(), facts.terminal),
+                (
+                    RecoveryOperationKind::Regression,
+                    "test",
+                    RecoveryTerminalFact::NotStarted
+                        | RecoveryTerminalFact::RegressionTerminatedAndCleaned
+                ) | (
+                    RecoveryOperationKind::Fix,
+                    "implement",
+                    RecoveryTerminalFact::NotStarted
+                )
+            )
+            || (self.retry.max_attempts > 0 && self.retry.attempt >= self.retry.max_attempts)
+            || self.pending_projection_id.is_some()
+            || self
+                .checkpoint
+                .as_ref()
+                .is_some_and(|c| c.consumed_receipt_id.is_none())
+            || self.has_pending_host_checkpoint()
+            || matches!(
+                self.next_action,
+                NextAction::Blocked { .. }
+                    | NextAction::AwaitOrchestrator { .. }
+                    | NextAction::Complete
+            )
+            || self.active_attempt != facts.driver_attempt
+            || self.active_attempt.as_ref().is_some_and(|a| {
+                !facts.provider_not_launched || a.task_id != self.task_id || a.phase != self.phase
+            })
+        {
+            return Err(invalid());
+        }
+        if let NextAction::RecoverAttempt { attempt_id } = &self.next_action {
+            if self
+                .active_attempt
+                .as_ref()
+                .is_none_or(|a| &a.attempt_id != attempt_id)
+            {
+                return Err(invalid());
+            }
+        }
+        if let NextAction::StartTask { task_id, phase }
+        | NextAction::ResumeTask { task_id, phase }
+        | NextAction::RetryTask { task_id, phase, .. } = &self.next_action
+        {
+            if task_id != &self.task_id || phase != &self.phase {
+                return Err(invalid());
+            }
+        }
+        let revision = self.revision.checked_add(1).ok_or_else(invalid)?;
+        self.active_attempt = None;
+        self.next_action = NextAction::ResumeTask {
+            task_id: self.task_id.clone(),
+            phase: self.phase.clone(),
+        };
+        self.revision = revision;
+        Ok(revision)
+    }
 
     fn reject_design_stop(&self) -> Result<(), CoordinatorError> {
         if self.design_stop.is_some() {
@@ -949,6 +1123,19 @@ impl CoordinatorState {
         {
             return Err(CoordinatorError::ReceiptBindingMismatch);
         }
+        if checkpoint.kind == CheckpointKind::DocumentationVerification
+            && (checkpoint.revision != self.revision
+                || checkpoint.task_id != self.task_id
+                || checkpoint.phase != self.phase
+                || checkpoint.prompt_sha256 != self.prompt_sha256
+                || self.next_action
+                    != (NextAction::AwaitOrchestrator {
+                        checkpoint_id: checkpoint.checkpoint_id.clone(),
+                    })
+                || checkpoint.commit.as_deref().is_none_or(str::is_empty))
+        {
+            return Err(CoordinatorError::CheckpointMismatch);
+        }
         if !receipt.accepted {
             self.retry.last_failure = Some("orchestrator-rejected-checkpoint".into());
             self.next_action = NextAction::RetryTask {
@@ -961,6 +1148,9 @@ impl CoordinatorState {
                 "checkpoint:{};receipt:{}",
                 checkpoint.checkpoint_id, receipt.receipt_id
             ));
+            if checkpoint.kind == CheckpointKind::DocumentationVerification {
+                self.phase = "audit".into();
+            }
             self.next_action = NextAction::ResumeTask {
                 task_id: self.task_id.clone(),
                 phase: self.phase.clone(),

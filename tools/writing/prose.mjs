@@ -37,9 +37,27 @@ const PROTECTED_NODES = new Set([
 ]);
 
 const MACHINE_LINE = /^\s*(?:<!--.*-->|\[![-\w]+\]|(?:receipt(?:s)?|path|file|id|anchor|hash)\s*[:=])/i;
+const MACHINE_EVIDENCE_LINE = /^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?:Acceptance Evidence|Bounded Selection|Pipeline Evidence)(?:\*\*)?[ \t]*:/i;
 const MACHINE_TOKEN = new RegExp(String.raw`(?:https?://|ftp://|mailto:|www\.)[^\s<>\x60]+|(?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|(?:[A-Za-z0-9._-]+[\\/])+)[^\s<>\x60]+|(?:^|[\s([{\"'\x60])(?:node|npm|npx|cargo|git|gal|pnpm|yarn|deno|python|bash|sh|pwsh|powershell)(?=\s|$)|(?:^|[\s([{\"'\x60])--?[A-Za-z][\w-]*`, "g");
 const MACHINE_ID = /\b(?:T|TP|R|C|ID)-\d{1,3}\b|\b[a-f0-9]{7,64}\b|\.dev\/pipeline\/[^\s)]+/gi;
 const VERBATIM_LINE = /^\s*>/;
+
+/**
+ * Blank out single-line machine evidence records while keeping exact UTF-16
+ * line lengths and line endings so the Markdown parser skips megabyte JSON lines.
+ */
+function maskMachineEvidenceLines(text) {
+  if (!text.includes(":")) return text;
+  return text
+    .split("\n")
+    .map((line) => {
+      const hasCr = line.endsWith("\r");
+      const body = hasCr ? line.slice(0, -1) : line;
+      if (!MACHINE_EVIDENCE_LINE.test(body)) return line;
+      return " ".repeat(body.length) + (hasCr ? "\r" : "");
+    })
+    .join("\n");
+}
 
 function rangeOf(node) {
   return Array.isArray(node?.range) && node.range.length === 2 ? node.range : null;
@@ -81,17 +99,25 @@ function splitProtectedTokens(start, end, source) {
 }
 
 function subtractRanges(range, protectedRanges) {
-  let pieces = [range];
-  for (const [protectedStart, protectedEnd] of protectedRanges) {
-    pieces = pieces.flatMap(([start, end]) => {
-      if (protectedEnd <= start || protectedStart >= end) return [[start, end]];
-      return [
-        ...(protectedStart > start ? [[start, protectedStart]] : []),
-        ...(protectedEnd < end ? [[protectedEnd, end]] : []),
-      ];
-    });
+  const [rangeStart, rangeEnd] = range;
+  if (rangeEnd <= rangeStart) return [];
+  if (!protectedRanges.length) return [[rangeStart, rangeEnd]];
+  const clipped = [];
+  for (const [start, end] of protectedRanges) {
+    const s = Math.max(start, rangeStart);
+    const e = Math.min(end, rangeEnd);
+    if (e > s) clipped.push([s, e]);
   }
-  return pieces.filter(([start, end]) => end > start);
+  if (!clipped.length) return [[rangeStart, rangeEnd]];
+  clipped.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const pieces = [];
+  let cursor = rangeStart;
+  for (const [start, end] of clipped) {
+    if (start > cursor) pieces.push([cursor, start]);
+    if (end > cursor) cursor = end;
+  }
+  if (cursor < rangeEnd) pieces.push([cursor, rangeEnd]);
+  return pieces;
 }
 
 function visit(node, source, state, ancestors = []) {
@@ -142,9 +168,10 @@ function visit(node, source, state, ancestors = []) {
  */
 export function proseRanges(text, filename = "") {
   if (typeof text !== "string") throw new TypeError("text must be a string");
-  const ast = parse(text);
+  const masked = maskMachineEvidenceLines(text);
+  const ast = parse(masked);
   const state = { prose: [], protected: [] };
-  visit(ast, text, state);
+  visit(ast, masked, state);
   const ranges = state.prose
     .sort((a, b) => a[0] - b[0] || a[1] - b[1])
     .filter(([start, end]) => end > start);

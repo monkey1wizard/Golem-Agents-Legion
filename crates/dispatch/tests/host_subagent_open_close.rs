@@ -1753,17 +1753,19 @@ fn host_attempt_abandon_crash_recovery_converges_at_each_boundary() {
         ));
         let mut stdout = std::io::BufReader::new(child.0.as_mut().unwrap().stdout.take().unwrap());
         let mut ready = String::new();
-        loop {
+        // With one test thread libtest prints "test <name> ... " without a
+        // newline before the body runs, so the marker can share that line.
+        let marker = loop {
             ready.clear();
             assert!(
                 stdout.read_line(&mut ready).unwrap() > 0,
                 "child exited before {boundary}"
             );
-            if ready.trim().starts_with("READY:") {
-                break;
+            if let Some(index) = ready.find("READY:") {
+                break ready[index..].trim().to_owned();
             }
-        }
-        assert_eq!(ready.trim(), format!("READY:{boundary}"));
+        };
+        assert_eq!(marker, format!("READY:{boundary}"));
         child.0.as_mut().unwrap().kill().unwrap();
         let output = child.wait_with_output();
         assert!(
@@ -2205,7 +2207,8 @@ fn host_attempt_close_mutex_contention_precedes_claim_access() {
         if stdout.read_line(&mut ready).unwrap() == 0 {
             break;
         }
-        if ready.trim() == "READY" {
+        // The marker may follow libtest's "test <name> ... " prefix on one line.
+        if ready.trim().ends_with("READY") {
             became_ready = true;
             break;
         }
@@ -2628,7 +2631,7 @@ fn host_subagent_tier_inherit_skips_policy_verification_and_records_observation(
 }
 
 #[test]
-fn host_attempt_close_preplacement_failure_releases_leases_without_receipt() {
+fn host_attempt_close_retains_leases_after_preplacement_failure_without_receipt() {
     let (root, state, home) = host_attempt_close_fixture();
     std::fs::remove_file(state.receipt_path.as_ref().unwrap()).unwrap();
     let mut place = |_: &[u8]| Ok(());
@@ -2640,25 +2643,108 @@ fn host_attempt_close_preplacement_failure_releases_leases_without_receipt() {
         &Default::default()
     )
     .is_err());
-    let locks = root.path().join(dispatch::dispatch::LEASE_ROOT);
-    assert_eq!(
-        std::fs::read_dir(locks.join("prompt-writers"))
-            .unwrap()
-            .count(),
-        0
-    );
-    assert_eq!(
-        std::fs::read_dir(&locks)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "lock"))
-            .count(),
-        0
-    );
+    assert_eq!(lease_counts(root.path()), (1, 1));
     assert!(!root
         .path()
         .join(".dev/pipeline/task-a/host-attempts/attempt_01.close-claim")
         .exists());
+    let mut next = state.clone();
+    next.attempt_id = "attempt_02".into();
+    let (args, spec) = open_args(root.path(), next);
+    let outcome = dispatch::run::run_dispatch(&args, &spec);
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("host-attempt-receipt-lease-failed")
+    );
+    assert_eq!(lease_counts(root.path()), (1, 1));
+    std::fs::write(state.receipt_path.as_ref().unwrap(), b"receipt").unwrap();
+    host_attempt_close_call(
+        root.path(),
+        &state,
+        home.path(),
+        &mut place,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(lease_counts(root.path()), (0, 0));
+    assert!(std::fs::read_to_string(&state.log_path)
+        .unwrap()
+        .contains("terminal_state:  completed"));
+}
+
+#[test]
+fn host_attempt_close_retains_leases_for_abandon_after_failure() {
+    let (root, state, home) = host_attempt_close_fixture();
+    std::fs::remove_file(state.receipt_path.as_ref().unwrap()).unwrap();
+    assert!(host_attempt_close_call(
+        root.path(),
+        &state,
+        home.path(),
+        &mut |_| Ok(()),
+        &Default::default()
+    )
+    .is_err());
+    assert_eq!(lease_counts(root.path()), (1, 1));
+    host_attempt_abandon_call(root.path(), &state, &Default::default()).unwrap();
+    assert_eq!(lease_counts(root.path()), (0, 0));
+    assert!(std::fs::read_to_string(&state.log_path)
+        .unwrap()
+        .contains("terminal_state:  abandoned"));
+}
+
+#[test]
+fn ordinary_host_abandon_missing_lease_preserves_red_proof() {
+    for missing_prompt in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = local_state(root.path());
+        state.phase = "test".into();
+        let _home = host_fixture(root.path(), &mut state);
+        let (mut args, spec) = open_args(root.path(), state.clone());
+        args.phase = dispatch::stage::Phase::Test;
+        args.host_attempt.as_mut().unwrap().task_signals = phase_signals(args.phase);
+        assert_eq!(dispatch::run::run_dispatch(&args, &spec).exit_code, 0);
+        let red_proof = root.path().join(".dev/pipeline/plan/task-a/red-proof");
+        std::fs::create_dir_all(&red_proof).unwrap();
+        let checkout = red_proof.join("checkout");
+        assert!(std::process::Command::new("git")
+            .current_dir(root.path())
+            .args(["worktree", "add", "--detach"])
+            .arg(&checkout)
+            .status()
+            .unwrap()
+            .success());
+        let evidence = checkout.join("evidence.txt");
+        std::fs::write(&evidence, b"red-proof evidence\0").unwrap();
+        let lease_root = root.path().join(dispatch::dispatch::LEASE_ROOT);
+        let lease = if missing_prompt {
+            std::fs::read_dir(lease_root.join("prompt-writers"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+        } else {
+            std::fs::read_dir(&lease_root)
+                .unwrap()
+                .map(Result::unwrap)
+                .map(|entry| entry.path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "lock"))
+                .unwrap()
+        };
+        std::fs::remove_file(lease).unwrap();
+        let result = dispatch::run::abandon_host_attempt(
+            root.path(),
+            &root.path().join(".dev/pipeline/task-a"),
+            "task-a",
+            &state.attempt_id,
+            "task-a",
+            "test",
+            "claude",
+            &Default::default(),
+        );
+        assert_eq!(result, Err(dispatch::run::HostAttemptAbandonError::Lease));
+        assert_eq!(std::fs::read(&evidence).unwrap(), b"red-proof evidence\0");
+    }
 }
 
 #[test]
@@ -3135,4 +3221,556 @@ fn host_subagent_map_based_missing_map_resolves_builtin_defaults() {
         assert!(manifest.policy_applied, "phase={}", phase.as_str());
         assert!(!manifest.model.is_empty(), "phase={}", phase.as_str());
     }
+}
+
+fn orphan_recovery_fixture() -> (tempfile::TempDir, HostAttemptState, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = local_state(root.path());
+    let home = host_fixture(root.path(), &mut state);
+    let (args, spec) = open_args(root.path(), state.clone());
+    assert_eq!(dispatch::run::run_dispatch(&args, &spec).exit_code, 0);
+    (root, state, home)
+}
+
+fn orphan_recovery_request(
+    root: &std::path::Path,
+    state: &HostAttemptState,
+) -> dispatch::run::OrdinaryHostAbandonRequest {
+    dispatch::run::OrdinaryHostAbandonRequest::new(
+        root,
+        root,
+        &root.join(".dev/pipeline").join(&state.task),
+        &state.prompt,
+        &state.prompt,
+        &state.task,
+        &state.attempt_id,
+        &state.task,
+        &state.phase,
+        &state.host,
+        state.receipt_path.as_deref().unwrap(),
+    )
+    .with_missing_lease_recovery()
+}
+
+fn remove_all_leases(root: &std::path::Path) {
+    let locks = root.join(dispatch::dispatch::LEASE_ROOT);
+    if let Ok(entries) = std::fs::read_dir(locks.join("prompt-writers")) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&locks) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "lock") {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn write_sibling_attempt(
+    root: &std::path::Path,
+    attempt_id: &str,
+    started_at: &str,
+    terminal_state: &str,
+) -> HostAttemptState {
+    let mut sibling = state();
+    sibling.attempt_id = attempt_id.into();
+    sibling.worktree = root.to_path_buf();
+    sibling.prompt = root.join("plan.prompt.md");
+    sibling.task = "task-a".into();
+    sibling.phase = "implement".into();
+    sibling.host = "claude".into();
+    sibling.profile = "legacy_interactive".into();
+    sibling.started_at = started_at.into();
+    sibling.spec_path = root.join(format!(
+        ".dev/pipeline/task-a/host-attempts/{attempt_id}.spec.md"
+    ));
+    sibling.log_path = root.join(format!(
+        ".dev/pipeline/task-a/host-attempts/{attempt_id}.log.md"
+    ));
+    sibling.snapshot_path = root.join(format!(".dev/pipeline/task-a/{attempt_id}.snapshot"));
+    sibling.receipt_path = Some(root.join(".dev/pipeline/open.receipt.md"));
+    sibling.write_once().unwrap();
+    let log = format!(
+        "GAL-DISPATCH-LOG v1\ntimestamp_start: {started_at}\nattempt_id:       {attempt_id}\ntimestamp_end:   \nduration_ms:     \nexecutor:        host-subagent\nhost: claude\nphase:           implement\ntask_id:         task-a\ngit_branch:      main\ngit_head:        abc1234\nexit_code:       none\ntier:            light\ntier_source:     default\nmodel_policy_reason: none\nactual_model:    none\nactual_effort:   none\nmodel_tier_applied: no\nterminal_state:  {terminal_state}\nsession_id:      none\n---STDOUT---\n\n---STDERR---\n\n"
+    );
+    std::fs::write(&sibling.log_path, log).unwrap();
+    sibling
+}
+
+#[test]
+fn missing_lease_recovery_completes_orphan_abandon_and_allows_next_open() {
+    let (root, state, _) = orphan_recovery_fixture();
+    write_sibling_attempt(root.path(), "attempt_00", "epoch+1s", "completed");
+    remove_all_leases(root.path());
+    assert_eq!(lease_counts(root.path()), (0, 0));
+
+    let non_orphan = dispatch::run::OrdinaryHostAbandonRequest::new(
+        root.path(),
+        root.path(),
+        &root.path().join(".dev/pipeline/task-a"),
+        &state.prompt,
+        &state.prompt,
+        &state.task,
+        &state.attempt_id,
+        &state.task,
+        &state.phase,
+        &state.host,
+        state.receipt_path.as_deref().unwrap(),
+    );
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&non_orphan, &Default::default()),
+        Err(dispatch::run::HostAttemptAbandonError::Lease)
+    );
+
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+        Ok(())
+    );
+    let log = std::fs::read_to_string(&state.log_path).unwrap();
+    assert!(log.contains("terminal_state:  abandoned"));
+    assert!(log.contains("prior_terminal_state: started"));
+    assert_eq!(lease_counts(root.path()), (0, 0));
+    assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+    assert!(!state.snapshot_path.exists());
+    assert!(!state.spec_path.exists());
+    assert_eq!(
+        std::fs::read(&state.prompt).unwrap(),
+        b"canonical prompt bytes"
+    );
+
+    let mut next = state.clone();
+    next.attempt_id = "attempt_02".into();
+    next.snapshot_path = root.path().join(".dev/pipeline/next.snapshot");
+    next.spec_path = root.path().join(".dev/pipeline/next.spec");
+    next.log_path = root.path().join(".dev/pipeline/next.log");
+    next.receipt_path = Some(root.path().join(".dev/pipeline/next.receipt"));
+    next.prompt_sha256 = Some(format!(
+        "{:x}",
+        sha2::Sha256::digest(b"canonical prompt bytes")
+    ));
+    let (args, spec) = open_args(root.path(), next);
+    assert_eq!(dispatch::run::run_dispatch(&args, &spec).exit_code, 0);
+}
+
+#[test]
+fn missing_lease_recovery_refuses_old_close_claim_with_evidence_unchanged() {
+    let (root, state, _) = orphan_recovery_fixture();
+    remove_all_leases(root.path());
+    let claim = close_claim_path(root.path(), &state.attempt_id);
+    std::fs::create_dir(&claim).unwrap();
+    std::fs::write(claim.join("marker"), b"old-claim").unwrap();
+    let before = close_protected_bytes(root.path(), &state);
+
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+        Err(dispatch::run::HostAttemptAbandonError::Claim)
+    );
+    assert_eq!(close_protected_bytes(root.path(), &state), before);
+    assert_eq!(std::fs::read(claim.join("marker")).unwrap(), b"old-claim");
+    assert_eq!(lease_counts(root.path()), (0, 0));
+}
+
+#[test]
+fn missing_lease_recovery_refuses_newer_or_unfinished_task_attempt_with_evidence_unchanged() {
+    for (label, sibling_started, sibling_terminal) in [
+        ("newer-completed", "2099-01-01T00:00:00.000Z", "completed"),
+        ("other-unfinished", "epoch+1s", "started"),
+        ("other-retryable", "epoch+1s", "host-session-invalid"),
+    ] {
+        let (root, state, _) = orphan_recovery_fixture();
+        remove_all_leases(root.path());
+        write_sibling_attempt(root.path(), "attempt_02", sibling_started, sibling_terminal);
+        let before = close_protected_bytes(root.path(), &state);
+
+        let request = orphan_recovery_request(root.path(), &state);
+        assert_eq!(
+            dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+            Err(dispatch::run::HostAttemptAbandonError::LaterOrUnfinishedAttempt),
+            "label={label}"
+        );
+        assert_eq!(close_protected_bytes(root.path(), &state), before);
+        assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+        assert_eq!(lease_counts(root.path()), (0, 0));
+    }
+}
+
+#[test]
+fn missing_lease_recovery_refuses_corrupt_manifest_with_evidence_unchanged() {
+    for corrupt_sibling in [false, true] {
+        let (root, state, _) = orphan_recovery_fixture();
+        remove_all_leases(root.path());
+        if corrupt_sibling {
+            let sibling = root
+                .path()
+                .join(".dev/pipeline/task-a/host-attempts/attempt_99.json");
+            std::fs::write(&sibling, b"{corrupt json").unwrap();
+        } else {
+            let manifest_path = state.manifest_path().unwrap();
+            let mut bytes = std::fs::read(&manifest_path).unwrap();
+            bytes[10] ^= 1;
+            std::fs::write(&manifest_path, bytes).unwrap();
+        }
+        let before = close_protected_bytes(root.path(), &state);
+
+        let request = orphan_recovery_request(root.path(), &state);
+        assert_eq!(
+            dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+            Err(dispatch::run::HostAttemptAbandonError::Manifest),
+            "corrupt_sibling={corrupt_sibling}"
+        );
+        assert_eq!(close_protected_bytes(root.path(), &state), before);
+        assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+        assert_eq!(lease_counts(root.path()), (0, 0));
+    }
+}
+
+#[test]
+fn missing_lease_recovery_refuses_prompt_and_snapshot_mismatch_with_evidence_unchanged() {
+    let (root, state, _) = orphan_recovery_fixture();
+    remove_all_leases(root.path());
+    std::fs::write(&state.prompt, b"edited by another writer").unwrap();
+    let before = close_protected_bytes(root.path(), &state);
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+        Err(dispatch::run::HostAttemptAbandonError::PromptMismatch)
+    );
+    assert_eq!(close_protected_bytes(root.path(), &state), before);
+    assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+    assert_eq!(lease_counts(root.path()), (0, 0));
+
+    let (root, state, _) = orphan_recovery_fixture();
+    remove_all_leases(root.path());
+    std::fs::write(&state.snapshot_path, b"corrupted snapshot").unwrap();
+    let before = close_protected_bytes(root.path(), &state);
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+        Err(dispatch::run::HostAttemptAbandonError::Snapshot)
+    );
+    assert_eq!(close_protected_bytes(root.path(), &state), before);
+    assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+    assert_eq!(lease_counts(root.path()), (0, 0));
+}
+
+#[test]
+fn missing_lease_recovery_refuses_malformed_or_non_started_log_with_evidence_unchanged() {
+    let (root, state, _) = orphan_recovery_fixture();
+    remove_all_leases(root.path());
+    let original_log = std::fs::read_to_string(&state.log_path).unwrap();
+    let truncated = original_log.split("---STDOUT---").next().unwrap();
+    let duplicate_terminal = original_log.replace(
+        "terminal_state:  started",
+        "terminal_state:  started\nterminal_state:  started",
+    );
+    let completed = original_log.replace("terminal_state:  started", "terminal_state:  completed");
+    for bad_log in [truncated.to_owned(), duplicate_terminal, completed] {
+        std::fs::write(&state.log_path, &bad_log).unwrap();
+        let before = close_protected_bytes(root.path(), &state);
+        let request = orphan_recovery_request(root.path(), &state);
+        assert_eq!(
+            dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+            Err(dispatch::run::HostAttemptAbandonError::Log)
+        );
+        assert_eq!(close_protected_bytes(root.path(), &state), before);
+        assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+        assert_eq!(lease_counts(root.path()), (0, 0));
+    }
+}
+
+#[test]
+fn missing_lease_recovery_refuses_missing_manifest_coordinator_and_existing_receipt() {
+    let (root, state, _) = orphan_recovery_fixture();
+    remove_all_leases(root.path());
+    std::fs::remove_file(state.manifest_path().unwrap()).unwrap();
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+        Err(dispatch::run::HostAttemptAbandonError::Manifest)
+    );
+    assert_eq!(lease_counts(root.path()), (0, 0));
+
+    let (root, state, _) = orphan_recovery_fixture();
+    remove_all_leases(root.path());
+    let manifest_path = state.manifest_path().unwrap();
+    let mut coordinator = HostAttemptState::load(&manifest_path, &state.attempt_id).unwrap();
+    coordinator.profile = "codex_stop_v1".into();
+    std::fs::remove_file(&manifest_path).unwrap();
+    coordinator.write_once().unwrap();
+    let before = close_protected_bytes(root.path(), &state);
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+        Err(dispatch::run::HostAttemptAbandonError::CoordinatorOwned)
+    );
+    assert_eq!(close_protected_bytes(root.path(), &state), before);
+
+    let (root, state, _) = orphan_recovery_fixture();
+    remove_all_leases(root.path());
+    std::fs::write(state.receipt_path.as_ref().unwrap(), b"existing receipt").unwrap();
+    let before = close_protected_bytes(root.path(), &state);
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+        Err(dispatch::run::HostAttemptAbandonError::ExistingReceipt)
+    );
+    assert_eq!(close_protected_bytes(root.path(), &state), before);
+    assert_eq!(lease_counts(root.path()), (0, 0));
+}
+
+#[test]
+fn missing_lease_recovery_partial_acquisition_rolls_back_only_new_owned_locks() {
+    let lease_files = |root: &std::path::Path| -> (Option<PathBuf>, Option<PathBuf>) {
+        let locks = root.join(dispatch::dispatch::LEASE_ROOT);
+        let prompt_lock = std::fs::read_dir(locks.join("prompt-writers"))
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .and_then(Result::ok)
+            .map(|entry| entry.path());
+        let receipt_lock = std::fs::read_dir(&locks).ok().and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "lock"))
+        });
+        (prompt_lock, receipt_lock)
+    };
+
+    // Case 1: prompt lease missing, receipt lease held by foreign owner -> new prompt lease removed, foreign receipt kept.
+    let (root, state, _) = orphan_recovery_fixture();
+    let (prompt_lock, receipt_lock) = lease_files(root.path());
+    let prompt_lock = prompt_lock.unwrap();
+    let receipt_lock = receipt_lock.unwrap();
+    std::fs::remove_file(&prompt_lock).unwrap();
+    let foreign_receipt_bytes = format!(
+        "receipt={}\nowner_token=foreign_owner\n",
+        state.receipt_path.as_ref().unwrap().display()
+    );
+    std::fs::write(&receipt_lock, &foreign_receipt_bytes).unwrap();
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+        Err(dispatch::run::HostAttemptAbandonError::Lease)
+    );
+    assert!(!prompt_lock.exists());
+    assert_eq!(
+        std::fs::read_to_string(&receipt_lock).unwrap(),
+        foreign_receipt_bytes
+    );
+    assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+
+    // Case 2: prompt lease already held by same owner, receipt lease held by foreign owner -> existing same-owner prompt lease kept.
+    let (root, state, _) = orphan_recovery_fixture();
+    let (prompt_lock, receipt_lock) = lease_files(root.path());
+    let prompt_lock = prompt_lock.unwrap();
+    let receipt_lock = receipt_lock.unwrap();
+    let original_prompt_lease = std::fs::read(&prompt_lock).unwrap();
+    let foreign_receipt_bytes = format!(
+        "receipt={}\nowner_token=foreign_owner\n",
+        state.receipt_path.as_ref().unwrap().display()
+    );
+    std::fs::write(&receipt_lock, &foreign_receipt_bytes).unwrap();
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+        Err(dispatch::run::HostAttemptAbandonError::Lease)
+    );
+    assert_eq!(std::fs::read(&prompt_lock).unwrap(), original_prompt_lease);
+    assert_eq!(
+        std::fs::read_to_string(&receipt_lock).unwrap(),
+        foreign_receipt_bytes
+    );
+    assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+
+    // Case 3: both locks newly created, then post-lock check fails while receipt lock ownership changed -> only still-owned prompt lock rolled back.
+    let (root, state, _) = orphan_recovery_fixture();
+    let (prompt_lock, receipt_lock) = lease_files(root.path());
+    let prompt_lock = prompt_lock.unwrap();
+    let receipt_lock = receipt_lock.unwrap();
+    remove_all_leases(root.path());
+    let prompt_path_for_hook = state.prompt.clone();
+    let receipt_lock_for_hook = receipt_lock.clone();
+    let hijacked_bytes = format!(
+        "receipt={}\nowner_token=hijacker\n",
+        state.receipt_path.as_ref().unwrap().display()
+    );
+    let hijacked_for_hook = hijacked_bytes.clone();
+    let hooks = dispatch::run::HostAttemptAbandonHooks {
+        boundary: std::sync::Arc::new(move |current| {
+            if current == dispatch::run::HostAttemptAbandonBoundary::OrphanLeasesAcquired {
+                std::fs::write(&receipt_lock_for_hook, &hijacked_for_hook).unwrap();
+                std::fs::write(&prompt_path_for_hook, b"concurrent prompt edit").unwrap();
+            }
+        }),
+        ..Default::default()
+    };
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &hooks),
+        Err(dispatch::run::HostAttemptAbandonError::PromptMismatch)
+    );
+    assert!(!prompt_lock.exists());
+    assert_eq!(
+        std::fs::read_to_string(&receipt_lock).unwrap(),
+        hijacked_bytes
+    );
+    assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+}
+
+#[test]
+fn missing_lease_recovery_post_lock_rescan_refuses_late_attempt_and_rolls_back_new_locks() {
+    let (root, state, _) = orphan_recovery_fixture();
+    remove_all_leases(root.path());
+    let root_for_hook = root.path().to_path_buf();
+    let hooks = dispatch::run::HostAttemptAbandonHooks {
+        boundary: std::sync::Arc::new(move |current| {
+            if current == dispatch::run::HostAttemptAbandonBoundary::OrphanLeasesAcquired {
+                write_sibling_attempt(
+                    &root_for_hook,
+                    "attempt_02",
+                    "2099-01-01T00:00:00.000Z",
+                    "completed",
+                );
+            }
+        }),
+        ..Default::default()
+    };
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &hooks),
+        Err(dispatch::run::HostAttemptAbandonError::LaterOrUnfinishedAttempt)
+    );
+    assert_eq!(lease_counts(root.path()), (0, 0));
+    assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+    assert!(std::fs::read_to_string(&state.log_path)
+        .unwrap()
+        .contains("terminal_state:  started"));
+
+    let (root, state, _) = orphan_recovery_fixture();
+    remove_all_leases(root.path());
+    let receipt_for_hook = state.receipt_path.as_ref().unwrap().clone();
+    let hooks = dispatch::run::HostAttemptAbandonHooks {
+        boundary: std::sync::Arc::new(move |current| {
+            if current == dispatch::run::HostAttemptAbandonBoundary::OrphanLeasesAcquired {
+                std::fs::write(&receipt_for_hook, b"late receipt").unwrap();
+            }
+        }),
+        ..Default::default()
+    };
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &hooks),
+        Err(dispatch::run::HostAttemptAbandonError::ExistingReceipt)
+    );
+    assert_eq!(lease_counts(root.path()), (0, 0));
+    assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+}
+
+#[test]
+fn missing_lease_recovery_concurrent_owners_admit_at_most_one_winner() {
+    // Deterministic custody race paused at ClaimCreated.
+    let (root, state, _) = orphan_recovery_fixture();
+    remove_all_leases(root.path());
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    let hooks = dispatch::run::HostAttemptAbandonHooks {
+        boundary: std::sync::Arc::new(move |current| {
+            if current == dispatch::run::HostAttemptAbandonBoundary::ClaimCreated {
+                ready_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }
+        }),
+        ..Default::default()
+    };
+    let root_a = root.path().to_path_buf();
+    let state_a = state.clone();
+    let winner = std::thread::spawn(move || {
+        let req = orphan_recovery_request(&root_a, &state_a);
+        dispatch::run::abandon_ordinary_host_attempt(&req, &hooks)
+    });
+    ready_rx.recv().unwrap();
+    let before = close_protected_bytes(root.path(), &state);
+    let req_b = orphan_recovery_request(root.path(), &state);
+    let loser = dispatch::run::abandon_ordinary_host_attempt(&req_b, &Default::default());
+    assert_eq!(loser, Err(dispatch::run::HostAttemptAbandonError::Mutex));
+    assert_eq!(close_protected_bytes(root.path(), &state), before);
+    release_tx.send(()).unwrap();
+    assert_eq!(winner.join().unwrap(), Ok(()));
+    assert_eq!(
+        std::fs::read_to_string(&state.log_path)
+            .unwrap()
+            .matches("terminal_state:  abandoned")
+            .count(),
+        1
+    );
+    assert_eq!(lease_counts(root.path()), (0, 0));
+
+    // Unsynchronized simultaneous race across two threads.
+    let (root, state, _) = orphan_recovery_fixture();
+    remove_all_leases(root.path());
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let root_t = root.path().to_path_buf();
+        let state_t = state.clone();
+        let barrier_t = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let req = orphan_recovery_request(&root_t, &state_t);
+            barrier_t.wait();
+            dispatch::run::abandon_ordinary_host_attempt(&req, &Default::default())
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let successes = results.iter().filter(|r| r.is_ok()).count();
+    let failures = results.iter().filter(|r| r.is_err()).count();
+    assert_eq!(successes, 1, "results={results:?}");
+    assert_eq!(failures, 1, "results={results:?}");
+    assert_eq!(lease_counts(root.path()), (0, 0));
+}
+
+#[test]
+fn missing_lease_recovery_preserves_red_proof_on_refusal_and_cleans_on_success() {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = local_state(root.path());
+    state.phase = "test".into();
+    let _home = host_fixture(root.path(), &mut state);
+    let (mut args, spec) = open_args(root.path(), state.clone());
+    args.phase = dispatch::stage::Phase::Test;
+    args.host_attempt.as_mut().unwrap().task_signals = phase_signals(args.phase);
+    assert_eq!(dispatch::run::run_dispatch(&args, &spec).exit_code, 0);
+    let red_proof = root.path().join(".dev/pipeline/plan/task-a/red-proof");
+    std::fs::create_dir_all(&red_proof).unwrap();
+    let checkout = red_proof.join("checkout");
+    assert!(std::process::Command::new("git")
+        .current_dir(root.path())
+        .args(["worktree", "add", "--detach"])
+        .arg(&checkout)
+        .status()
+        .unwrap()
+        .success());
+    let evidence = checkout.join("evidence.txt");
+    std::fs::write(&evidence, b"red-proof evidence\0").unwrap();
+
+    remove_all_leases(root.path());
+    std::fs::write(&state.prompt, b"changed prompt").unwrap();
+    let request = orphan_recovery_request(root.path(), &state);
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+        Err(dispatch::run::HostAttemptAbandonError::PromptMismatch)
+    );
+    assert_eq!(std::fs::read(&evidence).unwrap(), b"red-proof evidence\0");
+
+    std::fs::write(&state.prompt, b"canonical prompt bytes").unwrap();
+    assert_eq!(
+        dispatch::run::abandon_ordinary_host_attempt(&request, &Default::default()),
+        Ok(())
+    );
+    assert!(!checkout.exists());
+    assert_eq!(lease_counts(root.path()), (0, 0));
 }

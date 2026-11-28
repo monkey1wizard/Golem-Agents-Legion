@@ -318,7 +318,8 @@ fn line_content(line: &str) -> &str {
 
 fn table_cells(line: &str) -> Option<Vec<&str>> {
     let value = line.trim();
-    if !value.starts_with('|')
+    if value.len() < 2
+        || !value.starts_with('|')
         || !value.ends_with('|')
         || value.contains("\\|")
         || value.contains('`')
@@ -1143,7 +1144,23 @@ fn supported<'a>(
 }
 
 /// Rerun the failed check's existing pure validator on candidate bytes.
+/// Test entry point without a target. A finalize review then requires every
+/// declared documentation command.
+#[cfg(test)]
 fn check_passes(gate: &str, check: &str, bytes: &[u8], repo_root: &Path) -> bool {
+    check_passes_at(gate, check, bytes, repo_root, None)
+}
+
+/// Run the failed check's own validator on `bytes`. `target` is the
+/// repo-relative path the bytes belong to. A finalize review reads the
+/// command selection that the full-mode receipt recorded for that target.
+fn check_passes_at(
+    gate: &str,
+    check: &str,
+    bytes: &[u8],
+    repo_root: &Path,
+    target: Option<&str>,
+) -> bool {
     use super::finalize_check::CheckState;
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
@@ -1170,10 +1187,14 @@ fn check_passes(gate: &str, check: &str, bytes: &[u8], repo_root: &Path) -> bool
             super::pipeline_preflight::check_retry_handoff_shape(text)
         }
         ("finalize", "finalize-review-shape") => {
-            super::finalize_check::evaluate_finalize_review_text(
+            let selected = target.and_then(|target| {
+                super::finalize_check::recorded_selection_commands(repo_root, Path::new(target))
+            });
+            super::finalize_check::evaluate_finalize_review_for_selection(
                 text,
                 repo_root,
                 super::finalize_check::ReviewIndependenceRule::Any,
+                selected.as_deref(),
             )
         }
         _ => return false,
@@ -1202,7 +1223,13 @@ fn eligible_candidate(
     if candidate(&id, &repaired).is_ok() {
         return Err("repair candidate is not idempotent".into());
     }
-    if !check_passes(support.gate, support.check, &repaired, repo_root) {
+    if !check_passes_at(
+        support.gate,
+        support.check,
+        &repaired,
+        repo_root,
+        Some(path),
+    ) {
         return Err("candidate does not pass the failed check's validator".into());
     }
     Ok(repaired)
@@ -1320,10 +1347,15 @@ fn authorize_nomination(
         return Err("receipt does not declare this format repair".into());
     };
     let candidate = eligible_candidate(first, target, original, repo_root)?;
-    if !declared
-        .iter()
-        .all(|support| check_passes(support.gate, support.check, &candidate, repo_root))
-    {
+    if !declared.iter().all(|support| {
+        check_passes_at(
+            support.gate,
+            support.check,
+            &candidate,
+            repo_root,
+            Some(target),
+        )
+    }) {
         return Err("candidate does not pass every declared check validator".into());
     }
     Ok((declared, candidate))
@@ -1356,12 +1388,26 @@ pub(crate) fn helper_accepts(
         .map(|(_, candidate)| candidate)
 }
 
+/// The plan scope of a target that resolves to a file in the plans directory of this worktree.
+fn verified_plan_scope(root: &Path, target: &Path) -> Option<String> {
+    let target = canonical_inside(root, target).ok()?;
+    if target.parent() != Some(root.join(".dev/plans").as_path()) {
+        return None;
+    }
+    super::dispatch::resolve_scope(&target).ok()
+}
+
 fn execute(args: &[String]) -> Result<(), String> {
     let (target, receipt_path, id, gate, mode, attempt, round) = parse_args(args)?;
+    let plan_scope = super::pipeline_execution::current_worktree_root()
+        .ok()
+        .and_then(|root| root.canonicalize().ok())
+        .and_then(|root| verified_plan_scope(&root, &target));
     let mut observation = super::report_capture::ReceiptObservation::start(
         "format-repair",
         &receipt_path,
         serde_json::json!({"target":target,"gate":gate,"mode":mode,"attempt":attempt,"round":round}),
+        plan_scope.as_deref(),
     );
     let result = (|| {
         let receipt = std::fs::read_to_string(&receipt_path)
@@ -1416,10 +1462,15 @@ fn execute(args: &[String]) -> Result<(), String> {
         let first = declared[0];
         candidate = append_repair_deviation_row(&candidate, repair_name, first.check)?;
         // Every declared check must still pass on the final published bytes.
-        if !declared
-            .iter()
-            .all(|support| check_passes(support.gate, support.check, &candidate, &root))
-        {
+        if !declared.iter().all(|support| {
+            check_passes_at(
+                support.gate,
+                support.check,
+                &candidate,
+                &root,
+                Some(&target_relative),
+            )
+        }) {
             return Err("candidate does not pass its existing check validator".into());
         }
         let mut leases = acquire_leases(&root, &targets, &attempt)?;
@@ -1949,13 +2000,14 @@ impl RepairInvocation {
     pub(crate) fn candidate(
         &mut self,
         original: &[u8],
-    ) -> Result<(Vec<u8>, Option<String>), String> {
-        let (candidate, repair_id) = derived_payload_candidate(original)?;
+    ) -> Result<(Vec<u8>, Option<String>), RepairCandidateError> {
+        let (candidate, repair_id) =
+            derived_payload_candidate(original).map_err(RepairCandidateError::Format)?;
         let Some(repair_id) = repair_id else {
             return Ok((original.to_vec(), None));
         };
         if self.next_round > 2 {
-            return Err("format repair round limit exceeded".into());
+            return Err(RepairCandidateError::RoundsExhausted);
         }
         let round = self.next_round;
         self.next_round += 1;
@@ -1968,6 +2020,30 @@ impl RepairInvocation {
             format!("{:x}", Sha256::digest(&candidate))
         );
         Ok((candidate, Some(repair_id)))
+    }
+}
+
+/// Why `RepairInvocation::candidate` refused a payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RepairCandidateError {
+    /// The two-round format repair budget is used up.
+    RoundsExhausted,
+    /// The payload has no unique lossless candidate.
+    Format(String),
+}
+
+impl std::fmt::Display for RepairCandidateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RoundsExhausted => formatter.write_str("format repair round limit exceeded"),
+            Self::Format(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<RepairCandidateError> for String {
+    fn from(error: RepairCandidateError) -> Self {
+        error.to_string()
     }
 }
 
@@ -2036,6 +2112,31 @@ fn derived_payload_candidate(original: &[u8]) -> Result<(Vec<u8>, Option<String>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_target_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let plans = root.join(".dev/plans");
+        let elsewhere = root.join(".dev/pipeline/other");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        for path in [
+            plans.join("target.prompt.md"),
+            elsewhere.join("preflight.receipt.md"),
+        ] {
+            std::fs::write(path, "content\n").unwrap();
+        }
+        assert_eq!(
+            super::verified_plan_scope(&root, &plans.join("target.prompt.md")),
+            Some("target".into())
+        );
+        for unverified in [
+            elsewhere.join("preflight.receipt.md"),
+            plans.join("missing.prompt.md"),
+        ] {
+            assert_eq!(super::verified_plan_scope(&root, &unverified), None);
+        }
+    }
     use super::*;
 
     fn fixture_git(root: &Path, args: &[&str]) -> String {
@@ -2330,6 +2431,33 @@ mod tests {
         assert!(invocation
             .candidate(b"Command: one\nEvidence: missing result\n")
             .is_err());
+    }
+
+    #[test]
+    fn failure_kind_round_exhaustion_is_recognizable() {
+        let mut invocation = RepairInvocation {
+            invocation_id: "invoke-1".into(),
+            next_round: 3,
+        };
+        let repairable = b"\xef\xbb\xbfCommand: cargo test\r\nResult: PASS\r\n";
+        assert_eq!(
+            invocation.candidate(repairable),
+            Err(RepairCandidateError::RoundsExhausted)
+        );
+        assert_eq!(
+            String::from(RepairCandidateError::RoundsExhausted),
+            "format repair round limit exceeded"
+        );
+        for other in [
+            &b"Command: one\nResult: PASS\nCommand: two\nResult: PASS\n"[..],
+            &b"\xff\xfe"[..],
+        ] {
+            let error = invocation.candidate(other).unwrap_err();
+            assert!(matches!(error, RepairCandidateError::Format(_)), "{error}");
+        }
+        // A payload that needs no repair passes even after the budget is used up.
+        let evidence_present = b"Command: one\nResult: PASS\nEvidence: supplied\n";
+        assert_eq!(invocation.candidate(evidence_present).unwrap().1, None);
     }
 
     #[test]
@@ -3463,5 +3591,22 @@ mod tests {
         assert_eq!(rows[0].criteria_cell.as_deref(), Some(criteria));
         assert_eq!(rows[0].type_cell, "integration");
         assert_eq!(rows[0].covers_cell, task);
+    }
+
+    #[test]
+    fn table_cells_rejects_lone_pipe_line() {
+        assert_eq!(table_cells("|"), None);
+        assert_eq!(table_cells("  |  "), None);
+        assert_eq!(table_cells("| a | b |"), Some(vec![" a ", " b "]));
+    }
+
+    #[test]
+    fn table_shape_candidate_tolerates_lone_pipe_lines() {
+        // The lone pipe takes the header, delimiter, and data positions in turn.
+        let bytes = b"| a |\n| - |\n  |  \n| - |\n| b |\n|\n";
+        assert_eq!(
+            table_shape_candidate(bytes),
+            Err("table repair requires one unambiguous supported delimiter row".to_string())
+        );
     }
 }

@@ -23,7 +23,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--receipt" => {
-                receipt = Some(PathBuf::from(it.next().ok_or("--receipt requires a path")?))
+                let value = it.next().ok_or("--receipt requires a path")?;
+                super::dispatch::reject_tracked_receipt_path(
+                    value,
+                    &std::env::current_dir().map_err(|e| e.to_string())?,
+                )?;
+                receipt = Some(PathBuf::from(value))
             }
             s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
             s => {
@@ -63,6 +68,7 @@ const STANDARD_HEADINGS: &[&str] = &[
 const PLAN_TEMPLATE: &str = include_str!("../../../../plugins/gal-core/templates/plan.md");
 const HISTORICAL_GUIDANCE: &[&str] = &[
     "PLAN CONTRACT A plan is a specification, not a changelog. Rewrite stale sections instead of adding process notes or correction history. Follow token-budget.md for language policy. Diagrams are optional for local changes and useful for structural, multi-file, or Protected-Path changes.",
+    "Use a terminal-readable flowchart when branching or relationships need explanation. Mermaid is also accepted in plan files. Remove this section when a diagram does not aid comprehension.",
     "Zone: Context | Diátaxis: explanation | Any producer may fill this zone. | Gate: gal planning-check validates required plan structure.",
 ];
 const HISTORICAL_TASK_GUIDANCE: &str =
@@ -521,6 +527,149 @@ fn diagram_orientation_outcome(plan_text: &str) -> CheckOutcome {
     )
 }
 
+fn diagram_format_outcome(plan_text: &str) -> CheckOutcome {
+    let scan = scan_markdown(plan_text);
+    let Some((section_start, _)) = scan
+        .headings
+        .iter()
+        .find(|(_, title)| title.as_str() == "Diagrams")
+    else {
+        return outcome(
+            "diagram-format",
+            CheckState::Pass,
+            "no diagram content found in ## Diagrams".to_string(),
+        );
+    };
+    let section_end = scan
+        .headings
+        .iter()
+        .find(|(line, _)| *line > *section_start)
+        .map(|(line, _)| *line)
+        .unwrap_or(scan.lines.len());
+    let lines: Vec<&str> = plan_text.lines().collect();
+    let mut violations = Vec::new();
+    let mut candidates = Vec::new();
+    let mut fence: Option<(char, usize, usize)> = None;
+    let mut in_comment = false;
+
+    for line_index in (*section_start + 1)..section_end {
+        let line = lines.get(line_index).copied().unwrap_or_default();
+        let line_number = line_index + 1;
+
+        if let Some((fence_char, fence_len, _)) = fence {
+            if markdown_fence_close(line.trim_start(), fence_char, fence_len) {
+                fence = None;
+            }
+            continue;
+        }
+
+        let was_in_comment = in_comment;
+        let mut visible = String::with_capacity(line.len());
+        let mut cursor = 0;
+        while cursor < line.len() {
+            if in_comment {
+                if let Some(offset) = line[cursor..].find("-->") {
+                    cursor += offset + 3;
+                    in_comment = false;
+                } else {
+                    cursor = line.len();
+                }
+            } else if let Some(offset) = line[cursor..].find("<!--") {
+                visible.push_str(&line[cursor..cursor + offset]);
+                cursor += offset + 4;
+                in_comment = true;
+            } else {
+                visible.push_str(&line[cursor..]);
+                cursor = line.len();
+            }
+        }
+
+        if !was_in_comment && line.trim_start().starts_with("<!-- diagram-format:") {
+            candidates.push((line_number, line.trim().to_string()));
+        }
+
+        let trimmed = visible.trim_start();
+        if let Some((fence_char, fence_len, info)) = markdown_fence_open(trimmed) {
+            fence = Some((fence_char, fence_len, line_number));
+            if !info.eq_ignore_ascii_case("mermaid") {
+                violations.push(format!("line {line_number}: use Mermaid `flowchart TD`"));
+            }
+            continue;
+        }
+
+        if let Some((offset, ch)) = visible
+            .char_indices()
+            .find(|(_, ch)| ('\u{2500}'..='\u{257f}').contains(ch) || "▲▼►◄".contains(*ch))
+        {
+            let _ = offset;
+            violations.push(format!(
+                "line {line_number}: diagram glyph `{ch}`; use Mermaid `flowchart TD`"
+            ));
+        }
+    }
+
+    if let Some((_, _, open_line)) = fence {
+        violations.push(format!(
+            "line {open_line}: unclosed fence; use Mermaid `flowchart TD`"
+        ));
+    }
+
+    let valid_marker = if candidates.len() == 1 {
+        parse_diagram_format_marker(&candidates[0].1).map(|owner| (candidates[0].0, owner))
+    } else {
+        None
+    };
+    if candidates.len() != 1 || (candidates.len() == 1 && valid_marker.is_none()) {
+        for (line, _) in &candidates {
+            violations.push(format!("line {line}: invalid or duplicate diagram-format marker; use Mermaid `flowchart TD`"));
+        }
+    }
+
+    let summary = if let Some((_, owner)) = &valid_marker {
+        let preview: String = owner.chars().take(40).collect();
+        let preview = if owner.chars().count() > 40 {
+            format!("{preview}...")
+        } else {
+            preview
+        };
+        let preview = preview
+            .replace('\n', " ")
+            .replace('\r', " ")
+            .replace('|', "\\|");
+        if violations.is_empty() || violations.iter().all(|item| item.contains("use Mermaid")) {
+            format!("owner exception: text; \"{preview}\"")
+        } else {
+            format!(
+                "owner exception: text; \"{preview}\"; {}",
+                violations.join("; ")
+            )
+        }
+    } else if violations.is_empty() {
+        "no non-Mermaid diagrams or diagram glyphs found in ## Diagrams".to_string()
+    } else {
+        violations.join("; ")
+    };
+
+    let passed = valid_marker.is_some() || violations.is_empty();
+    outcome(
+        "diagram-format",
+        if passed {
+            CheckState::Pass
+        } else {
+            CheckState::Fail
+        },
+        summary,
+    )
+}
+
+fn parse_diagram_format_marker(line: &str) -> Option<String> {
+    let candidate = line.trim();
+    let owner_part = candidate.strip_prefix("<!-- diagram-format: text; owner: \"")?;
+    let before_close = owner_part.strip_suffix("-->")?;
+    let owner = before_close.strip_suffix("\" ")?;
+    (!owner.trim().is_empty()).then(|| owner.to_string())
+}
+
 fn markdown_fence_open(line: &str) -> Option<(char, usize, &str)> {
     let fence_char = line.chars().next()?;
     if fence_char != '`' && fence_char != '~' {
@@ -755,6 +904,7 @@ fn run_checks(plan_text: &str, repo_root: &Path) -> Vec<CheckOutcome> {
         open_questions_outcome(plan_text),
         required_sections_outcome(plan_text),
         diagram_orientation_outcome(plan_text),
+        diagram_format_outcome(plan_text),
         approval_shape_outcome(plan_text),
         arch_review_outcome(plan_text),
         arch_review_consistency_outcome(plan_text),
@@ -840,6 +990,9 @@ pub(crate) fn cmd_planning_check(args: &[String]) -> ExitCode {
         "default",
         &parsed.receipt,
         &body,
+        super::dispatch::resolve_scope(&parsed.target)
+            .ok()
+            .as_deref(),
         || {
             if let Some(parent) = parsed.receipt.parent() {
                 if let Err(err) = std::fs::create_dir_all(parent) {
@@ -870,6 +1023,20 @@ pub(crate) fn cmd_planning_check(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate_scope_uses_resolved_target() {
+        let captured =
+            crate::commands::report_capture::probe_gate_scope("closed", |scope, receipt| {
+                super::cmd_planning_check(&[
+                    "planning-check".into(),
+                    format!(".dev/plans/{scope}.md"),
+                    "--receipt".into(),
+                    receipt.into(),
+                ]);
+            });
+        assert_eq!(captured, [false, true]);
+    }
+
     use super::*;
 
     fn assert_orientation_passes(plan: &str) -> CheckOutcome {
@@ -935,6 +1102,111 @@ mod tests {
     #[test]
     fn diagram_orientation_rejects_semicolon_after_direction() {
         assert_orientation_fails("## Diagrams\n\n```mermaid\nflowchart LR;\n```");
+    }
+
+    fn diagram_format_result(plan: &str) -> CheckOutcome {
+        diagram_format_outcome(plan)
+    }
+
+    fn assert_diagram_format_fails(plan: &str, expected: &str) -> CheckOutcome {
+        let result = diagram_format_result(plan);
+        assert_eq!(result.name, "diagram-format", "{result:?}");
+        assert_eq!(result.state, CheckState::Fail, "{result:?}");
+        assert!(result.summary.contains(expected), "{result:?}");
+        assert!(result.summary.contains("flowchart TD"), "{result:?}");
+        result
+    }
+
+    #[test]
+    fn diagram_format_rejects_non_mermaid_fences_including_indented_and_unclosed() {
+        for plan in [
+            "## Diagrams\n```text\nx\n```",
+            "## Diagrams\n```\nx\n```",
+            "## Diagrams\n~~~text\nx\n~~~",
+            "## Diagrams\n    ```text\nx\n    ```",
+            "## Diagrams\n```text\nx",
+        ] {
+            assert_diagram_format_fails(plan, "line 2");
+        }
+    }
+
+    #[test]
+    fn diagram_format_rejects_box_and_arrow_glyphs_in_prose_and_inline_code() {
+        for glyph in ["─", "┌", "▲", "▼", "►", "◄"] {
+            let plan = format!("## Diagrams\nprose `{glyph}`");
+            assert_diagram_format_fails(&plan, "line 2");
+        }
+    }
+
+    #[test]
+    fn diagram_format_checks_only_visible_content_in_the_diagrams_section() {
+        let plan = "## Notes\n┌──┐\n```text\n└──┘\n```\n## Diagrams\n<!-- ┌──┐\n```text\n-->\n```mermaid\n┌──┐\n```\n## Next\n►";
+        let result = diagram_format_result(plan);
+        assert_eq!(result.state, CheckState::Pass, "{result:?}");
+        assert_diagram_format_fails("## Diagrams\n<!-- ignored\n--> ┌", "line 3");
+    }
+
+    #[test]
+    fn diagram_format_uses_visible_text_for_fences_and_glyphs() {
+        let hidden_fence = diagram_format_result("## Diagrams\n<!-- ```text -->\nplain prose");
+        assert_eq!(hidden_fence.state, CheckState::Pass, "{hidden_fence:?}");
+
+        assert_diagram_format_fails("## Diagrams\n┌ <!-- open\ncontinued comment\n-->", "line 2");
+    }
+
+    #[test]
+    fn diagram_format_ignores_diagrams_heading_inside_prior_fence() {
+        let plan = "## Notes\n```text\n## Diagrams\n```\n## Later\ntext";
+        assert_eq!(diagram_format_result(plan).state, CheckState::Pass);
+    }
+
+    #[test]
+    fn diagram_format_valid_marker_allows_violations_and_shows_preview() {
+        let result = diagram_format_result(
+            "## Diagrams\n┌──┐\n<!-- diagram-format: text; owner: \"Use this text diagram\" -->",
+        );
+        assert_eq!(result.state, CheckState::Pass, "{result:?}");
+        assert!(
+            result.summary.contains("owner exception: text"),
+            "{result:?}"
+        );
+        assert!(
+            result.summary.contains("Use this text diagram"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn diagram_format_escapes_and_truncates_owner_preview() {
+        let quote = format!("{}|tail", "界".repeat(39));
+        let result = diagram_format_result(&format!(
+            "## Diagrams\n<!-- diagram-format: text; owner: \"{quote}\" -->"
+        ));
+        assert_eq!(result.state, CheckState::Pass, "{result:?}");
+        assert!(
+            result
+                .summary
+                .contains(&format!("{}\\|...", "界".repeat(39))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn diagram_format_rejects_invalid_or_duplicate_markers() {
+        for plan in [
+            "## Diagrams\n```mermaid\nflowchart TD\n```\n<!-- diagram-format: text; owner: \" \" -->",
+            "## Diagrams\n<!-- diagram-format: image; owner: \"quote\" -->",
+            "## Diagrams\n<!-- diagram-format: text; owner: \"quote\"",
+            "## Diagrams\n<!-- diagram-format: text; owner: \"one\" -->\n<!-- diagram-format: text; owner: \"two\" -->",
+        ] {
+            assert_diagram_format_fails(plan, "diagram-format marker");
+        }
+    }
+
+    #[test]
+    fn diagram_format_ignores_markers_inside_fences_inline_code_comments_and_outside_section() {
+        let plan = "<!-- diagram-format: text; owner: \"outside\" -->\n## Diagrams\n```text\n<!-- diagram-format: text; owner: \"fence\" -->\n```\n`<!-- diagram-format: text; owner: \"inline\" -->`\n<!-- open\n<!-- diagram-format: text; owner: \"comment\" -->\n-->\n┌──┐";
+        assert_diagram_format_fails(plan, "line 10");
     }
 
     #[test]
@@ -1102,7 +1374,9 @@ mod tests {
     #[test]
     fn indented_fence_marker_does_not_close_a_real_fence() {
         for marker in ["```", "~~~"] {
-            let plan = format!("## Approval\n## Goal\n{marker}\n    {marker}\n## Goal\n<!-- {HISTORICAL_TASK_GUIDANCE} -->\n{marker}\n");
+            let plan = format!(
+                "## Approval\n## Goal\n{marker}\n    {marker}\n## Goal\n<!-- {HISTORICAL_TASK_GUIDANCE} -->\n{marker}\n"
+            );
             assert_eq!(source_plan_shape_outcome(&plan).state, CheckState::Pass);
         }
     }
@@ -1161,7 +1435,7 @@ mod tests {
         let comments = scan_markdown(PLAN_TEMPLATE).comments;
         assert_eq!(
             comments.len(),
-            19,
+            20,
             "update the guidance inventory when the template changes"
         );
         let inventory = comments
@@ -1173,12 +1447,18 @@ mod tests {
             .fold(14695981039346656037u64, |value, byte| {
                 (value ^ u64::from(byte)).wrapping_mul(1099511628211)
             });
-        assert_eq!(hash, 16937721696681563785);
+        assert_eq!(hash, 3650992292800702183);
         for body in HISTORICAL_GUIDANCE {
             let plan = format!("## Approval\n<!-- {body} -->");
             assert_eq!(source_plan_shape_outcome(&plan).state, CheckState::Fail);
         }
         assert_eq!(h2_headings(PLAN_TEMPLATE), STANDARD_HEADINGS);
+    }
+
+    #[test]
+    fn source_shape_rejects_historical_diagram_guidance() {
+        let plan = "## Diagrams\n\n<!-- Use a terminal-readable flowchart when branching or relationships need explanation. Mermaid\n     is also accepted in plan files. Remove this section when a diagram does not aid comprehension. -->";
+        assert_eq!(source_plan_shape_outcome(plan).state, CheckState::Fail);
     }
 
     #[test]

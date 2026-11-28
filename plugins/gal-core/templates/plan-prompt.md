@@ -112,7 +112,7 @@ Review Retry Count: 0
 
 | Task | Layer | Proof Command | Expected | Producer | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| T-NN | unit | `cargo test -p <package>` | [Expected result] | TESTER | [Evidence location] |
+| T-NN | unit | `cargo test -p <package> --test <target> <exact_test_name> -- --exact` | [Expected result] | TESTER | [Evidence location] |
 
 <!-- Preserve each task's Verification Impact JSON object and the source Verification Map rows. -->
 

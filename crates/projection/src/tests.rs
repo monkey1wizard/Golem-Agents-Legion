@@ -4850,6 +4850,153 @@ fn codex_pipeline_handback_contract_is_projected_byte_identically() {
 }
 
 #[test]
+fn failure_triage_contracts_are_projected() {
+    let temp = TempDir::new().unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let source_root = repo_root.join("plugins").join("gal-core");
+    let home = temp.path().join("home");
+    let options = CommandUpdateOptions {
+        repo_root: repo_root.clone(),
+        sources: vec![ProjectionSource {
+            root: source_root.clone(),
+            id: "gal-core".into(),
+            persistent: true,
+        }],
+        user_home: home.clone(),
+        selected_runtimes: vec!["codex".into()],
+        registration_snapshot: RegistrationSnapshot::observe(&home),
+        dry_run: false,
+        replace: true,
+    };
+    run_update_commands(&options).unwrap();
+
+    let normalize = |path: PathBuf| fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let pipeline = normalize(home.join(".agents/skills/gal-pipeline/SKILL.md"));
+    let finalize = normalize(home.join(".agents/skills/gal-finalize/SKILL.md"));
+    let coding = normalize(source_root.join("workflows").join("coding.md"));
+    let budget = normalize(source_root.join("conventions").join("token-budget.md"));
+
+    let required: [(&str, &String, &[&str]); 4] = [
+        (
+            "token-budget",
+            &budget,
+            &[
+                "Format resend and executor redispatch each have a limit of 2",
+                "separate from the two-round `gal format-repair` budget",
+                "An executor crash with no output counts as one redispatch.",
+                "`format-repair:<phase>`",
+                "`format-repair-exhausted:<phase>`",
+                "`executor-failure:<phase>`",
+                "terminate as `gal-defect` with the safety state marked unknown",
+                "follows the [format resend rule](#format-resend-and-executor-redispatch)",
+                "AUDIT applies the evidence identity rule",
+                "One finalize call reruns Sequence 1 at most twice",
+                "Semantic task test and review failures keep their normal retry ceilings.",
+            ],
+        ),
+        (
+            "coding",
+            &coding,
+            &[
+                "Three failure kinds enter triage",
+                "Three results do not enter triage",
+                "Neither consumes a retry attempt.",
+                "are independent.",
+                "A receipt binding mismatch found during dispatch counts toward the executor redispatch budget.",
+                "`design-defect`, `format-repair`, or `gal-defect`.",
+                "`format-repair-exhausted`, or `executor-failure`.",
+                "A `gal-defect` decision needs one of the reasons `format-repair-exhausted` or `executor-failure`.",
+                "| `format-repair` | false | The second row that may continue.",
+                "| `gal-defect` | true |",
+                "a coordinator stop of `design-defect`, `format-repair`, or `gal-defect`",
+            ],
+        ),
+        (
+            "gal-pipeline",
+            &pipeline,
+            &[
+                "| design-defect | format-repair | gal-defect",
+                "format-repair-exhausted | executor-failure",
+                "| `format-repair` | false |",
+                "| `gal-defect` | true |",
+                "complete the eight handback decisions.",
+                "On `format-repair:<phase>`, the orchestrator may use only the existing `gal format-repair` budget.",
+                "On `format-repair-exhausted:<phase>` or `executor-failure:<phase>`, stop and report `gal-defect`.",
+                "each at most twice, without a retry attempt.",
+                "A TEST dispatch that ends in an executor failure follows the same-role redispatch rule",
+                "An AUDIT dispatch that ends in an executor failure follows the same-role redispatch rule",
+                "An ordinary `implement` dispatch ends without `completed`",
+                "A `workdir-changed` result keeps its current route",
+                "A semantic failure increments the retry count",
+            ],
+        ),
+        (
+            "gal-finalize",
+            &finalize,
+            &[
+                "the ORCHESTRATOR reruns Sequence 1 at most twice inside the same finalize call",
+                "stop and mark `gal-defect` in the stop report",
+                "under the same limit of two reruns",
+            ],
+        ),
+    ];
+    for (name, text, sentences) in required {
+        for sentence in sentences {
+            assert!(text.contains(sentence), "{name} lacks: {sentence}");
+        }
+    }
+    for (name, text, retired) in [
+        (
+            "token-budget",
+            &budget,
+            "Task test and review failures keep their normal retry ceilings.",
+        ),
+        (
+            "token-budget",
+            &budget,
+            "The phase follows its normal retry ceiling.",
+        ),
+        ("token-budget", &budget, "Check every commit `c` in"),
+        (
+            "coding",
+            &coding,
+            "`retry-ceiling`, `stop-at`, or `design-defect`.",
+        ),
+        ("gal-pipeline", &pipeline, "is the sixth terminal route"),
+        (
+            "gal-pipeline",
+            &pipeline,
+            "Task test and review failures continue to follow their normal retry ceilings.",
+        ),
+        (
+            "gal-pipeline",
+            &pipeline,
+            "The generic non-`completed` rule",
+        ),
+        (
+            "gal-pipeline",
+            &pipeline,
+            "| Dispatch ends without `completed` and leaves working-tree changes",
+        ),
+        (
+            "gal-pipeline",
+            &pipeline,
+            "A failure increments the retry count",
+        ),
+        (
+            "gal-finalize",
+            &finalize,
+            "was malformed and must be re-run — it is never a signal",
+        ),
+    ] {
+        assert!(!text.contains(retired), "{name} keeps: {retired}");
+    }
+}
+
+#[test]
 fn finalize_lifecycle_contracts_are_projected_with_scenario_clauses() {
     let temp = TempDir::new().unwrap();
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -4900,7 +5047,7 @@ fn finalize_lifecycle_contracts_are_projected_with_scenario_clauses() {
         "Terminal-reverify never chains into finalize and never lands.",
         "Never restart the ordinary pipeline on a `DONE` prompt.",
         "`human-required`, `retry-ceiling`, and `stop-at` return their handback without entering finalize.",
-        "`design-defect` is the sixth terminal route.",
+        "`design-defect`, `format-repair`, and `gal-defect` complete the eight handback decisions.",
         "Both profiles stop dispatch and return to source planning.",
         "The design stop never authorizes finalize.",
         "Security or Protected Path findings, high or critical findings, and retry ceiling stop immediately.",
@@ -4920,7 +5067,7 @@ fn finalize_lifecycle_contracts_are_projected_with_scenario_clauses() {
         "| `retry-ceiling` | true | Stop and return the receipt-backed handback. |",
         "| `stop-at` | true | Stop and return the receipt-backed decision. |",
         "| `design-defect` | true | Stop dispatch and return to source planning with the bound design-defect evidence. Do not enter finalize. |",
-        "`decision`: `continue`, `goal-verified`, `human-required`, `retry-ceiling`, `stop-at`, or `design-defect`.",
+        "`decision`: `continue`, `goal-verified`, `human-required`, `retry-ceiling`, `stop-at`, `design-defect`, `format-repair`, or `gal-defect`.",
         "`same-premise-gate-repair`",
         "literal `none` under every terminal decision",
         "A persisted `design-defect` stop is terminal under both `legacy_interactive` and `codex_stop_v1`.",
@@ -5053,13 +5200,13 @@ fn finalize_lifecycle_contracts_are_projected_with_scenario_clauses() {
     assert!(starts[0] < ends[0], "bounds are reversed");
     let fragment = lines[starts[0] + 1..ends[0]].join("\n");
     for required in [
-        "**Permitted inputs.** The source plan's `## Goal`, `## Requirements`, `## Success Criteria` and `## Test Plan` table (a planning-stage contract declaring each probe's Type, not a recorded result), the branch diff (`git diff main...HEAD`, or `git diff refs/gal/last-good...HEAD` when already on main — Sequence 6 advances `refs/gal/last-good` to the landing commit at every finalize, so that range is everything changed since the previous landing), the working tree, and the live output of the authoritative command run once during this review.",
+        "**Permitted inputs.** The source plan's `## Goal`, `## Requirements`, `## Success Criteria` and `## Test Plan` table (a planning-stage contract declaring each probe's Type, not a recorded result), the branch diff (`git diff main...HEAD`, or `git diff refs/gal/last-good...HEAD` when already on main — Sequence 6 advances `refs/gal/last-good` to the landing commit at every finalize, so that range is everything changed since the previous landing), the working tree, and the gate's restricted raw evidence view for the authoritative command.",
         "**Forbidden inputs.** Every receipt under `.dev/pipeline/<plan-scope-key>/`, including its task folders, every verdict line in `## Test Results` and `## Review Results`, `## Status`, and the verdict lines of `### Handoff Notes`. The Step 1 entry-signal receipt is read before Sequence 1 begins and is not an input to the review. The reviewer derives the must-haves itself from the permitted inputs rather than reusing the goal record's `must_have_1..N`, which is a forbidden input.",
         "- **L1 Truths** — the requirement is an observable behaviour: one diff hunk plus one test name that reaches the behaviour through its production caller.",
         "- **L2 Files** — what must exist for L1 exists and is not a stub: a path plus the non-stub proof.",
         "- **L3 Wiring** — what must be connected is connected and reachable.",
         "- **L4 Trust boundaries** — every new input source, file write, command execution, path derivation and external call the branch introduces, listed as its own row with one STRIDE judgment.",
-        "The authoritative command runs once and its live output is cited.",
+        "The review reads the authoritative command's result and output from the gate's restricted raw evidence view and cites them.",
         "The reviewer never commits, merges, tags, deletes plan files, or edits the execution prompt",
     ] {
         assert!(
@@ -5375,4 +5522,212 @@ fn non_codex_pipeline_projection_keeps_paths_and_provider_neutral_surface() {
             "{runtime} generated paths or bytes differ outside pipeline command: {differing_paths:?}"
         );
     }
+}
+
+fn test_obligation_sentence_problems(
+    text: &str,
+    required: &[&str],
+    retired: &[&str],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for sentence in required {
+        if !text.contains(sentence) {
+            problems.push(format!("missing: {sentence}"));
+        }
+    }
+    for sentence in retired {
+        if text.contains(sentence) {
+            problems.push(format!("residual: {sentence}"));
+        }
+    }
+    problems
+}
+
+#[test]
+fn test_obligation_sentence_check_lists_every_problem() {
+    let text = "alpha sentence. old one here. delta here.";
+    let problems = test_obligation_sentence_problems(
+        text,
+        &["alpha sentence.", "gamma sentence."],
+        &["old one", "delta"],
+    );
+    assert_eq!(
+        problems,
+        vec![
+            "missing: gamma sentence.".to_string(),
+            "residual: old one".to_string(),
+            "residual: delta".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn test_obligation_contracts_are_projected() {
+    let temp = TempDir::new().unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let source_root = repo_root.join("plugins").join("gal-core");
+    let home = temp.path().join("home");
+    let options = CommandUpdateOptions {
+        repo_root: repo_root.clone(),
+        sources: vec![ProjectionSource {
+            root: source_root.clone(),
+            id: "gal-core".into(),
+            persistent: true,
+        }],
+        user_home: home.clone(),
+        selected_runtimes: vec!["codex".into()],
+        registration_snapshot: RegistrationSnapshot::observe(&home),
+        dry_run: false,
+        replace: true,
+    };
+    run_update_commands(&options).unwrap();
+
+    let normalize = |text: String| text.replace("\r\n", "\n");
+    let coding =
+        normalize(fs::read_to_string(source_root.join("workflows").join("coding.md")).unwrap());
+    let plan =
+        normalize(fs::read_to_string(source_root.join("templates").join("plan.md")).unwrap());
+    let plan_prompt = normalize(
+        fs::read_to_string(source_root.join("templates").join("plan-prompt.md")).unwrap(),
+    );
+    let tester = normalize(
+        fs::read_to_string(source_root.join("agents").join("golem-tester.agent.md")).unwrap(),
+    );
+    let combined = format!("{coding}\n{plan}\n{plan_prompt}\n{tester}");
+    let pipeline = normalize(
+        fs::read_to_string(
+            source_root
+                .join("commands")
+                .join("gal-pipeline")
+                .join("SKILL.template.md"),
+        )
+        .unwrap(),
+    );
+
+    let mut problems = test_obligation_sentence_problems(
+        &combined,
+        &[
+            "TESTER runs only the scope that `gal test-run --mode task` selects for the current task.",
+            "Compile the shared Cargo inputs once per commit per platform.",
+            "An unresolved caller scope is recorded as a scope-gap, and it never widens the selection.",
+            "Unknown ownership, syntax, harness, capacity or cleanup is a scope-gap, and it never widens the selection.",
+            "Report one complete problem list per run, not one failure at a time.",
+            "Acceptance must name a target selector and an exact filter.",
+            "| unit | `cargo test -p <package> --test <target> <exact_test_name> -- --exact` | [Expected result] | TESTER | [Evidence location] |",
+        ],
+        &[
+            "A full suite is selected only when the affected closure or an explicit release requirement needs it.",
+            "| unit | `cargo test -p <package>` | [Expected result] | TESTER | [Evidence location] |",
+        ],
+    );
+    let implementer = normalize(
+        fs::read_to_string(
+            source_root
+                .join("agents")
+                .join("golem-implementer.agent.md"),
+        )
+        .unwrap(),
+    );
+    problems.extend(test_obligation_sentence_problems(
+        &format!("{implementer}\n{tester}"),
+        &[
+            "cargo check -p",
+            "gal test-run --mode task",
+            "gal test-run --mode failures",
+        ],
+        &[
+            "cargo build --workspace --tests",
+            "Diff-aware by default unless `--full` is requested",
+            "run the full security checks",
+        ],
+    ));
+    problems.extend(test_obligation_sentence_problems(
+        &pipeline,
+        &["gal test-run --mode task", "complete problem list"],
+        &[
+            "keep full verification",
+            "the legacy regression has no such deadline",
+        ],
+    ));
+    problems.extend(test_obligation_sentence_problems(
+        &format!("{coding}\n{pipeline}"),
+        &["evidence identity", "reuses the TESTER evidence"],
+        &[
+            "AUDIT does not accept drift",
+            "Run `--phase test` first",
+            "Require `Task Final Commit == HEAD`",
+            "run the required tests/builds",
+        ],
+    ));
+    let auditor = normalize(
+        fs::read_to_string(source_root.join("agents").join("golem-auditor.agent.md")).unwrap(),
+    );
+    problems.extend(test_obligation_sentence_problems(
+        &auditor,
+        &["AUDITOR does not run test commands"],
+        &["run the full security checks"],
+    ));
+    let finalize_skill_text = normalize(
+        fs::read_to_string(
+            source_root
+                .join("commands")
+                .join("gal-finalize")
+                .join("SKILL.template.md"),
+        )
+        .unwrap(),
+    );
+    problems.extend(test_obligation_sentence_problems(
+        &finalize_skill_text,
+        &[
+            "BLOCKER finalize-rounds-exhausted",
+            "restricted raw evidence view",
+            ".cargo/config.toml",
+            "gal/finalize-rounds",
+            "finalize-rounds-ledger-invalid",
+            "must not delete the round ledger",
+            "before any test unit starts",
+            "engine issue kind",
+        ],
+        &[
+            "A failing test command reruns only its failed cases, once.",
+            "A rerun that passes is",
+            "The authoritative command runs once and its live output is cited.",
+            "the live output of the authoritative command run once during this review",
+            "only for two triggers",
+            "Each round is one",
+            "finalize-full-suite.json",
+            "never reruns it",
+            "Only a fix that itself changes",
+            "in the failing row summary",
+            "and doctests as parallel units",
+            "The failure kind is",
+        ],
+    ));
+    let quickfix_skill_text = normalize(
+        fs::read_to_string(
+            source_root
+                .join("commands")
+                .join("gal-quickfix")
+                .join("SKILL.template.md"),
+        )
+        .unwrap(),
+    );
+    problems.extend(test_obligation_sentence_problems(
+        &quickfix_skill_text,
+        &[
+            "gal quickfix-check --receipt",
+            "refs/gal/last-good",
+            "uncommitted changes",
+            "cargo clippy",
+        ],
+        &["are each bound by a 300 second limit"],
+    ));
+    assert!(
+        problems.is_empty(),
+        "test obligation contracts lack or retain sentences:\n{}",
+        problems.join("\n")
+    );
 }

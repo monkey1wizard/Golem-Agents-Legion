@@ -250,3 +250,28 @@ test("native textlint filter protects English and localized forbidden-form colum
     .map((value) => doc.indexOf(value));
   assert.deepEqual((result.messages ?? []).map(({ index }) => index), expected);
 });
+
+test("masks massive machine evidence lines before parsing and keeps later prose offsets fast", () => {
+  const repeatedUnits = Array.from({ length: 2000 }, (_, i) => `"unit_${i}_${"a1b2c3d4e5f6".repeat(6)}"`).join(",");
+  const bigEvidence = `Acceptance Evidence: {"version":1,"selected":[${repeatedUnits}]}`;
+  const bigSelection = `Bounded Selection: {"manifest":"bounded-selection-${"0123456789abcdef".repeat(4)}.json"}`;
+  const pipelineEvidence = `- **Pipeline Evidence:** {"schema_version":1,"items":[${repeatedUnits}]}`;
+  const doc = [
+    "Intro prose before evidence.",
+    bigEvidence,
+    bigSelection,
+    pipelineEvidence,
+    "Trailing prose stays lintable.",
+  ].join("\r\n");
+  const started = performance.now();
+  const ranges = proseRanges(doc, "prompt.md");
+  const elapsedMs = performance.now() - started;
+  assert.ok(elapsedMs < 1000, `expected < 1000 ms, took ${elapsedMs.toFixed(1)} ms`);
+  const prose = slices(doc, ranges);
+  assert.deepEqual(prose, ["Intro prose before evidence.", "Trailing prose stays lintable."]);
+  const trailingStart = doc.indexOf("Trailing prose stays lintable.");
+  assert.deepEqual(ranges, [
+    [0, "Intro prose before evidence.".length],
+    [trailingStart, trailingStart + "Trailing prose stays lintable.".length],
+  ]);
+});

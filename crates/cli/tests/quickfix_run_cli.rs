@@ -5,7 +5,8 @@
 //! spec whose fields match what the attempt started from. `--close`: every terminal
 //! status, driven by Claude Code and Codex session transcripts written into an
 //! isolated home, a commit during the attempt, a fix to a file changed before the
-//! open, a malformed manifest, the close lock, and a refused repeated close.
+//! open, a malformed manifest, the close lock, and a refused repeated close. A Cargo
+//! workspace fixture covers the reverification that a close runs after its open.
 
 use pipeline::coordinator::CoordinatorState;
 use serde_json::{json, Value};
@@ -49,11 +50,24 @@ impl Fixture {
         fs::write(dir.join("config.json"), json).unwrap();
     }
 
-    fn open(&self, host: &str) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
+    /// `gal` run in the fixture repository, with the home and Codex directories
+    /// pointing into the fixture home so no host model cache is read.
+    fn isolated_gal_command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gal"));
+        command
             .current_dir(self.repo.path())
             .env("HOME", self.home.path())
             .env("USERPROFILE", self.home.path())
+            .env("CODEX_HOME", self.home.path().join(".codex"))
+            .env("CARGO_HOME", qr_tool_home("CARGO_HOME", ".cargo"))
+            .env("RUSTUP_HOME", qr_tool_home("RUSTUP_HOME", ".rustup"))
+            .env("LAUNCH_LOG", self.home.path().join("launch.log"))
+            .env_remove("GAL_FINALIZE_FULL_SUITE");
+        command
+    }
+
+    fn open(&self, host: &str) -> Output {
+        self.isolated_gal_command()
             .args(["quickfix-run", "--open", "--host", host])
             .output()
             .unwrap()
@@ -69,6 +83,18 @@ impl Fixture {
             Err(_) => Vec::new(),
         }
     }
+}
+
+/// The tool directory of the account that runs the tests, which a fixture home hides.
+fn qr_tool_home(variable: &str, directory: &str) -> PathBuf {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .unwrap();
+            PathBuf::from(home).join(directory)
+        })
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -112,7 +138,20 @@ fn fixture_with_command(command: &str) -> Fixture {
     fixture.write("b.txt", "one\ntwo\n");
     git(repo, &["add", "-A"]);
     git(repo, &["commit", "-q", "-m", "fixture"]);
+    write_fixture_codex_cache(&fixture);
     fixture
+}
+
+/// Write a Codex model cache under the fixture home that lists the model and the
+/// efforts the cases configure.
+fn write_fixture_codex_cache(fixture: &Fixture) {
+    let cache = json!({"models": [{
+        "slug": CODEX_MODEL,
+        "supported_reasoning_levels": [{"effort": CODEX_EFFORT}, {"effort": "medium"}]
+    }]});
+    let dir = fixture.home.path().join(".codex");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("models_cache.json"), cache.to_string()).unwrap();
 }
 
 fn failing_fixture() -> Fixture {
@@ -495,11 +534,7 @@ fn session_timestamp(manifest: &Value) -> String {
 
 impl Fixture {
     fn close(&self, attempt: &str, session: &str) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
-            .current_dir(self.repo.path())
-            .env("HOME", self.home.path())
-            .env("USERPROFILE", self.home.path())
-            .env_remove("CODEX_HOME")
+        self.isolated_gal_command()
             .args(["quickfix-run", "--close", attempt, "--session", session])
             .output()
             .unwrap()
@@ -527,7 +562,7 @@ impl Fixture {
             &json!({
                 "quickfix": {"maxFiles": 3, "maxLines": 50, "maxAttempts": 2},
                 "hostSubagentModels": {
-                    "claude": {"light": {"model": claude_model}},
+                    "claude": {"light": {"model": claude_model}, "standard": {"model": "opus"}},
                     "codex": {"light": {"model": codex_model, "effort": codex_effort}}
                 }
             })
@@ -538,6 +573,16 @@ impl Fixture {
     /// Write a Claude Code subagent transcript that names `attempt`, then return
     /// its session reference.
     fn write_claude_session(&self, attempt: &str, model: &str, timestamp: &str) -> String {
+        self.write_claude_session_for(attempt, model, timestamp, CLAUDE_AGENT)
+    }
+
+    fn write_claude_session_for(
+        &self,
+        attempt: &str,
+        model: &str,
+        timestamp: &str,
+        agent: &str,
+    ) -> String {
         let dir = self
             .home
             .path()
@@ -553,30 +598,48 @@ impl Fixture {
             ]}}),
         ];
         let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-        fs::write(dir.join(format!("agent-{CLAUDE_AGENT}.jsonl")), text).unwrap();
+        fs::write(dir.join(format!("agent-{agent}.jsonl")), text).unwrap();
         fs::write(
-            dir.join(format!("agent-{CLAUDE_AGENT}.meta.json")),
+            dir.join(format!("agent-{agent}.meta.json")),
             r#"{"agentType":"worker:quickfix"}"#,
         )
         .unwrap();
-        format!("claude:{CLAUDE_AGENT}")
+        format!("claude:{agent}")
+    }
+
+    fn review(&self, attempt: &str, session: &str) -> Output {
+        self.isolated_gal_command()
+            .args([
+                "quickfix-run",
+                "--arch-review",
+                attempt,
+                "--session",
+                session,
+            ])
+            .output()
+            .unwrap()
     }
 
     /// Write the recorded Codex rollout fixture with `attempt` in place of its own
     /// attempt id and this repository as its working directory. `future` moves its
     /// timestamps past the attempt start; without it the rollout predates the attempt.
     fn write_codex_session(&self, attempt: &str, future: bool) -> String {
+        self.write_codex_session_for(attempt, future, CODEX_ROLLOUT)
+    }
+
+    fn write_codex_session_for(&self, attempt: &str, future: bool, agent: &str) -> String {
         let mut text = fs::read_to_string(CODEX_FIXTURE)
             .unwrap()
             .replace(CODEX_FIXTURE_CWD, &slash_path(self.repo.path()))
-            .replace(CODEX_FIXTURE_ATTEMPT, attempt);
+            .replace(CODEX_FIXTURE_ATTEMPT, attempt)
+            .replace(CODEX_ROLLOUT, agent);
         if future {
             text = text.replace(CODEX_FIXTURE_DATE, "2099-10-13T");
         }
         let dir = self.home.path().join(".codex/sessions/2099/10/13");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(format!("{CODEX_ROLLOUT}.jsonl")), text).unwrap();
-        format!("codex:{CODEX_ROLLOUT}")
+        fs::write(dir.join(format!("{agent}.jsonl")), text).unwrap();
+        format!("codex:{agent}")
     }
 
     /// Make the failing authoritative check pass by creating the branch it names.
@@ -600,6 +663,274 @@ fn attempt_dir(fixture: &Fixture, attempt: &str) -> PathBuf {
 
 fn default_models() -> (&'static str, &'static str, &'static str) {
     ("sonnet", CODEX_MODEL, CODEX_EFFORT)
+}
+
+fn review_fixture() -> (Fixture, String, String) {
+    let (fixture, attempt) = open_fixture_with_dirty_file("claude", default_models());
+    fixture.write("plugins/gal-core/conventions/extra.md", "reviewed\n");
+    fixture.make_check_pass();
+    let timestamp = session_timestamp(&fixture.manifest(&attempt));
+    let editor = fixture.write_claude_session(&attempt, CLAUDE_MODEL, &timestamp);
+    assert_terminal(
+        &fixture,
+        &attempt,
+        &fixture.close(&attempt, &editor),
+        "arch-review-required",
+    );
+    let architect = fixture.write_claude_session_for(
+        &attempt,
+        "claude-opus-4-5",
+        &timestamp,
+        "architect-agent",
+    );
+    (fixture, attempt, architect)
+}
+
+#[test]
+fn approved_review_allows_commit_and_merge_and_rechecks_receipt() {
+    let (fixture, attempt, architect) = review_fixture();
+    let receipt = attempt_dir(&fixture, &attempt).join("arch-review.receipt.md");
+    fs::write(&receipt, "### Verdict: **APPROVE**\nVerdict: APPROVE\n").unwrap();
+    assert_terminal(
+        &fixture,
+        &attempt,
+        &fixture.review(&attempt, &architect),
+        "completed",
+    );
+    let manifest = fixture.manifest(&attempt);
+    assert_eq!(manifest["archReviewSessionId"], "architect-agent");
+    assert_eq!(manifest["archReviewObservedModel"], "claude-opus-4-5");
+    assert!(manifest["archReviewObservedEffort"].is_null());
+    assert_eq!(
+        manifest["archReviewReceipt"],
+        format!(".dev/pipeline/quickfix/{attempt}/arch-review.receipt.md")
+    );
+    assert!(!manifest["archReviewedAt"].as_str().unwrap().is_empty());
+    fs::write(&receipt, "Verdict: REVISE\n").unwrap();
+    assert!(stdout(&fixture.land("--commit", &attempt)).contains("receipt-not-pass"));
+    fs::write(&receipt, "Verdict: APPROVE\n").unwrap();
+    assert!(stdout(&fixture.land("--commit", &attempt)).contains("QUICKFIX: committed"));
+    assert!(stdout(&fixture.land("--merge", &attempt)).contains("QUICKFIX: merged"));
+}
+
+#[test]
+fn returned_and_missing_review_receipts_have_distinct_outcomes() {
+    for receipt in [
+        "Verdict: REVISE",
+        "Verdict: REJECT",
+        "Verdict: APPROVE\nVerdict: REVISE",
+    ] {
+        let (fixture, attempt, architect) = review_fixture();
+        fs::write(
+            attempt_dir(&fixture, &attempt).join("arch-review.receipt.md"),
+            receipt,
+        )
+        .unwrap();
+        assert_terminal(
+            &fixture,
+            &attempt,
+            &fixture.review(&attempt, &architect),
+            "arch-review-fail",
+        );
+        assert!(stdout(&fixture.land("--commit", &attempt))
+            .contains("not-completed status=arch-review-fail"));
+    }
+    let (fixture, attempt, architect) = review_fixture();
+    let path = attempt_dir(&fixture, &attempt).join("manifest.json");
+    let before = fs::read(&path).unwrap();
+    for receipt in [None, Some("no verdict"), Some("verdict: approve")] {
+        if let Some(text) = receipt {
+            fs::write(
+                attempt_dir(&fixture, &attempt).join("arch-review.receipt.md"),
+                text,
+            )
+            .unwrap();
+        }
+        assert!(!fixture.review(&attempt, &architect).status.success());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn review_refuses_invalid_sessions_changed_tree_and_moved_head() {
+    for case in [
+        "reused",
+        "stale",
+        "model",
+        "snapshot",
+        "head",
+        "missing-model",
+        "missing-tree",
+    ] {
+        let (fixture, attempt, architect) = review_fixture();
+        let dir = attempt_dir(&fixture, &attempt);
+        fs::write(dir.join("arch-review.receipt.md"), "Verdict: APPROVE").unwrap();
+        let session = match case {
+            "reused" => format!("claude:{CLAUDE_AGENT}"),
+            "stale" => fixture.write_claude_session_for(
+                &attempt,
+                "claude-opus-4-5",
+                "2000-01-01T00:00:00.000Z",
+                "architect-agent",
+            ),
+            "model" => fixture.write_claude_session_for(
+                &attempt,
+                CLAUDE_MODEL,
+                &session_timestamp(&fixture.manifest(&attempt)),
+                "architect-agent",
+            ),
+            "snapshot" => {
+                fixture.write("after-close.txt", "changed");
+                architect.clone()
+            }
+            "head" => {
+                git(
+                    fixture.repo.path(),
+                    &["commit", "--allow-empty", "-q", "-m", "move head"],
+                );
+                architect.clone()
+            }
+            "missing-model" | "missing-tree" => {
+                let path = dir.join("manifest.json");
+                let mut manifest = fixture.manifest(&attempt);
+                manifest
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(if case == "missing-model" {
+                        "archReviewModel"
+                    } else {
+                        "closeTree"
+                    });
+                fs::write(path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+                architect.clone()
+            }
+            _ => unreachable!(),
+        };
+        let expected = match case {
+            "model" => "model-tier-mismatch",
+            "snapshot" => "snapshot-changed",
+            "head" => "head-moved",
+            _ => "session-invalid",
+        };
+        assert_terminal(
+            &fixture,
+            &attempt,
+            &fixture.review(&attempt, &session),
+            expected,
+        );
+        assert!(stdout(&fixture.land("--commit", &attempt))
+            .contains(&format!("not-completed status={expected}")));
+    }
+}
+
+#[test]
+fn review_retry_status_guard_and_lock_leave_manifest_unchanged() {
+    let (completed_fixture, completed_attempt) =
+        open_fixture_with_dirty_file("claude", default_models());
+    completed_fixture.write("fresh.txt", "brand new\n");
+    completed_fixture.make_check_pass();
+    let session = completed_fixture.write_claude_session(
+        &completed_attempt,
+        CLAUDE_MODEL,
+        &session_timestamp(&completed_fixture.manifest(&completed_attempt)),
+    );
+    assert_terminal(
+        &completed_fixture,
+        &completed_attempt,
+        &completed_fixture.close(&completed_attempt, &session),
+        "completed",
+    );
+    let completed_path = attempt_dir(&completed_fixture, &completed_attempt).join("manifest.json");
+    let completed = fs::read(&completed_path).unwrap();
+    let output = completed_fixture.review(&completed_attempt, &session);
+    assert!(!output.status.success());
+    assert!(stdout(&output).contains("QUICKFIX: arch-review-not-required status=completed"));
+    assert_eq!(fs::read(&completed_path).unwrap(), completed);
+
+    let (fixture, attempt, architect) = review_fixture();
+    let dir = attempt_dir(&fixture, &attempt);
+    let path = dir.join("manifest.json");
+    let before = fs::read(&path).unwrap();
+    assert!(!fixture
+        .review(&attempt, "claude:missing-agent")
+        .status
+        .success());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::write(dir.join("close.lock"), "").unwrap();
+    assert!(!fixture.review(&attempt, &architect).status.success());
+    assert!(dir.join("close.lock").exists());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::remove_file(dir.join("close.lock")).unwrap();
+    fs::write(dir.join("arch-review.receipt.md"), "Verdict: APPROVE").unwrap();
+    assert_terminal(
+        &fixture,
+        &attempt,
+        &fixture.review(&attempt, &architect),
+        "completed",
+    );
+}
+
+#[test]
+fn codex_review_rejects_effort_mismatch() {
+    let fixture = failing_fixture();
+    fixture.write("a.txt", "one\ntwo\nthree\n");
+    fixture.write_config(
+        &json!({
+            "quickfix": {"maxFiles": 3, "maxLines": 50, "maxAttempts": 2},
+            "hostSubagentModels": {
+                "codex": {
+                    "light": {"model": CODEX_MODEL, "effort": CODEX_EFFORT},
+                    "standard": {"model": CODEX_MODEL, "effort": "medium"}
+                }
+            }
+        })
+        .to_string(),
+    );
+    let attempt = fixture.open_attempt("codex");
+    fixture.write("plugins/gal-core/conventions/extra.md", "reviewed\n");
+    fixture.make_check_pass();
+    let editor = fixture.write_codex_session(&attempt, true);
+    assert_terminal(
+        &fixture,
+        &attempt,
+        &fixture.close(&attempt, &editor),
+        "arch-review-required",
+    );
+    let architect = fixture.write_codex_session_for(&attempt, true, "architect-rollout");
+    fs::write(
+        attempt_dir(&fixture, &attempt).join("arch-review.receipt.md"),
+        "Verdict: APPROVE",
+    )
+    .unwrap();
+    assert_terminal(
+        &fixture,
+        &attempt,
+        &fixture.review(&attempt, &architect),
+        "model-tier-mismatch",
+    );
+}
+
+#[test]
+fn architect_review_usage_requires_attempt_and_session() {
+    let fixture = failing_fixture();
+    for (args, expected) in [
+        (vec!["--arch-review"], "attempt id"),
+        (vec!["--arch-review", "qf_1"], "--session"),
+        (
+            vec!["--arch-review", "--session", "claude:agent"],
+            "attempt id",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+            .current_dir(fixture.repo.path())
+            .arg("quickfix-run")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+    assert!(!fixture.attempts_root().exists());
 }
 
 fn assert_terminal(fixture: &Fixture, attempt: &str, output: &Output, status: &str) {
@@ -632,6 +963,11 @@ fn close_completes_a_claude_attempt_whose_check_passes() {
     assert_eq!(manifest["sessionId"], CLAUDE_AGENT);
     assert_eq!(manifest["observedModel"], CLAUDE_MODEL);
     assert_eq!(manifest["changedFiles"], json!(["fresh.txt"]));
+    assert_eq!(manifest["touchedProtectedPaths"], json!([]));
+    assert!(!text.contains("ARCH_SPEC:"));
+    assert!(!attempt_dir(&fixture, &attempt)
+        .join("arch-spec.md")
+        .exists());
     let close_tree = manifest["closeTree"].as_str().unwrap();
     assert_eq!(
         git(fixture.repo.path(), &["cat-file", "-t", close_tree]),
@@ -682,7 +1018,7 @@ fn close_with_a_failing_check_records_check_fail() {
 }
 
 #[test]
-fn close_touching_a_protected_path_records_scope_fail() {
+fn close_touching_a_protected_path_requires_review() {
     let (fixture, attempt) = open_fixture_with_dirty_file("codex", default_models());
     fixture.write("plugins/gal-core/conventions/extra.md", "not allowed\n");
     fixture.make_check_pass();
@@ -690,7 +1026,76 @@ fn close_touching_a_protected_path_records_scope_fail() {
 
     let output = fixture.close(&attempt, &session);
 
-    assert_terminal(&fixture, &attempt, &output, "scope-fail");
+    assert_terminal(&fixture, &attempt, &output, "arch-review-required");
+    let manifest = fixture.manifest(&attempt);
+    assert_eq!(
+        manifest["touchedProtectedPaths"],
+        json!(["plugins/gal-core/conventions/extra.md"])
+    );
+    assert!(stdout(&output).contains("ARCH_SPEC:"));
+    assert!(stdout(&output).contains("ARCH_MODEL:"));
+    let blocked = fixture.open("codex");
+    assert!(stdout(&blocked).contains("status=arch-review-required"));
+    assert!(stdout(&fixture.land("--commit", &attempt))
+        .contains("not-completed status=arch-review-required"));
+}
+
+#[test]
+fn architect_spec_includes_preopen_edits_and_new_file_diff() {
+    let fixture = failing_fixture();
+    fixture.write("plugins/gal-core/conventions/rule.md", "base\n");
+    git(fixture.repo.path(), &["add", "-A"]);
+    git(
+        fixture.repo.path(),
+        &["commit", "-q", "-m", "protected fixture"],
+    );
+    fixture.write_models("sonnet", CODEX_MODEL, CODEX_EFFORT);
+    fixture.write("a.txt", "outside\n");
+    fixture.write("plugins/gal-core/conventions/rule.md", "base\npreopen\n");
+    let attempt = fixture.open_attempt("claude");
+    fixture.write(
+        "plugins/gal-core/conventions/rule.md",
+        "base\npreopen\nclosed\n",
+    );
+    fixture.write("plugins/gal-core/conventions/new.md", "```\n");
+    fixture.make_check_pass();
+    let session = fixture.write_claude_session(
+        &attempt,
+        CLAUDE_MODEL,
+        &session_timestamp(&fixture.manifest(&attempt)),
+    );
+    let output = fixture.close(&attempt, &session);
+    assert_terminal(&fixture, &attempt, &output, "arch-review-required");
+    let manifest = fixture.manifest(&attempt);
+    let spec_path = format!(".dev/pipeline/quickfix/{attempt}/arch-spec.md");
+    assert_eq!(manifest["archSpec"], spec_path);
+    assert_eq!(manifest["archReviewModel"], "opus");
+    assert!(manifest["archReviewEffort"].is_null());
+    assert_eq!(
+        manifest["touchedProtectedPaths"],
+        json!([
+            "plugins/gal-core/conventions/new.md",
+            "plugins/gal-core/conventions/rule.md"
+        ])
+    );
+    let spec = fs::read_to_string(fixture.repo.path().join(&spec_path)).unwrap();
+    for expected in [
+        "+preopen",
+        "new file mode",
+        "````diff",
+        "arch-review.receipt.md",
+        "Write exactly one line: Verdict: APPROVE, Verdict: REVISE, or Verdict: REJECT",
+    ] {
+        assert!(spec.contains(expected), "{spec}");
+    }
+    assert!(!spec.contains("a.txt"));
+    let lines: Vec<_> = stdout(&output).lines().map(str::to_owned).collect();
+    assert_eq!(lines[0], "QUICKFIX: arch-review-required");
+    assert_eq!(lines[1], format!("ARCH_SPEC: {spec_path}"));
+    assert_eq!(lines[2], "ARCH_MODEL: opus");
+    assert!(lines[3].starts_with("CHANGED:"));
+    assert!(lines[4].starts_with("CHANGED:"));
+    assert_eq!(lines[5], "OUTSIDE: a.txt");
 }
 
 #[test]
@@ -955,10 +1360,7 @@ fn close_requires_a_session_reference() {
 
 impl Fixture {
     fn land(&self, flag: &str, attempt: &str) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
-            .current_dir(self.repo.path())
-            .env("HOME", self.home.path())
-            .env("USERPROFILE", self.home.path())
+        self.isolated_gal_command()
             .args(["quickfix-run", flag, attempt])
             .output()
             .unwrap()
@@ -1360,4 +1762,137 @@ fn a_merge_conflict_is_aborted_and_the_status_stays_committed() {
     );
     assert_eq!(fixture.branch(), "main");
     assert_eq!(fixture.manifest(&attempt)["terminalStatus"], "committed");
+}
+
+/// Writes the library of `package`. Each case appends its name to the launch log. The
+/// cases of package `a` then fail while the flag file next to that log exists.
+fn qr_write_package(fixture: &Fixture, package: &str, cases: &[&str]) {
+    let mut source = format!(
+        "pub {} launched(name: &str) {{ use std::io::Write; let path = std::env::var(\"LAUNCH_LOG\").unwrap(); std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(format!(\"{{name}}\\n\").as_bytes()).unwrap(); }}\n",
+        "fn"
+    );
+    let verdict = if package == "a" {
+        "assert!(!std::path::Path::new(&std::env::var(\"LAUNCH_LOG\").unwrap()).with_extension(\"broken\").exists());"
+    } else {
+        ""
+    };
+    for case in cases {
+        source.push_str(&format!(
+            "#[test] {} {case}() {{ launched(\"{package}::{case}\"); {verdict} }}\n",
+            "fn"
+        ));
+    }
+    fixture.write(&format!("crates/{package}/src/lib.rs"), &source);
+}
+
+/// An attempt opened on a workspace of the packages `a`, `b` and `c` where the case of
+/// `a` fails. The flag is gone and the launch log is empty again on return.
+fn qr_open_reverify_attempt() -> (Fixture, String) {
+    let fixture = fixture_with_command("cargo test --workspace");
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    );
+    for name in ["a", "b", "c"] {
+        fixture.write(
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+        qr_write_package(&fixture, name, &["marker"]);
+    }
+    fixture.write(".gitignore", "target/\n.dev/pipeline/\n");
+    let repo = fixture.repo.path();
+    assert!(Command::new("cargo")
+        .current_dir(repo)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .unwrap()
+        .success());
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-q", "-m", "workspace"]);
+    let (claude, codex, effort) = default_models();
+    fixture.write_models(claude, codex, effort);
+    fixture.write("a.txt", "one\ntwo\nthree\n");
+    let flag = fixture.home.path().join("launch.broken");
+    fs::write(&flag, "").unwrap();
+
+    let attempt = fixture.open_attempt("claude");
+
+    assert_eq!(
+        qr_launches(&fixture),
+        ["a::marker", "b::marker", "c::marker"]
+    );
+    let recorded: Vec<Value> = fixture.manifest(&attempt)["failingUnits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|unit| unit["command"].clone())
+        .collect();
+    assert_eq!(recorded, [json!("cargo test -p a --lib")]);
+    fs::remove_file(flag).unwrap();
+    fs::remove_file(fixture.home.path().join("launch.log")).unwrap();
+    (fixture, attempt)
+}
+
+/// The launched case names, sorted.
+fn qr_launches(fixture: &Fixture) -> Vec<String> {
+    let mut lines: Vec<String> = fs::read_to_string(fixture.home.path().join("launch.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// Changes package `b` as the fix, closes the attempt and returns the close receipt.
+fn qr_close_with_fix(fixture: &Fixture, attempt: &str) -> String {
+    qr_write_package(fixture, "b", &["marker", "fixed"]);
+    let session = fixture.write_claude_session(
+        attempt,
+        CLAUDE_MODEL,
+        &session_timestamp(&fixture.manifest(attempt)),
+    );
+    let output = fixture.close(attempt, &session);
+    assert_terminal(fixture, attempt, &output, "completed");
+    fs::read_to_string(attempt_dir(fixture, attempt).join("close.receipt.md")).unwrap()
+}
+
+#[test]
+fn quickfix_reverify_runs_only_open_failures_and_fix_impact() {
+    let (fixture, attempt) = qr_open_reverify_attempt();
+
+    let receipt = qr_close_with_fix(&fixture, &attempt);
+
+    assert_eq!(
+        qr_launches(&fixture),
+        ["a::marker", "b::fixed"],
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("reverification of 1 earlier failed unit(s)"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn quickfix_reverify_without_recorded_units_reproduces() {
+    let (fixture, attempt) = qr_open_reverify_attempt();
+    let path = attempt_dir(&fixture, &attempt).join("manifest.json");
+    let mut manifest = fixture.manifest(&attempt);
+    manifest.as_object_mut().unwrap().remove("failingUnits");
+    fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let receipt = qr_close_with_fix(&fixture, &attempt);
+
+    assert!(
+        receipt.contains("reproduction of every unit, because refs/gal/last-good does not exist"),
+        "{receipt}"
+    );
+    for package in ["a", "b", "c"] {
+        assert!(
+            receipt.contains(&format!("`cargo test -p {package} --lib`")),
+            "{receipt}"
+        );
+    }
 }

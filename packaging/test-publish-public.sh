@@ -30,9 +30,10 @@ if [[ "$command_name" == push && " ${args[*]} " == *":refs/heads/release-candida
     echo 'candidate push must update only release-candidate' >&2; exit 98;
   }
 elif [[ "$command_name" == push ]]; then
-  # Promotion moves main only. The publish run creates the tag later.
-  [[ " ${args[*]} " =~ [[:space:]]\+[0-9a-f]+:refs/heads/main[[:space:]] && " ${args[*]} " != *"refs/tags/"* ]] || {
-    echo 'promotion push must update only main' >&2; exit 98;
+  # Promotion fast-forwards main only, never with force. The publish run
+  # creates the tag later.
+  [[ " ${args[*]} " =~ [[:space:]][0-9a-f]{40}:refs/heads/main[[:space:]] && " ${args[*]} " != *"refs/tags/"* && " ${args[*]} " != *" --force"* ]] || {
+    echo 'promotion push must fast-forward only main' >&2; exit 98;
   }
 fi
 if [[ "$command_name" == ls-remote && "${PUBLISH_TEST_EXISTING_TAG:-0}" == 1 && " ${args[*]} " == *" --tags "* ]]; then exit 0; fi
@@ -137,14 +138,14 @@ for option in --include-project-md --force-tag --keep-snapshot; do
 done
 if (cd "$TMP/rejected/source" && "$PUBLISH" --branch release) >/dev/null 2>&1; then exit 1; fi
 
-# Success publishes an orphan snapshot with matching refs, canonical content, and no excluded paths.
+# The first release into an empty public repository publishes a parentless snapshot with matching refs, canonical content, and no excluded paths.
 init_repo success
 dry_run_before_main=$(ref refs/heads/main); dry_run_before_tag=$(ref refs/tags/v1.2.3)
 if ! (cd "$TMP/success/source" && "$PUBLISH") >"$TMP/dry-run.log" 2>&1; then
   cat "$TMP/dry-run.log" >&2; exit 1
 fi
 grep -q "source=$($REAL_GIT -C "$TMP/success/source" rev-parse HEAD)" "$TMP/dry-run.log"
-grep -Eq 'snapshot=[0-9a-f]+ tree=[0-9a-f]+ .* files=[0-9]+' "$TMP/dry-run.log"
+grep -Eq 'snapshot=[0-9a-f]+ parent=none tree=[0-9a-f]+ .* files=[0-9]+' "$TMP/dry-run.log"
 grep -q 'DRY RUN — nothing pushed.' "$TMP/dry-run.log"
 [[ "$(ref refs/heads/main)" == "$dry_run_before_main" && "$(ref refs/tags/v1.2.3)" == "$dry_run_before_tag" ]]
 # Execute without a candidate is refused.
@@ -203,6 +204,34 @@ for path in .dev/plans/secret.md .gitlab-ci.yml .github/workflows/publish-public
   if "$REAL_GIT" --git-dir="$PUBLISH_TEST_RECEIVER" cat-file -e "$P:$path" 2>/dev/null; then echo "excluded path leaked: $path" >&2; exit 1; fi
 done
 "$REAL_GIT" --git-dir="$PUBLISH_TEST_RECEIVER" cat-file -e "$P:.github/workflows/release.yml"
+
+# The next release chains onto public main: its parent is the previous
+# snapshot, never a private commit, and main moves by fast-forward.
+printf 'next\n' >"$TMP/success/source/next.txt"
+"$REAL_GIT" -C "$TMP/success/source" add next.txt
+"$REAL_GIT" -C "$TMP/success/source" commit -qm next
+: >"$PUBLISH_TEST_GH_LOG"
+if ! (cd "$TMP/success/source" && "$PUBLISH" --candidate --tag v1.2.3) >"$TMP/out" 2>&1; then cat "$TMP/out" >&2; exit 1; fi
+grep -q "parent=$P " "$TMP/out"
+NEXT=$(ref refs/heads/release-candidate)
+[[ "$("$REAL_GIT" --git-dir="$PUBLISH_TEST_RECEIVER" rev-list --parents -n 1 "$NEXT")" == "$NEXT $P" ]]
+if ! (cd "$TMP/success/source" && "$PUBLISH" --execute --tag v1.2.3) >"$TMP/out" 2>&1; then cat "$TMP/out" >&2; exit 1; fi
+[[ "$(ref refs/heads/main)" == "$NEXT" ]]
+[[ "$("$REAL_GIT" --git-dir="$PUBLISH_TEST_RECEIVER" rev-list --count "$NEXT")" == 2 ]]
+if "$REAL_GIT" --git-dir="$PUBLISH_TEST_RECEIVER" cat-file -e "$("$REAL_GIT" -C "$TMP/success/source" rev-parse HEAD)" 2>/dev/null; then exit 1; fi
+printf 'chain evidence: %s -> %s\n' "$P" "$NEXT"
+
+# A candidate built on an older public main is refused, and main stays put.
+printf 'stale parent\n' >"$TMP/success/source/stale-parent.txt"
+"$REAL_GIT" -C "$TMP/success/source" add stale-parent.txt
+"$REAL_GIT" -C "$TMP/success/source" commit -qm stale-parent
+(cd "$TMP/success/source" && "$PUBLISH" --candidate --tag v1.2.3) >/dev/null 2>&1
+MOVED=$("$REAL_GIT" --git-dir="$PUBLISH_TEST_RECEIVER" -c user.name=Fixture -c user.email=fixture@example.invalid commit-tree "$NEXT^{tree}" -p "$NEXT" -m moved)
+"$REAL_GIT" --git-dir="$PUBLISH_TEST_RECEIVER" update-ref refs/heads/main "$MOVED"
+: >"$PUBLISH_TEST_GH_LOG"
+run_rejected "$TMP/success/source"
+grep -q "but public main is '$MOVED'" "$TMP/out"
+[[ ! -s "$PUBLISH_TEST_GH_LOG" ]]
 
 # A release worktree detached at the main tip can publish a candidate.
 init_repo worktree

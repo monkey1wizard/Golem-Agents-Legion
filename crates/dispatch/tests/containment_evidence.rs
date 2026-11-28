@@ -6,8 +6,44 @@ use std::process::Command;
 use tempfile::TempDir;
 
 use dispatch::dispatch::{
-    spawn_executor, spawn_executor_with_context, AttemptContext, SpawnConfig, TerminalState,
+    run_contained_regression, spawn_executor, spawn_executor_with_context, AttemptContext,
+    RegressionProcessRequest, RegressionTerminationReason, SpawnConfig, TerminalState,
 };
+
+/// Timing-bounded cases compete for CPU with process-tree cases, so every test here runs one at a time.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[test]
+fn regression_reports_launch_exit_and_rejected_start() {
+    let _serial = serial();
+    let dir = TempDir::new().unwrap();
+    let stdout_path = dir.path().join("out");
+    let stdout = fs::File::create(&stdout_path).unwrap();
+    let stderr = fs::File::create(dir.path().join("err")).unwrap();
+    let args = vec!["test".to_string(), "--help".to_string()];
+    let request = RegressionProcessRequest::new(dir.path(), &args, &stdout, &stderr);
+    let mut calls = 0;
+    let result = run_contained_regression(&request, &mut |identity| {
+        calls += 1;
+        assert_ne!(identity.pid(), 0);
+        Ok(())
+    });
+    assert_eq!(calls, 1);
+    assert!(result.process().is_some());
+    assert_eq!(result.outcome().exit_code(), Some(Some(0)));
+    assert!(!fs::read(&stdout_path).unwrap().is_empty());
+
+    let result =
+        run_contained_regression(&request, &mut |_| Err(std::io::Error::other("rejected")));
+    assert!(result.process().is_some());
+    assert_eq!(
+        result.outcome().termination_reason(),
+        Some(RegressionTerminationReason::StartEvidenceRejected)
+    );
+}
 
 fn init_git_repo_with_commit(path: &Path) {
     let git = |args: &[&str]| {
@@ -33,6 +69,7 @@ fn init_git_repo_with_commit(path: &Path) {
 
 #[test]
 fn red_proof_cleanup_removes_only_registered_task_worktrees() {
+    let _serial = serial();
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -72,6 +109,7 @@ fn red_proof_cleanup_removes_only_registered_task_worktrees() {
 
 #[test]
 fn red_proof_cleanup_removes_deeply_nested_worktree() {
+    let _serial = serial();
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -104,6 +142,7 @@ fn red_proof_cleanup_removes_deeply_nested_worktree() {
 
 #[test]
 fn red_proof_cleanup_reports_locked_worktree_and_keeps_evidence() {
+    let _serial = serial();
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -140,6 +179,7 @@ fn red_proof_cleanup_reports_locked_worktree_and_keeps_evidence() {
 
 #[test]
 fn bound_test_dispatch_cleans_after_exit_timeout_and_reports_removal_failure() {
+    let _serial = serial();
     use dispatch::{cli::DispatchArgs, run::run_dispatch_with_context, stage::Phase};
     struct RestoreEnvironment {
         path: Option<std::ffi::OsString>,
@@ -255,11 +295,22 @@ fn bound_test_dispatch_cleans_after_exit_timeout_and_reports_removal_failure() {
             .or_else(|| receipt.strip_suffix('\n'))
             .unwrap_or(&receipt);
         assert_eq!(receipt, "receipt");
+        let expected_root = repo.canonicalize().unwrap();
+        #[cfg(windows)]
+        let expected_root = {
+            let text = expected_root.to_string_lossy().into_owned();
+            let plain = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{rest}")
+            } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+                rest.to_string()
+            } else {
+                text
+            };
+            std::path::PathBuf::from(plain)
+        };
         assert_eq!(
             std::path::Path::new(target.trim()),
-            repo.canonicalize()
-                .unwrap()
-                .join(".dev/pipeline/.cargo-target")
+            expected_root.join(".dev/pipeline/example-plan/cargo-target-base")
         );
         if scenario == "locked" {
             assert_ne!(outcome.exit_code, 0);
@@ -310,6 +361,7 @@ fn test_config(
 
 #[test]
 fn workdir_change_identifies_bound_test_probe_directory() {
+    let _serial = serial();
     for (phase, bound, raw) in [
         ("test", true, false),
         ("audit", true, false),
@@ -351,6 +403,7 @@ fn workdir_change_identifies_bound_test_probe_directory() {
 
 #[test]
 fn spawn_executor_unmeasurable_assigned_read_reaches_evidence() {
+    let _serial = serial();
     let tmp = TempDir::new().expect("failed to create temp dir");
     let main_repo = tmp.path().join("main");
     fs::create_dir_all(&main_repo).expect("failed to create main repo dir");
@@ -409,6 +462,7 @@ fn spawn_executor_unmeasurable_assigned_read_reaches_evidence() {
 
 #[test]
 fn spawn_executor_unmeasurable_sibling_snapshot_reaches_evidence() {
+    let _serial = serial();
     let tmp = TempDir::new().expect("failed to create temp dir");
     let main_repo = tmp.path().join("main");
     fs::create_dir_all(&main_repo).expect("failed to create main repo dir");
@@ -462,6 +516,7 @@ fn spawn_executor_unmeasurable_sibling_snapshot_reaches_evidence() {
 
 #[test]
 fn spawn_executor_sibling_diff_exceeding_line_cap_emits_truncation_marker() {
+    let _serial = serial();
     let tmp = TempDir::new().expect("failed to create temp dir");
     let main_repo = tmp.path().join("main");
     fs::create_dir_all(&main_repo).expect("failed to create main repo dir");
@@ -521,6 +576,7 @@ fn spawn_executor_sibling_diff_exceeding_line_cap_emits_truncation_marker() {
 
 #[test]
 fn spawn_executor_assigned_workdir_evidence_carries_diff_lines() {
+    let _serial = serial();
     let tmp = TempDir::new().expect("failed to create temp dir");
     let main_repo = tmp.path().join("main");
     fs::create_dir_all(&main_repo).expect("failed to create main repo dir");
@@ -584,5 +640,448 @@ fn spawn_executor_assigned_workdir_evidence_carries_diff_lines() {
         !result.stderr.contains("diff item")
             && result.stderr.contains("+?? created_by_executor.txt"),
         "assigned workdir evidence must carry diff lines not a count"
+    );
+}
+
+#[test]
+#[ignore = "subprocess fixture selected only by bounded regression cases"]
+fn bounded_regression_fixture() {
+    let Ok(mode) = std::env::var("GAL_BOUNDED_FIXTURE_MODE") else {
+        return;
+    };
+    let marker = std::env::var_os("GAL_BOUNDED_FIXTURE_MARKER").unwrap();
+    match mode.as_str() {
+        "sleep" => {
+            fs::write(&marker, std::process::id().to_string()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+        "descendant" => {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "bounded_regression_fixture", "--ignored"])
+                .env("GAL_BOUNDED_FIXTURE_MODE", "sleep")
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !Path::new(&marker).exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(Path::new(&marker).exists());
+            drop(child);
+        }
+        "environment" => fs::write(
+            &marker,
+            std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .unwrap(),
+        _ => panic!("unknown fixture mode"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "native supervisor fixture selected by evidence driver"]
+fn bounded_regression_native_supervisor() {
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+
+    let executable = std::path::PathBuf::from(std::env::var_os("GAL_NATIVE_PROGRAM").unwrap());
+    let expected_hash = std::env::var("GAL_NATIVE_PROGRAM_SHA256").unwrap();
+    let actual_hash = format!("{:x}", Sha256::digest(fs::read(&executable).unwrap()));
+    assert_eq!(actual_hash, expected_hash);
+    let case = std::env::var("GAL_NATIVE_CASE").unwrap();
+    assert!(case.contains("test_time_unix"));
+    let output_dir = std::path::PathBuf::from(std::env::var_os("GAL_NATIVE_OUTPUT_DIR").unwrap());
+    let stdout = fs::File::create(output_dir.join("stdout.out")).unwrap();
+    let stderr = fs::File::create(output_dir.join("stderr.out")).unwrap();
+    let args = vec!["--exact".to_owned(), case.clone(), "--nocapture".to_owned()];
+    let environment: Vec<_> = std::env::vars_os().collect();
+    let started = Instant::now();
+    let request = RegressionProcessRequest::new(&output_dir, &args, &stdout, &stderr)
+        .with_program(&executable, &actual_hash)
+        .with_environment(&environment)
+        .with_deadlines(
+            started,
+            started + Duration::from_secs(290),
+            started + Duration::from_secs(295),
+        );
+    let result = run_contained_regression(&request, &mut |identity| {
+        println!("native_start_identity={identity:?}");
+        Ok(())
+    });
+    println!("native_program={}\nnative_program_sha256={actual_hash}\nnative_case={case}\nnative_result={result:?}", executable.display());
+    assert_eq!(result.outcome().exit_code(), Some(Some(0)), "{result:?}");
+}
+
+#[cfg(any(windows, unix))]
+fn bounded_regression_case(
+    mode: &str,
+    stop_ms: u64,
+    cleanup_ms: u64,
+    cancel: bool,
+    delay_ms: u64,
+) -> (
+    dispatch::dispatch::RegressionProcessResult,
+    TempDir,
+    Option<std::time::Duration>,
+) {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let dir = TempDir::new().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let digest = format!("{:x}", Sha256::digest(fs::read(&executable).unwrap()));
+    let stdout = fs::File::create(dir.path().join("stdout.out")).unwrap();
+    let stderr = fs::File::create(dir.path().join("stderr.out")).unwrap();
+    let args = vec![
+        "--exact".into(),
+        "bounded_regression_fixture".into(),
+        "--ignored".into(),
+    ];
+    let mut environment: Vec<_> = std::env::vars_os().collect();
+    environment.retain(|(key, _)| {
+        key != "GAL_BOUNDED_FIXTURE_MODE" && key != "GAL_BOUNDED_FIXTURE_MARKER"
+    });
+    environment.push(("GAL_BOUNDED_FIXTURE_MODE".into(), mode.into()));
+    environment.push((
+        "GAL_BOUNDED_FIXTURE_MARKER".into(),
+        dir.path().join("marker").into_os_string(),
+    ));
+    // Start the clock after fixture setup so a slow executable hash cannot consume the deadline.
+    let started = Instant::now();
+    let cancelled = AtomicBool::new(false);
+    let request = RegressionProcessRequest::new(dir.path(), &args, &stdout, &stderr)
+        .with_program(&executable, &digest)
+        .with_environment(&environment)
+        .with_deadlines(
+            started,
+            started + Duration::from_millis(stop_ms),
+            started + Duration::from_millis(cleanup_ms),
+        )
+        .with_cancellation(&cancelled);
+    let signaled = std::cell::Cell::new(None);
+    let result = run_contained_regression(&request, &mut |_| {
+        cancelled.store(cancel, Ordering::Release);
+        if cancel {
+            signaled.set(Some(Instant::now()));
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        Ok(())
+    });
+    // Time from the cancellation signal to the confirmed result.
+    let after_cancel = signaled.get().map(|at: Instant| at.elapsed());
+    (result, dir, after_cancel)
+}
+
+#[test]
+#[cfg(windows)]
+fn bounded_regression_deadline_and_cancellation_confirm_cleanup() {
+    let _serial = serial();
+    // Deadline case: stop 300 ms after the budget starts, cleanup by 2000 ms.
+    const STOP_MS: u64 = 300;
+    const CLEANUP_MS: u64 = 2000;
+    for cancel in [false, true] {
+        // The budget starts before launch, but the cancellation signal can only
+        // be raised after launch. Under load, launch alone can pass 300 ms and
+        // the deadline then wins the race. The cancelled run therefore keeps its
+        // stop deadline out of reach and is held to the same 1700 ms cleanup
+        // window, counted from the cancellation signal itself.
+        let (stop_ms, cleanup_ms) = if cancel {
+            (10_000, 12_000)
+        } else {
+            (STOP_MS, CLEANUP_MS)
+        };
+        let (result, _, after_cancel) =
+            bounded_regression_case("sleep", stop_ms, cleanup_ms, cancel, 0);
+        assert_eq!(
+            result.outcome().termination_reason(),
+            Some(if cancel {
+                RegressionTerminationReason::Cancelled
+            } else {
+                RegressionTerminationReason::Deadline
+            })
+        );
+        assert!(result.process().is_some());
+        assert!(result.duration_ms() <= cleanup_ms, "{result:?}");
+        if cancel {
+            let after_cancel = after_cancel.expect("cancellation was signaled");
+            assert!(
+                after_cancel <= std::time::Duration::from_millis(CLEANUP_MS - STOP_MS),
+                "cancelled run took {after_cancel:?} after the signal: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn bounded_regression_normal_exit_confirms_descendants_and_environment() {
+    let _serial = serial();
+    for mode in ["descendant", "environment"] {
+        let (result, dir, _) = bounded_regression_case(mode, 4000, 5000, false, 0);
+        assert_eq!(result.outcome().exit_code(), Some(Some(0)), "{result:?}");
+        assert!(result.duration_ms() <= 5000);
+        assert!(dir.path().join("marker").is_file());
+        if mode == "environment" {
+            assert_eq!(
+                Path::new(&fs::read_to_string(dir.path().join("marker")).unwrap())
+                    .canonicalize()
+                    .unwrap(),
+                dir.path().canonicalize().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn bounded_regression_setup_and_late_cleanup_cannot_pass() {
+    let _serial = serial();
+    let (result, _, _) = bounded_regression_case("sleep", 0, 500, false, 0);
+    assert!(result.process().is_none());
+    assert_eq!(
+        result.outcome().termination_reason(),
+        Some(RegressionTerminationReason::Deadline)
+    );
+    let (result, _, _) = bounded_regression_case("sleep", 1000, 1200, false, 1250);
+    assert_eq!(
+        result.outcome().failure_stage(),
+        Some(dispatch::dispatch::RegressionFailureStage::Cleanup)
+    );
+    assert!(result.outcome().exit_code().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn bounded_regression_stops_while_start_evidence_is_blocked() {
+    let _serial = serial();
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    let dir = TempDir::new().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let digest = format!("{:x}", Sha256::digest(fs::read(&exe).unwrap()));
+    let out = fs::File::create(dir.path().join("out")).unwrap();
+    let err = fs::File::create(dir.path().join("err")).unwrap();
+    let args = vec![
+        "--exact".into(),
+        "bounded_regression_fixture".into(),
+        "--ignored".into(),
+    ];
+    let mut env: Vec<_> = std::env::vars_os()
+        .filter(|(key, _)| key != "GAL_BOUNDED_FIXTURE_MODE" && key != "GAL_BOUNDED_FIXTURE_MARKER")
+        .collect();
+    env.push(("GAL_BOUNDED_FIXTURE_MODE".into(), "sleep".into()));
+    env.push((
+        "GAL_BOUNDED_FIXTURE_MARKER".into(),
+        dir.path().join("marker").into_os_string(),
+    ));
+    let start = Instant::now();
+    let request = RegressionProcessRequest::new(dir.path(), &args, &out, &err)
+        .with_program(&exe, &digest)
+        .with_environment(&env)
+        .with_deadlines(
+            start,
+            start + Duration::from_millis(1500),
+            start + Duration::from_secs(4),
+        );
+    let mut observed_stop_during_callback = false;
+    let result = run_contained_regression(&request, &mut |identity| {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, identity.pid()) };
+        assert!(!handle.is_null());
+        std::thread::sleep(Duration::from_millis(2000));
+        let mut code = 259;
+        let observed = unsafe { GetExitCodeProcess(handle, &mut code) };
+        unsafe { CloseHandle(handle) };
+        observed_stop_during_callback = observed != 0 && code != 259;
+        assert_ne!(observed, 0);
+        assert_ne!(
+            code, 259,
+            "cutoff must terminate during the blocked callback"
+        );
+        Ok(())
+    });
+    assert_eq!(
+        result.outcome().termination_reason(),
+        Some(RegressionTerminationReason::Deadline)
+    );
+    assert!(
+        observed_stop_during_callback,
+        "callback must actually observe the stopped process"
+    );
+    assert!(result.duration_ms() <= 4000);
+}
+
+#[cfg(windows)]
+#[test]
+fn bounded_regression_rejects_identity_scripts_and_invalid_budgets() {
+    let _serial = serial();
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+    let dir = TempDir::new().unwrap();
+    let out = fs::File::create(dir.path().join("out")).unwrap();
+    let err = fs::File::create(dir.path().join("err")).unwrap();
+    let args = Vec::new();
+    let env: Vec<_> = std::env::vars_os().collect();
+    let executable = std::env::current_exe().unwrap();
+    let script = dir.path().join("check.CMD");
+    fs::write(&script, "@echo launched>marker").unwrap();
+    for (path, digest, budget) in [
+        (executable.clone(), "0".repeat(64), 2),
+        (
+            script.clone(),
+            format!("{:x}", Sha256::digest(fs::read(&script).unwrap())),
+            2,
+        ),
+        (
+            executable.clone(),
+            format!("{:x}", Sha256::digest(fs::read(&executable).unwrap())),
+            301,
+        ),
+    ] {
+        let start = Instant::now();
+        let request = RegressionProcessRequest::new(dir.path(), &args, &out, &err)
+            .with_program(&path, &digest)
+            .with_environment(&env)
+            .with_deadlines(
+                start,
+                start + Duration::from_secs(1),
+                start + Duration::from_secs(budget),
+            );
+        let result =
+            run_contained_regression(&request, &mut |_| panic!("invalid request launched"));
+        assert!(result.outcome().is_not_started(), "{result:?}");
+        assert!(result.process().is_none());
+    }
+    assert!(!dir.path().join("marker").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_time_unix_requires_authorization() {
+    let _serial = serial();
+    use std::time::{Duration, Instant};
+    let dir = TempDir::new().unwrap();
+    let out = fs::File::create(dir.path().join("out")).unwrap();
+    let err = fs::File::create(dir.path().join("err")).unwrap();
+    let args = vec!["test".into(), "--help".into()];
+    let start = Instant::now();
+    let request = RegressionProcessRequest::new(dir.path(), &args, &out, &err).with_deadlines(
+        start,
+        start + Duration::from_secs(1),
+        start + Duration::from_secs(2),
+    );
+    let result =
+        run_contained_regression(&request, &mut |_| panic!("unauthorized request launched"));
+    assert!(result.outcome().is_not_started());
+    assert!(result.process().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_time_unix_normal_exit_and_deadline() {
+    let (result, dir, _) = bounded_regression_case("descendant", 4000, 6000, false, 0);
+    assert!(dir.path().join("marker").is_file());
+    assert_eq!(result.outcome().exit_code(), Some(Some(0)), "{result:?}");
+    let grandchild: libc::pid_t = fs::read_to_string(dir.path().join("marker"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(grandchild, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    println!("grandchild_pid={grandchild} liveness=absent");
+    let mut unrelated = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "bounded_regression_fixture", "--ignored"])
+        .env("GAL_BOUNDED_FIXTURE_MODE", "sleep")
+        .env("GAL_BOUNDED_FIXTURE_MARKER", dir.path().join("unrelated"))
+        .spawn()
+        .unwrap();
+    let (result, _, _) = bounded_regression_case("sleep", 500, 3000, false, 0);
+    assert_eq!(
+        result.outcome().termination_reason(),
+        Some(RegressionTerminationReason::Deadline),
+        "{result:?}"
+    );
+    assert!(unrelated.try_wait().unwrap().is_none());
+    unrelated.kill().unwrap();
+    unrelated.wait().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_time_unix_cancellation_stops_during_callback() {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let dir = TempDir::new().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let digest = format!("{:x}", Sha256::digest(fs::read(&exe).unwrap()));
+    let out = fs::File::create(dir.path().join("out")).unwrap();
+    let err = fs::File::create(dir.path().join("err")).unwrap();
+    let args = vec![
+        "--exact".into(),
+        "bounded_regression_fixture".into(),
+        "--ignored".into(),
+    ];
+    let mut env: Vec<_> = std::env::vars_os()
+        .filter(|(k, _)| k != "GAL_BOUNDED_FIXTURE_MODE" && k != "GAL_BOUNDED_FIXTURE_MARKER")
+        .collect();
+    env.push(("GAL_BOUNDED_FIXTURE_MODE".into(), "sleep".into()));
+    env.push((
+        "GAL_BOUNDED_FIXTURE_MARKER".into(),
+        dir.path().join("marker").into_os_string(),
+    ));
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    let request = RegressionProcessRequest::new(dir.path(), &args, &out, &err)
+        .with_program(&exe, &digest)
+        .with_environment(&env)
+        .with_deadlines(
+            start,
+            start + Duration::from_secs(4),
+            start + Duration::from_secs(6),
+        )
+        .with_cancellation(&cancel);
+    let mut stopped = false;
+    let result = run_contained_regression(&request, &mut |identity| {
+        let until = Instant::now() + Duration::from_secs(2);
+        while !dir.path().join("marker").exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dir.path().join("marker").exists());
+        cancel.store(true, Ordering::Release);
+        while Instant::now() < until {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    identity.pid(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            assert_eq!(rc, 0);
+            if unsafe { info.si_pid() } != 0 {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stopped);
+        Ok(())
+    });
+    assert!(stopped);
+    assert_eq!(
+        result.outcome().termination_reason(),
+        Some(RegressionTerminationReason::Cancelled),
+        "{result:?}"
     );
 }

@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
+mod common;
+
 fn tid(n: u32) -> String {
     format!("T-{n:02}")
 }
@@ -155,6 +158,8 @@ fn setup_git_repo(slug: &str, task: &str) -> (TempDir, PathBuf, String) {
         .output()
         .unwrap();
 
+    common::evidence_fixture_package(&repo);
+
     let empty_commit = Command::new("git")
         .current_dir(&repo)
         .args(["commit", "--allow-empty", "-q", "-m", "init"])
@@ -172,7 +177,8 @@ fn setup_git_repo(slug: &str, task: &str) -> (TempDir, PathBuf, String) {
     .trim()
     .to_string();
 
-    let tasks_body = format!("- [x] {task} — task completed *({head})*\n");
+    let tasks_body =
+        format!("- [x] {task} — task completed *({head})*\n  - **Files**: `product.txt`\n");
     let text = format!(
         "# Plan Prompt: {slug}\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n{tasks_body}\n"
     );
@@ -277,10 +283,11 @@ fn format_log(headers: &[(&str, String)]) -> String {
 fn valid_v2_evidence_repeated_validation_preserves_verdict_and_receipt() {
     let task = tid(4);
     let (temp, prompt, head) = setup_git_repo("valid-v2", &task);
-    let prompt_text = fs::read_to_string(&prompt).unwrap();
 
     let log_dir = temp.path().join(".dev/pipeline/valid-v2").join(&task);
     fs::create_dir_all(&log_dir).unwrap();
+    converge_fixture_engine_record(&log_dir, &prompt);
+    let prompt_text = fs::read_to_string(&prompt).unwrap();
 
     for (phase, attempt_id) in [
         ("implement", "0000000001-000000001-000001"),
@@ -333,7 +340,7 @@ fn evidence_only_v2_implement_no_writeback_is_accepted() {
     let task = tid(40);
     let (temp, prompt, head) = setup_git_repo("evidence-only", &task);
     let text = format!(
-        "# Plan Prompt: evidence-only\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — evidence-only validation *({head})*\n  - Targets: `.dev/pipeline/evidence-only/acceptance.receipt.md`\n  - Evidence: Evidence-only task has no product writeback.\n"
+        "# Plan Prompt: evidence-only\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — evidence-only validation *({head})*\n  - Targets: `.dev/pipeline/evidence-only/acceptance.receipt.md`\n  - **Files**: `.dev/pipeline/evidence-only/acceptance.receipt.md`\n  - Evidence: Evidence-only task has no product writeback.\n"
     );
     fs::write(&prompt, &text).unwrap();
     fs::write(prompt.parent().unwrap().join("evidence-only.md"), &text).unwrap();
@@ -366,7 +373,7 @@ fn ordinary_v2_implement_no_writeback_remains_fail_closed() {
     let task = tid(41);
     let (temp, prompt, head) = setup_git_repo("ordinary-no-writeback", &task);
     let text = format!(
-        "# Plan Prompt: ordinary-no-writeback\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — ordinary implementation *({head})*\n  - Targets: `crates/cli/src/example.rs`\n"
+        "# Plan Prompt: ordinary-no-writeback\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — ordinary implementation *({head})*\n  - Targets: `crates/cli/src/example.rs`\n  - **Files**: `crates/cli/src/example.rs`\n"
     );
     fs::write(&prompt, &text).unwrap();
     fs::write(
@@ -412,7 +419,7 @@ fn evidence_only_targets_ignore_unrelated_backticked_command_paths() {
     let task = tid(44);
     let (temp, prompt, head) = setup_git_repo("evidence-only-target-field", &task);
     let text = format!(
-        "# Plan Prompt: evidence-only-target-field\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — validate evidence with `crates/not-a-target.rs` and `cargo test --manifest-path crates/not-a-target/Cargo.toml` *({head})*\n  - Targets: `.dev/pipeline/evidence-only-target-field/acceptance.receipt.md`\n  - Evidence: This task has no product writeback. The command path `crates/also-not-a-target.rs` is unrelated to writeback.\n"
+        "# Plan Prompt: evidence-only-target-field\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — validate evidence with `crates/not-a-target.rs` and `cargo test --manifest-path crates/not-a-target/Cargo.toml` *({head})*\n  - Targets: `.dev/pipeline/evidence-only-target-field/acceptance.receipt.md`\n  - Evidence: This task has no product writeback. The command path `crates/also-not-a-target.rs` is unrelated to writeback.\n  - **Files**: `crates/not-a-target.rs`, `cargo test --manifest-path crates/not-a-target/Cargo.toml`, `.dev/pipeline/evidence-only-target-field/acceptance.receipt.md`, `crates/also-not-a-target.rs`\n"
     );
     fs::write(&prompt, &text).unwrap();
     fs::write(
@@ -455,7 +462,7 @@ fn evidence_only_v1_implement_no_writeback_requires_current_session_and_receipt(
     let task = tid(42);
     let (temp, prompt, head) = setup_git_repo("evidence-only-v1", &task);
     let text = format!(
-        "# Plan Prompt: evidence-only-v1\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — evidence-only validation *({head})*\n  - Targets: `.dev/pipeline/evidence-only-v1/acceptance.receipt.md`\n  - Evidence: This task has no product writeback.\n"
+        "# Plan Prompt: evidence-only-v1\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — evidence-only validation *({head})*\n  - Targets: `.dev/pipeline/evidence-only-v1/acceptance.receipt.md`\n  - **Files**: `.dev/pipeline/evidence-only-v1/acceptance.receipt.md`\n  - Evidence: This task has no product writeback.\n"
     );
     fs::write(&prompt, &text).unwrap();
     fs::write(prompt.parent().unwrap().join("evidence-only-v1.md"), &text).unwrap();
@@ -497,7 +504,7 @@ fn evidence_only_v1_implement_no_writeback_rejects_missing_session_or_receipt() 
     let task = tid(43);
     let (temp, prompt, head) = setup_git_repo("evidence-only-v1-reject", &task);
     let text = format!(
-        "# Plan Prompt: evidence-only-v1-reject\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — evidence-only validation *({head})*\n  - Targets: `.dev/pipeline/evidence-only-v1-reject/acceptance.receipt.md`\n  - Evidence: This task has no product writeback.\n"
+        "# Plan Prompt: evidence-only-v1-reject\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — evidence-only validation *({head})*\n  - Targets: `.dev/pipeline/evidence-only-v1-reject/acceptance.receipt.md`\n  - **Files**: `.dev/pipeline/evidence-only-v1-reject/acceptance.receipt.md`\n  - Evidence: This task has no product writeback.\n"
     );
     fs::write(&prompt, &text).unwrap();
     fs::write(
@@ -823,7 +830,7 @@ fn implement_evidence_survives_final_commit_and_rejects_each_stale_binding() {
     let task = tid(9);
     let (temp, prompt, base_head) = setup_git_repo("implement-lifecycle", &task);
     let text = format!(
-        "# Plan Prompt: implement-lifecycle\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — evidence-only lifecycle *({base_head})*\n  - Targets: `.dev/pipeline/implement-lifecycle/{task}/acceptance.receipt.md`\n  - Evidence: This task has no product writeback.\n"
+        "# Plan Prompt: implement-lifecycle\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — evidence-only lifecycle *({base_head})*\n  - Targets: `.dev/pipeline/implement-lifecycle/{task}/acceptance.receipt.md`\n  - **Files**: `.dev/pipeline/implement-lifecycle/{task}/acceptance.receipt.md`\n  - Evidence: This task has no product writeback.\n"
     );
     fs::write(&prompt, &text).unwrap();
     fs::write(
@@ -932,6 +939,7 @@ fn v1_completed_and_accepted_no_writeback_retain_verdicts() {
 
     let log_dir = temp.path().join(".dev/pipeline/v1-verdicts").join(&task);
     fs::create_dir_all(&log_dir).unwrap();
+    converge_fixture_engine_record(&log_dir, &prompt);
 
     // V1 attempt with completed state (no v2 headers required)
     let v1_log = format!(
@@ -1011,6 +1019,177 @@ fn workdir_changed_test_attempt_fails_closed_instead_of_recovering() {
     assert!(test_line.contains("workdir-changed"), "{receipt}");
     assert!(
         !test_line.contains("recovered-in-conversation"),
+        "{receipt}"
+    );
+}
+
+fn converge_fixture_engine_record(task_dir: &Path, prompt: &Path) {
+    common::evidence_fixture_engine_pointer(task_dir, prompt);
+}
+
+#[test]
+fn evidence_fixture_helper_record_serves_the_task_query() {
+    let task = tid(8);
+    let (temp, prompt, head) = setup_git_repo("evidence-fixture", &task);
+    let log_dir = temp
+        .path()
+        .join(".dev/pipeline/evidence-fixture")
+        .join(&task);
+    converge_fixture_engine_record(&log_dir, &prompt);
+
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let pointer = read(&log_dir.join("test-run.current.json"));
+    let record = read(Path::new(pointer["run"].as_str().unwrap()));
+    let evidence_units = record["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|unit| {
+            !unit["unit_id"].as_str().unwrap().starts_with("list-")
+                && unit["evidence"]["identity"].is_string()
+        })
+        .count();
+    assert!(evidence_units >= 1, "{record}");
+
+    let output = run_gal(
+        temp.path(),
+        &[
+            "test-run",
+            "--prompt",
+            ".dev/plans/evidence-fixture.prompt.md",
+            "--mode",
+            "task",
+            "--task",
+            &task,
+            "--evidence-only",
+            "--head",
+            &head,
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// An `agy` stand-in that changes the declared product file and writes the
+/// implement receipt.
+fn write_implement_executor(bin: &Path, slug: &str, task: &str) {
+    let result =
+        "{\"conversation_id\":\"176f1141-b606-47aa-a47b-76f2a6147623\",\"status\":\"SUCCESS\"}";
+    let receipt = format!(".dev/pipeline/{slug}/{task}/{task}-implement.receipt.md");
+    let (name, script) = if cfg!(windows) {
+        let receipt = receipt.replace('/', "\\");
+        (
+            "agy.cmd",
+            format!(
+                "@echo off\r\necho changed>product.txt\r\necho done>{receipt}\r\necho {result}\r\n"
+            ),
+        )
+    } else {
+        (
+            "agy",
+            format!(
+                "#!/bin/sh\necho changed > product.txt\necho done > {receipt}\necho '{result}'\n"
+            ),
+        )
+    };
+    let path = bin.join(name);
+    fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn files_under(root: &Path) -> Vec<PathBuf> {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files_under(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn canonical_execution_converge_rebuilds_the_dispatched_spec_without_narrative_paths() {
+    let task = tid(1);
+    let slug = "canonical-converge";
+    let (temp, prompt, head) = setup_git_repo(slug, &task);
+    let repo = temp.path();
+    let text = format!(
+        "# Plan Prompt: {slug}\n\n## Status\n\nCurrent Task: —\n\nTest Retry Count: 0\n\n## Tasks\n\n- [x] {task} — real dispatch *({head})*\n  - **Files**: `product.txt`\n  - **Change**: Mentions `crates/narrative.rs`.\n"
+    );
+    fs::write(&prompt, &text).unwrap();
+    fs::write(prompt.with_file_name(format!("{slug}.md")), &text).unwrap();
+    let contract = repo.join("plugins/gal-core/agents/golem-implementer.agent.md");
+    fs::create_dir_all(contract.parent().unwrap()).unwrap();
+    fs::write(contract, "---\nname: golem-implementer\n---\n").unwrap();
+    // The dispatch writes its own implement receipt.
+    let task_dir = repo.join(".dev/pipeline").join(slug).join(&task);
+    fs::remove_file(task_dir.join(format!("{task}-implement.receipt.md"))).unwrap();
+
+    let home = TempDir::new().unwrap();
+    let config = home.path().join(".gal/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.json"),
+        r#"{"executorRouting":{"executors":{"agy":"fixture-model"},"pipeline":{"CODER":{"executor":"agy"}}}}"#,
+    )
+    .unwrap();
+    let bin = TempDir::new().unwrap();
+    write_implement_executor(bin.path(), slug, &task);
+    let path = std::env::join_paths(std::iter::once(bin.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+
+    let dispatched = Command::new(env!("CARGO_BIN_EXE_gal"))
+        .current_dir(repo)
+        .args([
+            "pipeline",
+            &format!(".dev/plans/{slug}.prompt.md"),
+            "--task",
+            &task,
+            "--phase",
+            "implement",
+        ])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("PATH", path)
+        .env("GEMINI_API_KEY", "fixture-key")
+        .output()
+        .unwrap();
+    assert!(
+        dispatched.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&dispatched.stdout),
+        String::from_utf8_lossy(&dispatched.stderr)
+    );
+
+    let specs: Vec<String> = files_under(&repo.join(".dev"))
+        .into_iter()
+        .filter(|path| path.parent() != prompt.parent())
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .filter(|text| text.contains("real dispatch") && text.contains("product.txt"))
+        .collect();
+    assert!(!specs.is_empty(), "the dispatched spec must be on disk");
+    for spec in &specs {
+        // The task goal quotes the Change line, but the allowlist must not.
+        assert!(!spec.contains("- `crates/narrative.rs`"), "{spec}");
+    }
+
+    // The rebuilt spec must reproduce the digest the dispatch recorded.
+    let receipt = converge_check(repo, &prompt, &task);
+    let implement = extract_receipt_line(&receipt, "phase-implement").unwrap();
+    assert!(
+        implement.contains("| pass |") && implement.contains("dispatch-offload"),
         "{receipt}"
     );
 }

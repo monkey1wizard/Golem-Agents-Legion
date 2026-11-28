@@ -1,8 +1,8 @@
 ---
 source: docs/setup.md
 lang: zh-Hant
-source_commit: f859e30e8dab21bc6e8d76f1551939039ef33dae
-translated_at: 2026-10-21
+source_commit: faab8b9228ad4307537845ffb2c8d1cb4a4fd87f
+translated_at: 2026-11-15
 type: Guide
 title: 安裝與初始化
 description: 安裝 gal 二進位檔、向各執行環境註冊外掛，並初始化與維護儲存庫轉接器。
@@ -487,6 +487,43 @@ GAL 不會使用 shell 執行這些指令。它會依空白切分每個指令，
 - `--json` 會印出機器可讀的輸出，`--strict` 則會在任何一列未通過時以結束碼 `1` 結束。請在 CI 中同時使用兩者。
 
 路由與模型設定請參閱 [configuration.zh-Hant.md](./configuration.zh-Hant.md#執行器路由-executorrouting)。執行工作流程請參閱 [workflows.zh-Hant.md](./workflows.zh-Hant.md#管道任務迴圈與角色)。
+
+### 停用 Antigravity CLI 背景更新器
+
+主機擁有者負責管理 Antigravity CLI 安裝與其更新行為。若要在啟動時停用其背景更新器，請在啟動 `agy` 的環境中將 `AGY_CLI_DISABLE_AUTO_UPDATE` 設為精確值 `true`。請為每條啟動路徑設定並驗證環境，包含直接啟動、GAL 本機派送，以及遠端執行（若有使用）。
+
+在 Windows 上，於 PowerShell 為目前使用者設定環境變數：
+
+```powershell
+[Environment]::SetEnvironmentVariable("AGY_CLI_DISABLE_AUTO_UPDATE", "true", "User")
+```
+
+環境變更會套用到新建立的程序。啟動 `agy` 前，請先開啟新的 PowerShell 程序並檢查繼承值：
+
+```powershell
+$env:AGY_CLI_DISABLE_AUTO_UPDATE
+```
+
+輸出必須精確為 `true`。若您在修改使用者環境時已有啟動程式正在執行，請重新啟動該啟動程式。若值為空白或不同，請先停止並修正該啟動路徑的環境再繼續。
+
+在 POSIX 系統上，請將 export 寫入實際啟動程式會載入的啟動設定檔，然後啟動新程序：
+
+```sh
+export AGY_CLI_DISABLE_AUTO_UPDATE=true
+printenv AGY_CLI_DISABLE_AUTO_UPDATE
+```
+
+輸出必須精確為 `true`。非互動式 shell 可能不會載入互動式啟動檔，因此請透過實際用來啟動 `agy` 的服務、啟動程式或 shell 啟動路徑設定環境。若值為空白或不同，請先停止並修正該啟動環境再繼續。
+
+針對非互動式 SSH 執行，請使用實際派送帳號檢查遠端環境：
+
+```sh
+ssh -o BatchMode=yes <target> 'printenv AGY_CLI_DISABLE_AUTO_UPDATE'
+```
+
+該指令必須回傳精確值 `true`。若未回傳 `true`，請更新遠端啟動程式使用的環境並重複檢查後再派送 `agy`。接著從每個已驗證的環境執行正常的 `agy` 工作負載。上述檢查僅驗證環境傳遞。關於 SSH 設定與執行器 smoke 測試，請參閱前述選項。若需處理更新器鎖定與失敗問題，請參閱 [Google CLI 疑難排解指南](https://antigravity.google/docs/cli/troubleshooting#resolve-self-updater-locks-and-failures)。
+
+請為每次啟動個別確認更新器行為。在 Windows 上，請檢查 `~/.gemini/antigravity-cli/log/` 中是否出現對應啟動時間與程序的停用事件。若已安裝的版本未寫出該事件，請在更新檢查間隔到期且無更新鎖定時追蹤是否出現 `--bg-updater` 程序。出現子更新程序即代表檢查失敗。驗證 Windows 閃窗問題時，請同時記錄更新程序與視窗行為。若兩個證據路徑皆無法取得，請分開記錄已驗證的環境值，並將更新器行為維持為未驗證。
 
 ## 執行環境叫用語法與快取
 

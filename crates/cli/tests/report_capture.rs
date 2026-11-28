@@ -160,6 +160,12 @@ impl Fixture {
         prompt.into()
     }
 
+    fn write_roster(&self, roster: &str) {
+        let conventions = self.repo.path().join("plugins/gal-core/conventions");
+        fs::create_dir_all(&conventions).unwrap();
+        fs::write(conventions.join("governance-report.md"), roster).unwrap();
+    }
+
     fn evidence(&self) -> Vec<EvidenceRecord> {
         let store = self.store();
         let mut records = Vec::new();
@@ -224,6 +230,8 @@ impl Fixture {
 fn preflight_reuses_run_and_operation_after_refusal_overwrites_receipt() {
     let fixture = Fixture::new();
     let prompt = fixture.pipeline_prompt();
+    let roster_version = "fixture-roster.v1";
+    fixture.write_roster(&format!("Roster-Version: {roster_version}\n"));
     let first = fixture.call(&["pipeline-preflight", &prompt]);
     check(&first);
     let operation = field(&first, "operation_id");
@@ -238,11 +246,11 @@ fn preflight_reuses_run_and_operation_after_refusal_overwrites_receipt() {
         .unwrap()
         .to_owned();
     let existing = fixture.store().read(&run, "run").unwrap();
+    assert_eq!(existing.content["design_roster_version"], roster_version);
     assert_eq!(
-        existing.content["design_roster_version"],
-        serde_json::Value::Null
+        existing.content.get("design_roster_reason"),
+        Some(&serde_json::Value::Null)
     );
-    assert_eq!(existing.content["design_roster_reason"], "roster-absent");
     let mut cost = existing.clone();
     cost.event_id = "existing-attempt-cost".into();
     cost.source_kind = "attempt".into();
@@ -391,21 +399,28 @@ fn fresh_guarded_refusal_leaves_no_pipeline_or_operation_records() {
             .unwrap();
         assert!(!refusal.status.success());
         assert!(String::from_utf8_lossy(&refusal.stderr).contains("host-continuation-not-ready"));
-        assert_eq!(
-            fixture.repo.path().join(".dev/pipeline").exists(),
-            existing_scope.is_some()
-        );
-        assert_eq!(
-            fixture.repo.path().join(".dev/pipeline/capture").exists(),
-            existing_scope == Some("capture")
-        );
+        // The plan-wide custody lock is the only file a refused entry may leave.
+        let mut pending = vec![fixture.repo.path().join(".dev/pipeline")];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    assert_eq!(path.file_name().unwrap(), ".operation-custody", "{path:?}");
+                }
+            }
+        }
         assert!(!fixture.repo.path().join(".git/gal/evidence/v1").exists());
         assert_eq!(fs::read_dir(plugin.path()).unwrap().count(), 0);
     }
 }
 
 #[test]
-fn driver_early_refusal_retains_run_and_terminates_its_operation() {
+fn pipeline_terminal_observation_early_refusal() {
     let fixture = Fixture::new();
     let prompt = fixture.pipeline_prompt();
     let preflight = fixture.call(&["pipeline-preflight", &prompt]);
@@ -418,7 +433,12 @@ fn driver_early_refusal_retains_run_and_terminates_its_operation() {
         .output()
         .unwrap();
     assert!(!refusal.status.success());
-    assert_eq!(field(&refusal, "terminal_operation_id"), operation);
+    assert!(!String::from_utf8_lossy(&refusal.stdout).contains("terminal_operation_id:"));
+    let entry = format!("entry-{}", operation.strip_prefix("op-").unwrap());
+    assert!(fixture
+        .store()
+        .read(&entry, &format!("{operation}-end"))
+        .is_err());
     let records = fixture.evidence();
     let transition = records
         .iter()
@@ -486,7 +506,7 @@ fn host_hook_refusal_records_transition_without_changing_output() {
 }
 
 #[test]
-fn guarded_entry_records_allowed_transition_and_matching_terminal_operation() {
+fn pipeline_terminal_observation_guarded_transition() {
     let fixture = Fixture::new();
     let prompt = fixture.pipeline_prompt();
     for args in [
@@ -527,7 +547,7 @@ fn guarded_entry_records_allowed_transition_and_matching_terminal_operation() {
         .unwrap();
     check(&output);
     let operation = field(&output, "operation_id");
-    assert_eq!(field(&output, "terminal_operation_id"), operation);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("terminal_operation_id:"));
     let records = fixture.evidence();
     let transition = records
         .iter()
@@ -546,14 +566,9 @@ fn guarded_entry_records_allowed_transition_and_matching_terminal_operation() {
     );
     assert_eq!(transition.content["run_association"], "bound");
     let entry = format!("entry-{}", operation.strip_prefix("op-").unwrap());
-    assert_eq!(
-        fixture
-            .store()
-            .read(&entry, &format!("{operation}-end"))
-            .unwrap()
-            .content["status"],
-        "stopped"
-    );
+    // The entry checkpoint is not a termination.
+    let end_id = format!("{operation}-end");
+    assert!(fixture.store().read(&entry, &end_id).is_err());
     let status = fixture.call(&["pipeline", "--require-codex-stop-v1", &prompt, "--status"]);
     check(&status);
     assert!(!String::from_utf8_lossy(&status.stdout).contains("terminal_operation_id:"));
@@ -573,6 +588,21 @@ fn guarded_entry_records_allowed_transition_and_matching_terminal_operation() {
     assert_eq!(
         refused.content["invariants"]["inv-allowed-edge"]["status"],
         "fail"
+    );
+    assert!(fixture.store().read(&entry, &end_id).is_err());
+
+    // A true termination ends the same operation.
+    let coordinator = scope.join("coordinator.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&coordinator).unwrap()).unwrap();
+    state["next_action"] =
+        serde_json::to_value(pipeline::coordinator::NextAction::Complete).unwrap();
+    fs::write(&coordinator, state.to_string()).unwrap();
+    let ended = fixture.call(&["pipeline", "--require-codex-stop-v1", &prompt]);
+    assert_eq!(field(&ended, "terminal_operation_id"), operation);
+    assert_eq!(
+        fixture.store().read(&entry, &end_id).unwrap().content["status"],
+        "completed"
     );
 }
 
@@ -643,9 +673,7 @@ fn pipeline_run_roster_records_version_and_malformed_reason() {
     ] {
         let fixture = Fixture::new();
         let prompt = fixture.pipeline_prompt();
-        let conventions = fixture.repo.path().join("plugins/gal-core/conventions");
-        fs::create_dir_all(&conventions).unwrap();
-        fs::write(conventions.join("governance-report.md"), roster).unwrap();
+        fixture.write_roster(roster);
         check(&fixture.call(&["pipeline-preflight", &prompt]));
         let records = fixture.evidence();
         let run = records
@@ -1619,4 +1647,377 @@ fn missing_owner_birth_and_skill_operation_remain_unfinished() {
     assert!(store
         .read(&skill_run, &format!("{skill_op}-interrupted"))
         .is_err());
+}
+
+/// A repository with one plan and a bound run that archive can accept.
+fn legacy_plan_repo() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    assert!(Command::new("git")
+        .current_dir(repo.path())
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    let scope = repo.path().join(".dev/pipeline/legacy");
+    fs::create_dir_all(&scope).unwrap();
+    fs::create_dir_all(repo.path().join(".dev/plans")).unwrap();
+    for name in ["legacy.md", "legacy.prompt.md"] {
+        fs::write(repo.path().join(".dev/plans").join(name), "# Legacy\n").unwrap();
+    }
+    fs::write(repo.path().join(".dev/mistake-register.md"), "# Mistakes\n").unwrap();
+    fs::write(scope.join("preflight.receipt.md"), "run_id: legacy-run\n").unwrap();
+    repo
+}
+
+fn archive_legacy_plan(repo: &std::path::Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_gal"))
+        .current_dir(repo)
+        .args([
+            "finalize-check",
+            ".dev/plans/legacy.prompt.md",
+            "--archive",
+            "--run",
+            "legacy-run",
+            "--source-worktree",
+            repo.to_str().unwrap(),
+            "--boundary",
+            "pipeline-clean",
+        ])
+        .output()
+        .unwrap()
+}
+
+/// A repository whose plan has one main archive, ready to be rewritten as a legacy closure.
+fn archived_closure_repo() -> tempfile::TempDir {
+    let repo = legacy_plan_repo();
+    let output = archive_legacy_plan(repo.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    repo
+}
+
+#[test]
+fn closure_legacy_marker_rebuild() {
+    for proven in [true, false] {
+        let repo = archived_closure_repo();
+        let archive = repo.path().join(".git/gal/archive/v1");
+        let only = |name: &str| {
+            fs::read_dir(archive.join(name))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+        };
+        let marker = only("closures");
+        let proof = only("proofs");
+        // An older binary wrote the marker without a boundary, and its proof recorded it.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("boundary");
+        let legacy = value.to_string().into_bytes();
+        fs::write(&marker, &legacy).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&proof).unwrap()).unwrap();
+        for (path, digest) in record["closure_markers"].as_object_mut().unwrap() {
+            if path.contains("closures") {
+                *digest = json!(pipeline::usage::digest_bytes(&legacy));
+            }
+        }
+        fs::remove_file(&proof).unwrap();
+        if proven {
+            let bytes = record.to_string().into_bytes();
+            let id = pipeline::usage::digest_bytes(&bytes);
+            fs::write(archive.join("proofs").join(format!("{id}.json")), bytes).unwrap();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+            .current_dir(repo.path())
+            .args([
+                "usage",
+                "begin",
+                "--phase",
+                "planning",
+                "--invocation",
+                "after-legacy",
+                "--worktree",
+                repo.path().to_str().unwrap(),
+                "--host",
+                "claude",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), proven, "{proven}: {stderr}");
+        assert_eq!(stderr.contains("Closed"), !proven, "{stderr}");
+        assert_eq!(fs::read(&marker).unwrap(), legacy);
+    }
+}
+
+fn evidence_record_count(repo: &std::path::Path) -> usize {
+    let mut pending = vec![repo.join(".git/gal/evidence/v1")];
+    let mut count = 0;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.to_string_lossy().ends_with(".record.json") {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn capture_target_closure() {
+    let repo = archived_closure_repo();
+    let gal = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gal"))
+            .current_dir(repo.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // The receipt sits under the other scope, so the path cannot supply the target.
+    let receipt = ".dev/pipeline/legacy/closure.receipt.md";
+    fs::write(repo.path().join(receipt), "binding_scope: standalone\n").unwrap();
+    for (scope, recorded) in [("coordinator:legacy", false), ("coordinator:other", true)] {
+        let before = evidence_record_count(repo.path());
+        gal(&[
+            "doctor",
+            "--verify-receipt",
+            receipt,
+            "--expect-scope",
+            scope,
+        ]);
+        assert_eq!(
+            evidence_record_count(repo.path()) > before,
+            recorded,
+            "{scope}"
+        );
+    }
+    // A criterion result and a format repair refuse the closed target.
+    let input = repo.path().join("criterion.json");
+    let digest = pipeline::usage::digest_bytes(b"evidence");
+    fs::write(
+        &input,
+        json!({"schema_version":1,"run_id":"legacy-run","prompt_path":".dev/plans/legacy.prompt.md",
+            "task_id":format!("T-{:02}", 1),"tp_id":format!("TP-{:02}", 1),"gate_id":"gate","source_kind":"orchestrator-check",
+            "binding":{"criterion_id":"criterion","spec_sha256":digest,"membership_sha256":digest,
+                "artifact_set_sha256":digest,"artifact_snapshot_sha256":digest},
+            "outcome":"pass","evidence_refs":[{"evidence_id":"evidence","sha256":digest}],
+            "source_operation_id":"operation","source_evidence_sha256":digest,
+            "observed_head_sha":"a".repeat(40),"goal_spec_sha256":null,"owner_acceptance_id":null,
+            "owner_target_sha256":null})
+        .to_string(),
+    )
+    .unwrap();
+    let output = gal(&[
+        "usage",
+        "criterion-result",
+        "--input",
+        input.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("Closed"), "{stderr}");
+    let before = evidence_record_count(repo.path());
+    let output = gal(&[
+        "format-repair",
+        "--target",
+        ".dev/plans/legacy.prompt.md",
+        "--receipt",
+        receipt,
+        "--repair-id",
+        "leading-bom",
+        "--gate",
+        "gate",
+        "--mode",
+        "mode",
+        "--attempt",
+        "attempt",
+        "--round",
+        "0",
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Closed"), "{stderr}");
+    assert_eq!(evidence_record_count(repo.path()), before);
+    // A closed scope gains no directory.
+    let scope = repo.path().join(".dev/pipeline/legacy");
+    fs::remove_dir_all(&scope).unwrap();
+    gal(&[
+        "pipeline-handback-check",
+        ".dev/plans/legacy.prompt.md",
+        "--receipt",
+        ".dev/pipeline/elsewhere/handback.receipt.md",
+    ]);
+    assert!(!scope.exists());
+    // Planning names no plan, so a main archive of one plan does not refuse it.
+    let output = gal(&[
+        "usage",
+        "begin",
+        "--phase",
+        "planning",
+        "--invocation",
+        "after-archive",
+        "--worktree",
+        repo.path().to_str().unwrap(),
+        "--host",
+        "claude",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn capture_failure_keeps_gate_result() {
+    let outcomes: Vec<_> = [false, true]
+        .into_iter()
+        .map(|unavailable| {
+            let fixture = Fixture::new();
+            let prompt = fixture.pipeline_prompt();
+            if unavailable {
+                fs::create_dir_all(fixture.repo.path().join(".git/gal/evidence")).unwrap();
+                fs::write(fixture.repo.path().join(".git/gal/evidence/v1"), "blocked").unwrap();
+            }
+            let receipt = fixture.repo.path().join("gate.receipt.md");
+            let output = fixture.call(&[
+                "finalize-check",
+                &prompt,
+                "--hygiene-only",
+                "--receipt",
+                receipt.to_str().unwrap(),
+            ]);
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert_eq!(
+                stderr.contains("gate evidence capture failed"),
+                unavailable,
+                "{stderr}"
+            );
+            let verdict = fs::read_to_string(&receipt)
+                .unwrap()
+                .lines()
+                .find(|line| line.starts_with("overall: "))
+                .unwrap()
+                .to_owned();
+            (output.status.code(), verdict)
+        })
+        .collect();
+    assert_eq!(outcomes[0], outcomes[1]);
+}
+
+#[test]
+fn capture_target_archive_receipts() {
+    let fixture = Fixture::new();
+    let prompt = fixture.pipeline_prompt();
+    let preflight = fixture.call(&["pipeline-preflight", &prompt]);
+    check(&preflight);
+    let operation = field(&preflight, "operation_id");
+    let run = fs::read_to_string(
+        fixture
+            .repo
+            .path()
+            .join(".dev/pipeline/capture/preflight.receipt.md"),
+    )
+    .unwrap()
+    .lines()
+    .find_map(|line| line.strip_prefix("run_id: "))
+    .unwrap()
+    .to_owned();
+    // A legacy run that went through the handback check never writes a checkpoint receipt.
+    fixture.call(&["pipeline-handback-check", &prompt]);
+    let scope = fixture.repo.path().join(".dev/pipeline/capture");
+    assert!(scope.join("pipeline-handback-check.receipt.md").is_file());
+    assert!(!scope.join("orchestrator-receipt.json").exists());
+    check(&fixture.call(&[
+        "usage",
+        "end",
+        "--operation",
+        &operation,
+        "--status",
+        "completed",
+    ]));
+    fs::write(
+        fixture.repo.path().join(".dev/mistake-register.md"),
+        "# Mistakes\n",
+    )
+    .unwrap();
+    let source = prompt.replace(".prompt.md", ".md");
+    if !fixture.repo.path().join(&source).exists() {
+        fs::write(fixture.repo.path().join(&source), "# Source\n").unwrap();
+    }
+    check(&fixture.call(&[
+        "finalize-check",
+        &prompt,
+        "--archive",
+        "--run",
+        &run,
+        "--source-worktree",
+        fixture.repo.path().to_str().unwrap(),
+        "--boundary",
+        "pipeline-clean",
+    ]));
+}
+
+#[test]
+fn archive_skips_only_an_absent_checkpoint_receipt() {
+    for (key, name, archives) in [
+        ("required_receipts", "orchestrator-receipt.json", true),
+        (
+            "required_receipts",
+            "pipeline-handback-check.receipt.md",
+            false,
+        ),
+        ("required_receipts", "orchestrator-receipt.json.bak", false),
+        ("registered_sources", "orchestrator-receipt.json", false),
+        // Present as a directory, so it is not the absent file.
+        (
+            "required_receipts",
+            "nested/orchestrator-receipt.json",
+            false,
+        ),
+    ] {
+        let repo = legacy_plan_repo();
+        let scope = repo.path().join(".dev/pipeline/legacy");
+        if name.starts_with("nested/") {
+            fs::create_dir_all(scope.join("nested").join("orchestrator-receipt.json")).unwrap();
+        }
+        // A transition record as an older binary wrote it.
+        let mut content = json!({});
+        content[key] = json!([scope.join("preflight.receipt.md"), scope.join(name)]);
+        EvidenceStore::open(&repo.path().join(".git"))
+            .unwrap()
+            .publish(&EvidenceRecord {
+                schema_version: 1,
+                event_id: "older-transition".into(),
+                operation_id: "legacy-run".into(),
+                run_id: "legacy-run".into(),
+                plan_generation: None,
+                task_id: None,
+                attempt_id: None,
+                parent_attempt_id: None,
+                phase: "pipeline".into(),
+                source_kind: "transition".into(),
+                source_version: "1".into(),
+                recorded_at_unix_ms: 1,
+                content_hash: pipeline::usage::digest_bytes(&serde_json::to_vec(&content).unwrap()),
+                content,
+            })
+            .unwrap();
+        let output = archive_legacy_plan(repo.path());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), archives, "{key} {name}: {stderr}");
+        assert_eq!(
+            stderr.contains("uncovered registered source"),
+            !archives,
+            "{key} {name}: {stderr}"
+        );
+    }
 }

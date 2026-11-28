@@ -1,12 +1,12 @@
 ---
 name: text-flowcharts
-description: Explain branching logic, pipelines, algorithms, and multi-step processes as monospaced text decision-tree flowcharts for terminal plain text. Use this whenever you describe how data flows through a multi-stage process, trace per-record control flow, document a pipeline or algorithm with conditions and outcomes, or the user asks for a 流程圖 / 邏輯圖 / flowchart / decision tree — even if they don't name the format explicitly. For Markdown documents, prefer Mermaid `flowchart TD` diagrams. Prefer a diagram over prose when a process has more than one branch.
+description: Explain branching logic, pipelines, algorithms, and multi-step processes as monospaced text decision-tree flowcharts for terminal plain text. Use only when the owner explicitly asks for a plain-text flowchart. Do not use for plans or planning documents.
 ---
 
 # Text Decision-Tree Flowcharts
 
-Use this format for terminal plain text. Markdown documents should use a
-Mermaid `flowchart TD` diagram when a diagram helps explain the process.
+Use this format only when the owner explicitly asks for a plain-text flowchart.
+Do not use it for plans or planning documents.
 
 ## Why this exists
 

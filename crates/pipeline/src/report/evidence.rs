@@ -300,20 +300,59 @@ pub struct DesignRosterVersion {
     pub reason: Option<String>,
 }
 
+pub fn embedded_roster() -> &'static str {
+    include_str!("../../../../plugins/gal-core/conventions/governance-report.md")
+}
+
 /// Read the version line outside fenced code in the governance roster.
 pub fn read_design_roster_version(repo: &Path) -> io::Result<DesignRosterVersion> {
     let path = repo.join("plugins/gal-core/conventions/governance-report.md");
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(roster(None, "roster-absent")),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-            return Ok(roster(None, "roster-malformed"))
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(parse_design_roster_version(&text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(parse_design_roster_version(embedded_roster()))
         }
-        Err(e) => return Err(e),
-    };
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(missing_roster("roster-malformed")),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn parse_design_roster_version(text: &str) -> DesignRosterVersion {
+    let mut version = None;
+    for line in unfenced_roster_lines(text) {
+        if !line.trim_start().starts_with("Roster-Version") {
+            continue;
+        }
+        let Some(token) = line
+            .strip_prefix("Roster-Version: ")
+            .filter(|token| roster_token(token))
+        else {
+            return missing_roster("roster-malformed");
+        };
+        if version.replace(token.to_owned()).is_some() {
+            return missing_roster("roster-malformed");
+        }
+    }
+    match version {
+        Some(version) => DesignRosterVersion {
+            design_roster_version: Some(version),
+            reason: None,
+        },
+        None => missing_roster("roster-absent"),
+    }
+}
+
+pub(super) fn roster_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 64
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+pub(super) fn unfenced_roster_lines(text: &str) -> impl Iterator<Item = &str> {
     let mut fence: Option<(char, usize)> = None;
-    let mut lines = Vec::new();
-    for line in text.lines() {
+    text.lines().filter(move |line| {
         let trimmed = line.trim_start();
         if let Some(ch) = trimmed.chars().next().filter(|c| *c == '`' || *c == '~') {
             let count = trimmed.chars().take_while(|c| *c == ch).count();
@@ -321,48 +360,25 @@ pub fn read_design_roster_version(repo: &Path) -> io::Result<DesignRosterVersion
                 match fence {
                     None => {
                         fence = Some((ch, count));
-                        continue;
+                        return false;
                     }
                     Some((open, length))
                         if ch == open && count >= length && trimmed[count..].trim().is_empty() =>
                     {
                         fence = None;
-                        continue;
+                        return false;
                     }
                     _ => {}
                 }
             }
         }
-        if fence.is_none() && trimmed.starts_with("Roster-Version") {
-            lines.push(line);
-        }
-    }
-    if lines.is_empty() {
-        return Ok(roster(None, "roster-absent"));
-    }
-    if lines.len() != 1 {
-        return Ok(roster(None, "roster-malformed"));
-    }
-    let Some(token) = lines[0].strip_prefix("Roster-Version: ") else {
-        return Ok(roster(None, "roster-malformed"));
-    };
-    if token.is_empty()
-        || token.len() > 64
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Ok(roster(None, "roster-malformed"));
-    }
-    Ok(DesignRosterVersion {
-        design_roster_version: Some(token.to_owned()),
-        reason: None,
+        fence.is_none()
     })
 }
 
-fn roster(version: Option<String>, reason: &str) -> DesignRosterVersion {
+fn missing_roster(reason: &str) -> DesignRosterVersion {
     DesignRosterVersion {
-        design_roster_version: version,
+        design_roster_version: None,
         reason: Some(reason.to_owned()),
     }
 }

@@ -1,0 +1,2958 @@
+//! `gal test-run`: the single test-engine entry. Parses the three modes,
+//! times each stage with a heartbeat, and writes one `run.json` record plus
+//! per-unit output files.
+
+use super::cargo_test_commands::SelectionUnit;
+use gal_engine::ExitCode;
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const SCHEMA_VERSION: u64 = 1;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const USAGE: &str =
+    "usage: gal test-run --prompt <prompt> --mode task --task <T-NN> [--evidence-only] | \
+gal test-run [--prompt <prompt>] --mode affected --base <rev> --head <rev> | \
+gal test-run [--prompt <prompt>] --mode failures --previous <run.json> --base <rev> --head <rev>";
+/// Inherited variables that change which repository git reads or what it prints.
+const INHERITED_GIT_VARIABLES: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_DIFF_OPTS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+/// Name prefixes of the numbered variables that pass git config through the environment.
+const INHERITED_GIT_VARIABLE_PREFIXES: [&str; 2] = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunMode {
+    Task,
+    Affected,
+    Failures,
+}
+
+impl RunMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            RunMode::Task => "task",
+            RunMode::Affected => "affected",
+            RunMode::Failures => "failures",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TestRunArgs {
+    pub(crate) mode: RunMode,
+    pub(crate) prompt: Option<PathBuf>,
+    pub(crate) task: Option<String>,
+    pub(crate) base: Option<String>,
+    pub(crate) head: Option<String>,
+    pub(crate) previous: Option<PathBuf>,
+}
+
+/// Closed set of issue kinds a run can report.
+#[cfg_attr(not(test), allow(dead_code))] // later engine stages construct most kinds
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IssueKind {
+    ScopeGap,
+    UnclassifiedPath,
+    BuildFailed,
+    ListFailed,
+    ZeroCases,
+    UnsupportedHarness,
+    CaseFailed,
+    Timeout,
+    CleanupFailed,
+    RetryCarryUnavailable,
+}
+
+impl IssueKind {
+    #[cfg_attr(not(test), allow(dead_code))] // read by the record writer once issues exist
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            IssueKind::ScopeGap => "scope-gap",
+            IssueKind::UnclassifiedPath => "unclassified-path",
+            IssueKind::BuildFailed => "build-failed",
+            IssueKind::ListFailed => "list-failed",
+            IssueKind::ZeroCases => "zero-cases",
+            IssueKind::UnsupportedHarness => "unsupported-harness",
+            IssueKind::CaseFailed => "case-failed",
+            IssueKind::Timeout => "timeout",
+            IssueKind::CleanupFailed => "cleanup-failed",
+            IssueKind::RetryCarryUnavailable => "retry-carry-unavailable",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Issue {
+    pub(crate) kind: IssueKind,
+    pub(crate) unit_id: Option<String>,
+    pub(crate) path: Option<String>,
+    pub(crate) symbol: Option<String>,
+    pub(crate) detail: Option<String>,
+}
+
+/// Closed set of note kinds a run can record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteKind {
+    NoTests,
+    /// A changed item sits under a cfg expression that cannot be proven on this host.
+    CfgUnknown,
+}
+
+impl NoteKind {
+    pub(crate) fn note_kind_label(self) -> &'static str {
+        match self {
+            NoteKind::NoTests => "no-tests",
+            NoteKind::CfgUnknown => "cfg-unknown",
+        }
+    }
+}
+
+/// Something about a changed path that the reader of a run has to see, such as code that no test
+/// covers. A note never changes the exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Note {
+    pub(crate) kind: NoteKind,
+    pub(crate) path: String,
+    pub(crate) detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StageRecord {
+    pub(crate) name: String,
+    pub(crate) start: String,
+    pub(crate) end: String,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) wait_ms: u64,
+    /// Owner packages of each path that a build script input classified. Only the selection
+    /// stage fills it, and it never blocks.
+    pub(crate) build_input_owners: BTreeMap<String, BTreeSet<String>>,
+    /// The processes whose output the stage keeps, such as the build and metadata commands.
+    pub(crate) processes: Vec<StageProcess>,
+}
+
+/// One process of a stage with the raw bytes of both streams.
+#[derive(Debug, Clone)]
+pub(crate) struct StageProcess {
+    /// The stage kind that the evidence view presents, such as `build` or `metadata`.
+    pub(crate) kind: &'static str,
+    pub(crate) command: String,
+    /// `None` when the process did not start or ended without a code.
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+thread_local! {
+    /// Captured processes of this thread that no stage has taken yet.
+    static STAGE_PROCESSES: RefCell<Vec<StageProcess>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keeps the output of one process for the run record. A stage that runs on this thread takes it.
+/// A process outside a stage stays until the run takes it.
+pub(crate) fn testrun_capture_process(
+    kind: &'static str,
+    command: &str,
+    result: &std::io::Result<std::process::Output>,
+) {
+    let (exit_code, stdout, stderr) = match result {
+        Ok(output) => (
+            output.status.code(),
+            output.stdout.clone(),
+            output.stderr.clone(),
+        ),
+        Err(error) => (None, Vec::new(), error.to_string().into_bytes()),
+    };
+    testrun_keep_process(StageProcess {
+        kind,
+        command: command.to_owned(),
+        exit_code,
+        stdout,
+        stderr,
+    });
+}
+
+/// Keeps one process whose streams the caller already holds.
+pub(crate) fn testrun_keep_process(process: StageProcess) {
+    STAGE_PROCESSES.with_borrow_mut(|kept| kept.push(process));
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // later engine stages construct units
+#[derive(Debug, Clone)]
+pub(crate) struct UnitResult {
+    pub(crate) unit_id: String,
+    pub(crate) admission_seq: u64,
+    pub(crate) start: String,
+    pub(crate) end: String,
+    pub(crate) status: String,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) build_id: Option<String>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+/// Everything the record writer needs, with stage, unit and issue results
+/// supplied by the caller.
+pub(crate) struct RunInput {
+    pub(crate) run_id: String,
+    pub(crate) args: TestRunArgs,
+    pub(crate) base: Option<String>,
+    pub(crate) head: Option<String>,
+    pub(crate) tree: Option<String>,
+    pub(crate) stages: Vec<StageRecord>,
+    pub(crate) selection: Vec<SelectionUnit>,
+    pub(crate) units: Vec<UnitResult>,
+    /// The exact case name each case unit ran, by unit id.
+    pub(crate) cases: BTreeMap<String, String>,
+    pub(crate) issues: Vec<Issue>,
+    pub(crate) notes: Vec<Note>,
+    /// The base that the diff of the selection starts at.
+    pub(crate) selection_base: Option<String>,
+    pub(crate) build: Option<super::test_engine_build::BuildSummary>,
+    /// The evidence of each unit that ended, by unit id.
+    pub(crate) evidence: BTreeMap<String, Value>,
+    /// The citation of each unit that was served from the shared evidence index, by unit id.
+    pub(crate) citations: BTreeMap<String, Value>,
+    /// The named reason each queried unit missed the shared evidence index, by unit id.
+    pub(crate) misses: BTreeMap<String, String>,
+    /// The immutable contract digest of the prompt, in a run for a task.
+    pub(crate) contract_digest: Option<String>,
+    /// The contract digest of the task that ran, written together with the prompt digest.
+    pub(crate) task_contract_digest: Option<String>,
+    /// True when every unit was cited before the build, so no build ran.
+    pub(crate) build_skipped: bool,
+    /// What a retry run copies from the previous record of its task.
+    pub(crate) carried: RetryCarry,
+}
+
+/// The units of the previous record that a retry did not run again, with their selection
+/// entries, both in the form that the record holds.
+#[derive(Debug, Default)]
+pub(crate) struct RetryCarry {
+    pub(crate) units: Vec<Value>,
+    pub(crate) selection: Vec<Value>,
+}
+
+pub(crate) fn parse_args(args: &[String]) -> Result<TestRunArgs, String> {
+    let mut mode = None;
+    let mut prompt = None;
+    let mut task = None;
+    let mut base = None;
+    let mut head = None;
+    let mut previous = None;
+    let mut iter = args.iter().skip(1);
+    while let Some(flag) = iter.next() {
+        let slot = match flag.as_str() {
+            "--mode" | "--prompt" | "--task" | "--base" | "--head" | "--previous" => iter
+                .next()
+                .filter(|value| !value.starts_with("--"))
+                .ok_or_else(|| format!("{flag} requires a value"))?,
+            other => return Err(format!("unknown argument '{other}'")),
+        };
+        let duplicate = || format!("{flag} given more than once");
+        match flag.as_str() {
+            "--mode" => {
+                if mode.replace(slot.clone()).is_some() {
+                    return Err(duplicate());
+                }
+            }
+            "--prompt" => {
+                if prompt.replace(PathBuf::from(slot)).is_some() {
+                    return Err(duplicate());
+                }
+            }
+            "--task" => {
+                if task.replace(slot.clone()).is_some() {
+                    return Err(duplicate());
+                }
+            }
+            "--base" => {
+                if base.replace(slot.clone()).is_some() {
+                    return Err(duplicate());
+                }
+            }
+            "--head" => {
+                if head.replace(slot.clone()).is_some() {
+                    return Err(duplicate());
+                }
+            }
+            _ => {
+                if previous.replace(PathBuf::from(slot)).is_some() {
+                    return Err(duplicate());
+                }
+            }
+        }
+    }
+    let mode = match mode.as_deref() {
+        Some("task") => RunMode::Task,
+        Some("affected") => RunMode::Affected,
+        Some("failures") => RunMode::Failures,
+        Some(other) => return Err(format!("unknown mode '{other}'")),
+        None => return Err("--mode is required".to_string()),
+    };
+    let missing = |name: &str| format!("--{name} is required in {} mode", mode.as_str());
+    let unexpected = |name: &str| format!("--{name} is not accepted in {} mode", mode.as_str());
+    match mode {
+        RunMode::Task => {
+            if prompt.is_none() {
+                return Err(missing("prompt"));
+            }
+            if task.is_none() {
+                return Err(missing("task"));
+            }
+            if base.is_some() {
+                return Err(unexpected("base"));
+            }
+            if head.is_some() {
+                return Err(unexpected("head"));
+            }
+            if previous.is_some() {
+                return Err(unexpected("previous"));
+            }
+        }
+        RunMode::Affected | RunMode::Failures => {
+            if base.is_none() {
+                return Err(missing("base"));
+            }
+            if head.is_none() {
+                return Err(missing("head"));
+            }
+            if task.is_some() {
+                return Err(unexpected("task"));
+            }
+            if mode == RunMode::Affected && previous.is_some() {
+                return Err(unexpected("previous"));
+            }
+            if mode == RunMode::Failures && previous.is_none() {
+                return Err(missing("previous"));
+            }
+        }
+    }
+    Ok(TestRunArgs {
+        mode,
+        prompt,
+        task,
+        base,
+        head,
+        previous,
+    })
+}
+
+/// Runs `work` as one named stage. While it runs, `emit` receives a
+/// `TEST_RUN_HEARTBEAT: <stage> <elapsed_s>` line every `interval`. `work`
+/// adds time spent waiting on locks or budget to the counter it is given.
+pub(crate) fn run_stage<T>(
+    name: &str,
+    interval: Duration,
+    emit: &(dyn Fn(&str) + Sync),
+    work: impl FnOnce(&AtomicU64) -> T,
+) -> (StageRecord, T) {
+    let start = utc_rfc3339(SystemTime::now());
+    let started = Instant::now();
+    let wait = AtomicU64::new(0);
+    let outside = STAGE_PROCESSES.take();
+    let output = std::thread::scope(|scope| {
+        let (done, signal) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) = signal.recv_timeout(interval) {
+                emit(&format!(
+                    "TEST_RUN_HEARTBEAT: {name} {}",
+                    started.elapsed().as_secs()
+                ));
+            }
+        });
+        let output = work(&wait);
+        drop(done);
+        output
+    });
+    let record = StageRecord {
+        name: name.to_string(),
+        start,
+        end: utc_rfc3339(SystemTime::now()),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        wait_ms: wait.load(Ordering::Relaxed),
+        build_input_owners: BTreeMap::new(),
+        processes: STAGE_PROCESSES.replace(outside),
+    };
+    (record, output)
+}
+
+pub(crate) fn exit_code_for(issues: &[Issue]) -> ExitCode {
+    if issues.is_empty() {
+        ExitCode::Success
+    } else {
+        ExitCode::Error
+    }
+}
+
+fn optional(text: &Option<String>) -> Value {
+    text.as_ref().map_or(Value::Null, |text| json!(text))
+}
+
+/// Writes `run.json` and the per-unit output files under `run_dir`.
+pub(crate) fn write_run_record(run_dir: &Path, input: &RunInput) -> std::io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let mut units = Vec::new();
+    for unit in &input.units {
+        if !super::test_engine_selection::unit_id_is_path_safe(&unit.unit_id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unit id {:?} is not a safe path component", unit.unit_id),
+            ));
+        }
+        let unit_dir = run_dir.join("units").join(&unit.unit_id);
+        std::fs::create_dir_all(&unit_dir)?;
+        std::fs::write(unit_dir.join("stdout.log"), &unit.stdout)?;
+        std::fs::write(unit_dir.join("stderr.log"), &unit.stderr)?;
+        let mut entry = json!({
+            "unit_id": unit.unit_id,
+            "admission_seq": unit.admission_seq,
+            "start": unit.start,
+            "end": unit.end,
+            "status": unit.status,
+            "elapsed_ms": unit.elapsed_ms,
+            "build_id": optional(&unit.build_id),
+            "stdout": format!("units/{}/stdout.log", unit.unit_id),
+            "stderr": format!("units/{}/stderr.log", unit.unit_id),
+            "stdout_sha256": format!("{:x}", Sha256::digest(unit.stdout.as_bytes())),
+            "stderr_sha256": format!("{:x}", Sha256::digest(unit.stderr.as_bytes())),
+        });
+        if let Some(case) = input.cases.get(&unit.unit_id) {
+            entry["case"] = json!(case);
+        }
+        if let Some(evidence) = input.evidence.get(&unit.unit_id) {
+            entry["evidence"] = evidence.clone();
+        }
+        if let Some(citation) = input.citations.get(&unit.unit_id) {
+            entry["citation"] = citation.clone();
+        }
+        if let Some(reason) = input.misses.get(&unit.unit_id) {
+            entry["miss_reason"] = json!(reason);
+        }
+        units.push(entry);
+    }
+    units.extend(input.carried.units.iter().cloned());
+    let mut stages = Vec::new();
+    for (index, stage) in input.stages.iter().enumerate() {
+        let mut processes = Vec::new();
+        for (position, process) in stage.processes.iter().enumerate() {
+            let folder = format!("stages/{index:02}-{position:02}-{}", process.kind);
+            std::fs::create_dir_all(run_dir.join(&folder))?;
+            let mut entry = json!({
+                "kind": process.kind,
+                "command": process.command,
+                "exit_code": process.exit_code,
+            });
+            for (label, content) in [("stdout", &process.stdout), ("stderr", &process.stderr)] {
+                let file = format!("{folder}/{label}.log");
+                std::fs::write(run_dir.join(&file), content)?;
+                entry[label] = json!(file);
+                entry[format!("{label}_sha256")] = json!(format!("{:x}", Sha256::digest(content)));
+            }
+            processes.push(entry);
+        }
+        stages.push({
+            let mut entry = json!({
+                "name": stage.name,
+                "start": stage.start,
+                "end": stage.end,
+                "elapsed_ms": stage.elapsed_ms,
+                "wait_ms": stage.wait_ms,
+            });
+            if !stage.build_input_owners.is_empty() {
+                entry["build_input_owners"] = json!(stage.build_input_owners);
+            }
+            if !processes.is_empty() {
+                entry["processes"] = json!(processes);
+            }
+            entry
+        });
+    }
+    let issues: Vec<Value> = input
+        .issues
+        .iter()
+        .map(|issue| {
+            json!({
+                "kind": issue.kind.as_str(),
+                "unit_id": optional(&issue.unit_id),
+                "path": optional(&issue.path),
+                "symbol": optional(&issue.symbol),
+                "detail": optional(&issue.detail),
+            })
+        })
+        .collect();
+    let mut record = json!({
+        "schema_version": SCHEMA_VERSION,
+        "run_id": input.run_id,
+        "mode": input.args.mode.as_str(),
+        "prompt": input.args.prompt.as_ref().map(|path| path.display().to_string()),
+        "task": input.args.task,
+        "base": optional(&input.base),
+        "head": optional(&input.head),
+        "tree": optional(&input.tree),
+        "target_triple": input.build.as_ref().map_or(Value::Null, |build| json!(build.target_triple)),
+        "toolchain_identity": input.build.as_ref().map_or(Value::Null, |build| json!(build.toolchain_identity)),
+        "build_id": input.build.as_ref().map_or(Value::Null, |build| optional(&build.build_id)),
+        "build_key": input.build.as_ref().map_or(Value::Null, |build| json!(build.build_key)),
+        "build_reused": input.build.as_ref().is_some_and(|build| build.build_reused),
+        "build_skipped": input.build_skipped,
+        "contract_digest": input.contract_digest.as_ref().map_or(Value::Null, |digest| json!(digest)),
+        "task_contract_digest": input.task_contract_digest,
+        "slot": input.build.as_ref().and_then(|build| build.slot).map_or(Value::Null, |slot| json!(slot)),
+        "selection": input.selection.iter().map(SelectionUnit::selection_unit_json).chain(input.carried.selection.iter().cloned()).collect::<Vec<_>>(),
+        "stages": stages,
+        "units": units,
+        "issues": issues,
+    });
+    if !input.notes.is_empty() {
+        record["notes"] = input
+            .notes
+            .iter()
+            .map(|note| {
+                json!({
+                    "kind": note.kind.note_kind_label(),
+                    "path": note.path,
+                    "detail": note.detail,
+                })
+            })
+            .collect();
+    }
+    if let Some(base) = &input.selection_base {
+        record["selection_base"] = json!(base);
+    }
+    std::fs::create_dir_all(run_dir)?;
+    let path = run_dir.join("run.json");
+    let text = serde_json::to_string_pretty(&record).map_err(std::io::Error::other)?;
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+fn plan_scope_key(prompt: &Path) -> String {
+    let name = prompt
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    name.strip_suffix(".prompt.md")
+        .or_else(|| name.strip_suffix(".md"))
+        .unwrap_or(&name)
+        .to_string()
+}
+
+pub(crate) fn run_dir_for(root: &Path, prompt: Option<&Path>, run_id: &str) -> PathBuf {
+    let pipeline = root.join(".dev").join("pipeline");
+    match prompt {
+        Some(prompt) => pipeline
+            .join(plan_scope_key(prompt))
+            .join("test-runs")
+            .join(run_id),
+        None => pipeline.join("test-runs").join(run_id),
+    }
+}
+
+fn new_run_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("run-{nanos}-{}", std::process::id())
+}
+
+/// Builds every git command of the test engine, so that a variable which the caller of `gal`
+/// has set cannot change what git reads or prints.
+pub(crate) fn testrun_git_command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(root);
+    let numbered = std::env::vars_os().map(|(name, _)| name).filter(|name| {
+        let name = name.to_string_lossy();
+        // Windows matches the name of a variable without regard to case.
+        let name = if cfg!(windows) {
+            name.to_ascii_uppercase()
+        } else {
+            name.into_owned()
+        };
+        INHERITED_GIT_VARIABLE_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    });
+    for name in INHERITED_GIT_VARIABLES
+        .iter()
+        .map(OsString::from)
+        .chain(numbered)
+    {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn testrun_git_output(root: &Path, args: &[&str]) -> Option<String> {
+    testrun_git_command(root)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+/// Formats `time` as `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC.
+pub(crate) fn utc_rfc3339(time: SystemTime) -> String {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = since.as_secs() as i64;
+    let millis = since.subsec_millis();
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
+}
+
+struct EngineContext<'a> {
+    root: &'a Path,
+    scope_dir: &'a Path,
+    run_id: &'a str,
+    args: &'a TestRunArgs,
+    head: Option<&'a str>,
+}
+
+fn issue_key(issue: &Issue) -> (&'static str, Option<&str>, Option<&str>, Option<&str>) {
+    (
+        issue.kind.as_str(),
+        issue.unit_id.as_deref(),
+        issue.path.as_deref(),
+        issue.detail.as_deref(),
+    )
+}
+
+/// True when a precheck found only unclassified paths in a workspace with build scripts, beside
+/// at most the empty selection that such paths leave. The build stage may give those paths an
+/// owner, so selection and build still run.
+fn engine_precheck_defers(root: &Path, issues: &[Issue]) -> bool {
+    let unclassified = |issue: &Issue| issue.kind == IssueKind::UnclassifiedPath;
+    issues.iter().any(unclassified)
+        && issues.iter().all(|issue| {
+            unclassified(issue)
+                || (issue.kind == IssueKind::ScopeGap
+                    && issue.detail.as_deref()
+                        == Some(super::test_engine_selection::SELECTION_EMPTY_AFTER_REMOVALS))
+        })
+        && super::test_engine_selection::selection_has_build_scripts(root)
+}
+
+/// The scope gap of an affected or failures run, which diffs up to its head while its build can
+/// read the working copy. `named` is the object that the head option resolved to.
+fn testrun_uncommitted_gap(root: &Path, args: &TestRunArgs, named: Option<&str>) -> Option<Issue> {
+    if args.mode == RunMode::Task {
+        return None;
+    }
+    let option = args.head.as_deref()?;
+    let detail = match named {
+        Some(head) => super::test_engine_build::ebuild_uncommitted_detail(root, head)?,
+        None => format!(
+            "uncommitted: the head option {option} names no object, so no compile tree can be \
+             compared with the one of the working copy"
+        ),
+    };
+    Some(testrun_unplaced_gap(detail))
+}
+
+/// A scope gap that names no unit, path or symbol.
+fn testrun_unplaced_gap(detail: String) -> Issue {
+    Issue {
+        kind: IssueKind::ScopeGap,
+        unit_id: None,
+        path: None,
+        symbol: None,
+        detail: Some(detail),
+    }
+}
+
+/// Runs `select`. After a precheck issue the selection reads a scope that is known to be wrong,
+/// so a panic there becomes an issue and the run still writes its record.
+fn testrun_select(
+    request: &super::test_engine_selection::SelectionRequest,
+    after_precheck_issue: bool,
+    select: fn(
+        &super::test_engine_selection::SelectionRequest,
+    ) -> super::test_engine_selection::Selection,
+) -> super::test_engine_selection::Selection {
+    if !after_precheck_issue {
+        return select(request);
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| select(request))).unwrap_or_else(
+        |panic| {
+            let reason = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no panic message");
+            let mut stopped = super::test_engine_selection::selection_stopped(request);
+            stopped.issues.push(testrun_unplaced_gap(format!(
+                "selection stopped after a precheck issue, so it selected nothing: {reason}"
+            )));
+            stopped
+        },
+    )
+}
+
+/// Appends each precheck issue to the selection issues, unless a selection issue already says it:
+/// one of the same kind with the same path, or without any path and with the same detail.
+pub(crate) fn testrun_merge_precheck(precheck: Vec<Issue>, selection: &mut Vec<Issue>) {
+    let selected = selection.len();
+    for issue in precheck {
+        let said = selection[..selected].iter().any(|found| {
+            found.kind == issue.kind
+                && found.path == issue.path
+                && (issue.path.is_some() || found.detail == issue.detail)
+        });
+        if !said {
+            selection.push(issue);
+        }
+    }
+}
+
+/// Builds and lists through the shared build stage, then runs the case and command units. The
+/// selection is classified again after the build, before its units run. The returned map names
+/// the exact case of each case unit.
+/// Toolchain identity and target triple that evidence identities carry. A run of command units
+/// alone has no build summary, so the platform then comes from the compiler.
+fn testrun_platform(
+    root: &Path,
+    summary: Option<&super::test_engine_build::BuildSummary>,
+) -> Option<(String, String)> {
+    summary
+        .map(|summary| {
+            (
+                summary.toolchain_identity.clone(),
+                summary.target_triple.clone(),
+            )
+        })
+        .or_else(|| {
+            super::finalize_scope::read_toolchain_identity(root)
+                .ok()
+                .map(|identity| (identity.digest, identity.host))
+        })
+}
+
+fn run_build_and_units(
+    context: &EngineContext,
+    selected: &mut super::test_engine_selection::Selection,
+    emit: &(dyn Fn(&str) + Sync),
+) -> (
+    super::test_engine_build::EngineOutcome,
+    BTreeMap<String, String>,
+    super::test_engine_units::ReuseReport,
+) {
+    use super::test_engine_units::{unitrun_build_selection, unitrun_run_stage, UnitsRequest};
+    // The version is fixed before the build, because a build may rewrite files such as the lock.
+    let version_mode = testrun_version_mode(context.args);
+    let working_copy = version_mode != RunMode::Task
+        && !super::test_engine_build::ebuild_worktree_is_clean(context.root);
+    let priming = unitrun_build_selection(&selected.units);
+    // A build may give an unclassified path a build script owner, so it runs for such a path even
+    // when no unit needs it. An earlier issue without a unit also needs the head build.
+    let build_head = selected.build_head
+        || selected
+            .issues
+            .iter()
+            .any(|issue| issue.kind == IssueKind::UnclassifiedPath)
+            && super::test_engine_selection::selection_has_build_scripts(context.root);
+    let mut outcome = super::test_engine_build::ebuild_run_engine(
+        &super::test_engine_build::EngineRequest {
+            root: context.root,
+            scope_dir: context.scope_dir,
+            mode: version_mode,
+            head: context.head,
+            selection: &priming,
+            heartbeat: HEARTBEAT_INTERVAL,
+            build_head,
+        },
+        emit,
+    );
+    super::test_engine_selection::selection_build_inputs_reclassify(
+        context.root,
+        context.args.mode,
+        outcome.head_record.as_ref(),
+        selected,
+    );
+    // No unit may stand for what the forced build found broken, so the run reports it here.
+    if let Some(record) = outcome.head_record.as_ref().filter(|_| build_head) {
+        let unreported =
+            super::test_engine_build::ebuild_unreported_failures(record, &selected.units);
+        outcome.issues.extend(unreported);
+    }
+    let listed = outcome.stages.iter().any(|stage| stage.name == "list");
+    if !priming.is_empty() && !listed {
+        return (outcome, BTreeMap::new(), Default::default());
+    }
+    // The build stage's own case run only primes the shared build, so only its listing results and
+    // its build and list issues stay in the record.
+    outcome.stages.retain(|stage| stage.name != "units");
+    outcome
+        .units
+        .retain(|unit| unit.unit_id.starts_with("list-"));
+    outcome.issues.retain(|issue| {
+        let from_listing = issue
+            .unit_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("list-"));
+        from_listing || !matches!(issue.kind, IssueKind::CaseFailed | IssueKind::Timeout)
+    });
+    let toolchain = outcome
+        .summary
+        .as_ref()
+        .map(|summary| summary.toolchain_identity.clone())
+        .or_else(|| {
+            super::finalize_scope::read_toolchain_identity(context.root)
+                .ok()
+                .map(|identity| identity.digest)
+        })
+        .unwrap_or_default();
+    let target_triple = outcome
+        .summary
+        .as_ref()
+        .map(|summary| summary.target_triple.clone())
+        .unwrap_or_default();
+    let evidence_platform = testrun_platform(context.root, outcome.summary.as_ref());
+    let ran = unitrun_run_stage(
+        &UnitsRequest {
+            root: context.root,
+            scope_dir: context.scope_dir,
+            run_id: context.run_id,
+            task: context.args.task.as_deref(),
+            prompt: context.args.prompt.as_deref(),
+            head: context.head,
+            selection: &selected.units,
+            working_copy,
+            target_triple: &target_triple,
+            toolchain: &toolchain,
+            admission_start: outcome.units.len() as u64,
+            heartbeat: HEARTBEAT_INTERVAL,
+            limits: super::dispatch::RegressionLimits::regression_default_limits(),
+            version_records: &outcome.version_records,
+            evidence_platform: evidence_platform
+                .as_ref()
+                .map(|(toolchain, triple)| (toolchain.as_str(), triple.as_str())),
+        },
+        emit,
+    );
+    outcome.stages.extend(ran.stage);
+    outcome.units.extend(ran.units);
+    for issue in ran.issues {
+        let known = outcome
+            .issues
+            .iter()
+            .any(|existing| issue_key(existing) == issue_key(&issue));
+        if !known {
+            outcome.issues.push(issue);
+        }
+    }
+    let reuse = super::test_engine_units::ReuseReport {
+        evidence: ran.evidence,
+        citations: ran.citations,
+        misses: ran.misses,
+    };
+    (outcome, ran.cases, reuse)
+}
+
+/// Splits `--evidence-only` off the arguments of a test run. The flag is accepted once, and only
+/// when the run is in task mode. The rest of the arguments are returned for the regular parsing.
+fn testrun_split_evidence_only_flag(args: &[String]) -> Result<(Vec<String>, bool), String> {
+    let mut rest: Vec<String> = args.iter().take(1).cloned().collect();
+    let mut flagged = false;
+    let mut mode: Option<&str> = None;
+    let mut iter = args.iter().skip(1);
+    while let Some(argument) = iter.next() {
+        if argument == "--evidence-only" {
+            if std::mem::replace(&mut flagged, true) {
+                return Err(format!("{argument} given more than once"));
+            }
+            continue;
+        }
+        rest.push(argument.clone());
+        if matches!(
+            argument.as_str(),
+            "--mode" | "--prompt" | "--task" | "--base" | "--head" | "--previous"
+        ) {
+            if let Some(value) = iter.next() {
+                if argument == "--mode" {
+                    mode = Some(value.as_str());
+                }
+                rest.push(value.clone());
+            }
+        }
+    }
+    if flagged && mode != Some("task") {
+        return Err("--evidence-only is accepted only in task mode".to_string());
+    }
+    Ok((rest, flagged))
+}
+
+pub(crate) fn cmd_test_run(args: &[String]) -> ExitCode {
+    let (mut args, evidence_only) = match testrun_split_evidence_only_flag(args) {
+        Ok(split) => split,
+        Err(message) => {
+            eprintln!("gal test-run: {message}");
+            eprintln!("{USAGE}");
+            return ExitCode::Usage;
+        }
+    };
+    let query_head = args
+        .iter()
+        .position(|argument| argument == "--head")
+        .filter(|&at| {
+            evidence_only
+                && args
+                    .get(at + 1)
+                    .is_some_and(|value| !value.starts_with("--"))
+        })
+        .and_then(|at| args.drain(at..=at + 1).next_back());
+    match parse_args(&args) {
+        Ok(parsed) => {
+            let head = query_head.or_else(|| parsed.head.clone());
+            testrun_execute(TestRunArgs { head, ..parsed }, evidence_only)
+        }
+        Err(message) => {
+            eprintln!("gal test-run: {message}");
+            eprintln!("{USAGE}");
+            ExitCode::Usage
+        }
+    }
+}
+
+/// True when `id` names `unit_id` itself or a part of it, which is the unit id followed by one or
+/// more suffixes of a hyphen and digits.
+pub(crate) fn testrun_ledger_id_covers(id: &str, unit_id: &str) -> bool {
+    let Some(rest) = id.strip_prefix(unit_id) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.strip_prefix('-').is_some_and(|suffixes| {
+            suffixes.split('-').all(|digits| {
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+}
+
+/// Appends the issues of the build, listing and unit stages to `issues`, then names every
+/// selected unit that ended with neither a result nor an issue of those stages. It only adds.
+///
+/// Issues that `issues` already holds cover and excuse no unit: unit ids are final only after
+/// the selection, so a unit id there names a unit of an earlier run.
+fn testrun_ledger_units(
+    selected: &[SelectionUnit],
+    results: &[UnitResult],
+    stage_issues: Vec<Issue>,
+    issues: &mut Vec<Issue>,
+) {
+    let uncovered: Vec<&SelectionUnit> = selected
+        .iter()
+        .filter(|unit| {
+            !results
+                .iter()
+                .map(|result| result.unit_id.as_str())
+                .chain(
+                    stage_issues
+                        .iter()
+                        .filter_map(|issue| issue.unit_id.as_deref()),
+                )
+                .any(|id| testrun_ledger_id_covers(id, &unit.id))
+        })
+        .collect();
+    // An issue without a unit id says why a stage ran none of the units.
+    let explained = stage_issues.iter().any(|issue| issue.unit_id.is_none());
+    issues.extend(stage_issues);
+    if uncovered.is_empty() {
+        return;
+    }
+    let gap = |unit_id: Option<String>, detail: String| Issue {
+        kind: IssueKind::ScopeGap,
+        unit_id,
+        path: None,
+        symbol: None,
+        detail: Some(detail),
+    };
+    if uncovered.len() < selected.len() {
+        issues.extend(uncovered.into_iter().map(|unit| {
+            gap(
+                Some(unit.id.clone()),
+                format!(
+                    "ledger: selected unit {} has no result and no issue: {}",
+                    unit.id, unit.command
+                ),
+            )
+        }));
+    } else if !explained {
+        issues.push(gap(
+            None,
+            format!(
+                "ledger: none of the {} selected units has a result or an issue, and no build or \
+                 listing issue says why",
+                selected.len()
+            ),
+        ));
+    }
+}
+
+/// The failures run of a pipeline TEST retry for `task`. The command line takes no task in
+/// failures mode, so the pipeline hands it over here.
+#[cfg_attr(test, allow(dead_code))] // test builds record a stand-in run
+pub(crate) fn testrun_retry_task(args: &[String], task: &str) -> ExitCode {
+    match parse_args(args) {
+        Ok(parsed) => testrun_execute(
+            TestRunArgs {
+                task: Some(task.to_owned()),
+                ..parsed
+            },
+            false,
+        ),
+        Err(message) => {
+            eprintln!("gal test-run: {message}");
+            ExitCode::Usage
+        }
+    }
+}
+
+/// The mode whose rules decide the worktree check and the built version. A run for a task tests
+/// the Task Final Commit, also when it selects in failures mode.
+fn testrun_version_mode(args: &TestRunArgs) -> RunMode {
+    if args.task.is_some() {
+        RunMode::Task
+    } else {
+        args.mode
+    }
+}
+
+/// The immutable contract digest of the prompt of a run for a task, or none without a task or when
+/// the prompt cannot be read.
+fn testrun_contract_digest(root: &Path, args: &TestRunArgs) -> Option<String> {
+    let prompt = args.prompt.as_deref().filter(|_| args.task.is_some())?;
+    std::fs::read_to_string(root.join(prompt))
+        .ok()
+        .map(|text| pipeline::task_spec::immutable_task_digest(&text))
+}
+
+/// The contract digest of the task of a run for a task, under the condition of the prompt digest.
+fn testrun_task_level_digest(root: &Path, args: &TestRunArgs) -> Option<String> {
+    let prompt = args.prompt.as_deref()?;
+    let task = args.task.as_deref()?;
+    std::fs::read_to_string(root.join(prompt))
+        .ok()
+        .map(|text| pipeline::task_spec::task_contract_digest(&text, task))
+}
+
+/// True when both records describe the same contract. The task digest decides when both have it,
+/// and the prompt digest otherwise.
+fn testrun_carry_contract_matches(previous: &Value, input: &RunInput) -> bool {
+    let task_level = previous["task_contract_digest"]
+        .as_str()
+        .zip(input.task_contract_digest.as_deref());
+    let prompt_level = previous["contract_digest"]
+        .as_str()
+        .zip(input.contract_digest.as_deref());
+    task_level
+        .or(prompt_level)
+        .is_some_and(|(before, now)| before == now)
+}
+
+/// Fills the carry of a retry run. A unit of the previous record whose key did not run this time
+/// is copied under a new id. When nothing can be copied, the run reports it as an issue, so a
+/// record that holds only the units that ran again never passes the task query.
+fn testrun_retry_carry(root: &Path, input: &mut RunInput) {
+    if input.args.mode != RunMode::Failures || input.args.task.is_none() {
+        return;
+    }
+    let Some(previous) = input.args.previous.as_ref().map(|path| root.join(path)) else {
+        return;
+    };
+    let record = std::fs::read(&previous)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|record| record["units"].is_array());
+    let refused = match &record {
+        None => Some("the previous run record cannot be read"),
+        Some(record) if !testrun_carry_contract_matches(record, input) => {
+            Some("the contract digest differs from the previous run record")
+        }
+        Some(_) => None,
+    };
+    if let Some(detail) = refused {
+        input.issues.push(Issue {
+            kind: IssueKind::RetryCarryUnavailable,
+            unit_id: None,
+            path: None,
+            symbol: None,
+            detail: Some(format!("{detail}: {}", previous.display())),
+        });
+        return;
+    }
+    let Some(record) = record else {
+        return;
+    };
+    let ran: BTreeSet<&str> = input
+        .evidence
+        .values()
+        .filter_map(|evidence| evidence["unit_key_digest"].as_str())
+        .collect();
+    let directory = previous.parent().unwrap_or(root);
+    let entries = record["selection"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut carried = RetryCarry::default();
+    for unit in record["units"].as_array().into_iter().flatten() {
+        let kept = unit["evidence"]["unit_key_digest"]
+            .as_str()
+            .is_some_and(|key| !ran.contains(key));
+        if !kept {
+            continue;
+        }
+        let id = format!("carried-{:03}", carried.units.len() + 1);
+        let old = unit["unit_id"].as_str().unwrap_or_default();
+        let owner = entries
+            .iter()
+            .filter(|entry| {
+                entry["id"]
+                    .as_str()
+                    .is_some_and(|owner| testrun_ledger_id_covers(old, owner))
+            })
+            .max_by_key(|entry| entry["id"].as_str().map_or(0, str::len));
+        if let Some(owner) = owner {
+            let mut entry = owner.clone();
+            entry["id"] = json!(id);
+            carried.selection.push(entry);
+        }
+        let mut copy = unit.clone();
+        copy["unit_id"] = json!(id);
+        copy["carried_from"] = json!(previous.display().to_string());
+        // The output files stay with the run that wrote them.
+        for stream in ["stdout", "stderr"] {
+            if let Some(path) = unit[stream].as_str() {
+                copy[stream] = json!(directory.join(path).display().to_string());
+            }
+        }
+        carried.units.push(copy);
+    }
+    input.carried = carried;
+}
+
+/// What a query-only run needs after the entry stage.
+struct QueryOnlyRun<'a> {
+    root: &'a Path,
+    run_dir: &'a Path,
+    run_id: String,
+    parsed: TestRunArgs,
+    stage: StageRecord,
+    head: Option<String>,
+    tree: Option<String>,
+    contract_digest: Option<String>,
+    task_contract_digest: Option<String>,
+    /// Why no commit to query could be named.
+    refused: Option<String>,
+}
+
+/// The commit of a run. A named `--head` decides, and HEAD stands in otherwise. A query-only run
+/// without `--head` takes the Task Final Commit of its task and never falls back to HEAD.
+fn testrun_entry_commit(
+    root: &Path,
+    args: &TestRunArgs,
+    evidence_only: bool,
+) -> Result<Option<String>, String> {
+    let task_commit = args
+        .prompt
+        .as_deref()
+        .zip(args.task.as_deref())
+        .filter(|_| evidence_only && args.head.is_none());
+    let Some((prompt, task)) = task_commit else {
+        let named = args
+            .head
+            .as_deref()
+            .and_then(|rev| testrun_git_output(root, &["rev-parse", "--verify", rev]));
+        return Ok(named.or_else(|| testrun_git_output(root, &["rev-parse", "HEAD"])));
+    };
+    std::fs::read_to_string(root.join(prompt))
+        .ok()
+        .and_then(|text| super::converge_check::consumer_final_commit(&text, task))
+        .and_then(|recorded| {
+            let revision = format!("{recorded}^{{commit}}");
+            testrun_git_output(root, &["rev-parse", "--verify", &revision])
+        })
+        .map(Some)
+        .ok_or_else(|| format!("the Task Final Commit of {task} is missing or is not a commit"))
+}
+
+/// The `--evidence-only` run. It asks the task-level query about the tree of its commit and writes
+/// the record. It never builds, launches or writes the shared index. A query that does not pass is
+/// one scope gap that carries the reason.
+fn testrun_query_only(run: QueryOnlyRun) -> ExitCode {
+    let queried = match (
+        run.parsed.prompt.as_deref(),
+        run.parsed.task.as_deref(),
+        run.head.as_deref(),
+    ) {
+        (Some(prompt), Some(task), Some(commit)) => {
+            super::test_evidence_query::query_task_evidence(
+                &super::test_evidence_query::TaskQueryRequest {
+                    root: run.root,
+                    prompt,
+                    task,
+                    commit,
+                },
+            )
+            .map_err(|miss| miss.task_miss_reason_text())
+        }
+        _ => Err(run
+            .refused
+            .unwrap_or_else(|| "no-run-record: the commit of HEAD cannot be resolved".to_owned())),
+    };
+    let (cited, issues) = match queried {
+        Ok(cited) => (
+            super::test_evidence_query::query_cited_run(cited),
+            Vec::new(),
+        ),
+        Err(reason) => (Default::default(), vec![testrun_unplaced_gap(reason)]),
+    };
+    let input = RunInput {
+        run_id: run.run_id,
+        args: run.parsed,
+        base: None,
+        head: run.head,
+        tree: run.tree,
+        stages: vec![run.stage],
+        selection: Vec::new(),
+        units: cited.units,
+        cases: cited.cases,
+        issues,
+        notes: Vec::new(),
+        selection_base: None,
+        build: None,
+        evidence: cited.evidence,
+        citations: cited.citations,
+        misses: BTreeMap::new(),
+        contract_digest: run.contract_digest,
+        task_contract_digest: run.task_contract_digest,
+        build_skipped: false,
+        carried: RetryCarry::default(),
+    };
+    match write_run_record(run.run_dir, &input) {
+        Ok(path) => {
+            println!("TEST_RUN: {}", path.display());
+            exit_code_for(&input.issues)
+        }
+        Err(error) => {
+            eprintln!("gal test-run: cannot write run record: {error}");
+            ExitCode::Error
+        }
+    }
+}
+
+/// What the entry stage reads: the base, the head, its tree, the uncommitted gap and why a
+/// query-only run could not name a commit.
+type EntryFacts = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<Issue>,
+    Option<String>,
+);
+
+fn testrun_resolve_entry(root: &Path, args: &TestRunArgs, evidence_only: bool) -> EntryFacts {
+    let resolve = |rev: &Option<String>| {
+        rev.as_deref()
+            .and_then(|rev| testrun_git_output(root, &["rev-parse", "--verify", rev]))
+    };
+    let named = resolve(&args.head);
+    // Compared before any later stage, because a build may rewrite files such as the lock.
+    let uncommitted = testrun_uncommitted_gap(root, args, named.as_deref());
+    let (head, refused) = match testrun_entry_commit(root, args, evidence_only) {
+        Ok(head) => (head, None),
+        Err(reason) => (None, Some(reason)),
+    };
+    let tree = head
+        .as_deref()
+        .and_then(|head| testrun_git_output(root, &["rev-parse", &format!("{head}^{{tree}}")]));
+    (resolve(&args.base), head, tree, uncommitted, refused)
+}
+
+fn testrun_execute(parsed: TestRunArgs, evidence_only: bool) -> ExitCode {
+    let root = match super::pipeline_execution::current_worktree_root() {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("gal test-run: cannot resolve worktree: {error}");
+            return ExitCode::Error;
+        }
+    };
+    let run_id = new_run_id();
+    let run_dir = run_dir_for(&root, parsed.prompt.as_deref(), &run_id);
+    let emit = |line: &str| {
+        use std::io::Write;
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+    };
+    let (stage, (base, head, tree, uncommitted, refused)) =
+        run_stage("entry", HEARTBEAT_INTERVAL, &emit, |_wait| {
+            testrun_resolve_entry(&root, &parsed, evidence_only)
+        });
+    let contract_digest = testrun_contract_digest(&root, &parsed);
+    let task_contract_digest = testrun_task_level_digest(&root, &parsed);
+    if evidence_only {
+        return testrun_query_only(QueryOnlyRun {
+            root: &root,
+            run_dir: &run_dir,
+            run_id,
+            parsed,
+            stage,
+            head,
+            tree,
+            contract_digest,
+            task_contract_digest,
+            refused,
+        });
+    }
+    let (precheck_stage, precheck) = run_stage("precheck", HEARTBEAT_INTERVAL, &emit, |_wait| {
+        super::test_engine_precheck::run_precheck(&super::test_engine_precheck::PrecheckRequest {
+            root: &root,
+            mode: testrun_version_mode(&parsed),
+            prompt: parsed.prompt.as_deref(),
+            base: base.as_deref(),
+            head: head.as_deref(),
+        })
+    });
+    let precheck_issues: Vec<Issue> = precheck
+        .into_iter()
+        .map(|issue| Issue {
+            kind: issue.kind,
+            unit_id: None,
+            path: issue.path,
+            symbol: None,
+            detail: Some(issue.detail),
+        })
+        .collect();
+    // The build and the units run only after a clean precheck, or when the build stage can still
+    // classify every path that the precheck reported. The selection always runs.
+    let buildable = precheck_issues.is_empty() || engine_precheck_defers(&root, &precheck_issues);
+    let request = super::test_engine_selection::SelectionRequest {
+        root: &root,
+        mode: parsed.mode,
+        prompt: parsed.prompt.as_deref(),
+        task: parsed.task.as_deref(),
+        base: base.as_deref(),
+        head: head.as_deref(),
+        previous: parsed.previous.as_deref(),
+    };
+    let (selection_stage, mut selected) =
+        run_stage("selection", HEARTBEAT_INTERVAL, &emit, |_wait| {
+            testrun_select(
+                &request,
+                !precheck_issues.is_empty(),
+                super::test_engine_selection::run_selection,
+            )
+        });
+    // The unclassified paths of the precheck are classified again with those of the selection.
+    testrun_merge_precheck(precheck_issues, &mut selected.issues);
+    let finished = testrun_finish_selected(
+        PreparedRun {
+            root: &root,
+            run_id,
+            args: parsed,
+            stages: vec![stage, precheck_stage, selection_stage],
+            base,
+            head,
+            tree,
+            uncommitted,
+            contract_digest,
+            task_contract_digest,
+            buildable,
+            selected,
+        },
+        &emit,
+    );
+    match finished {
+        Ok((path, input)) => {
+            println!("TEST_RUN: {}", path.display());
+            exit_code_for(&input.issues)
+        }
+        Err(error) => {
+            eprintln!("gal test-run: cannot write run record: {error}");
+            ExitCode::Error
+        }
+    }
+}
+
+/// A run whose selection is computed. `stages` ends with the selection stage.
+struct PreparedRun<'a> {
+    root: &'a Path,
+    run_id: String,
+    args: TestRunArgs,
+    stages: Vec<StageRecord>,
+    base: Option<String>,
+    head: Option<String>,
+    tree: Option<String>,
+    uncommitted: Option<Issue>,
+    contract_digest: Option<String>,
+    task_contract_digest: Option<String>,
+    /// False when the precheck found a scope that must not be built.
+    buildable: bool,
+    selected: super::test_engine_selection::Selection,
+}
+
+/// Builds, classifies the selection again after the build, runs the units, writes the run record
+/// and indexes its passed units. It prints no run record line.
+fn testrun_finish_selected(
+    prepared: PreparedRun,
+    emit: &(dyn Fn(&str) + Sync),
+) -> std::io::Result<(PathBuf, RunInput)> {
+    let PreparedRun {
+        root,
+        run_id,
+        args: parsed,
+        mut stages,
+        base,
+        head,
+        tree,
+        uncommitted,
+        contract_digest,
+        task_contract_digest,
+        buildable,
+        mut selected,
+    } = prepared;
+    let run_dir = run_dir_for(root, parsed.prompt.as_deref(), &run_id);
+    // Fixed before the build, because a build may rewrite files such as the lock.
+    let evidence_working_copy = buildable
+        && testrun_version_mode(&parsed) != RunMode::Task
+        && !super::test_engine_build::ebuild_worktree_is_clean(root);
+    // A task run whose unit list is known queries the shared index before the build. When every
+    // unit hits, no build runs.
+    let cited_before_build = if buildable && selected.issues.is_empty() && uncommitted.is_none() {
+        match (
+            parsed.prompt.as_deref(),
+            parsed.task.as_deref(),
+            head.as_deref(),
+        ) {
+            (Some(prompt), Some(task), Some(commit)) if parsed.mode == RunMode::Task => {
+                super::test_evidence_query::query_prebuild_reuse(
+                    &super::test_evidence_query::TaskQueryRequest {
+                        root,
+                        prompt,
+                        task,
+                        commit,
+                    },
+                    &selected.units,
+                )
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let build_skipped = cited_before_build.is_some();
+    let (engine, cases, reuse) = if let Some(cited) = cited_before_build {
+        let run = super::test_evidence_query::query_cited_run(cited);
+        (
+            super::test_engine_build::EngineOutcome {
+                units: run.units,
+                ..Default::default()
+            },
+            run.cases,
+            super::test_engine_units::ReuseReport {
+                evidence: run.evidence,
+                citations: run.citations,
+                misses: BTreeMap::new(),
+            },
+        )
+    } else if buildable {
+        match super::test_engine_build::ebuild_scope_root(root, parsed.prompt.as_deref()) {
+            Ok(scope_dir) => run_build_and_units(
+                &EngineContext {
+                    root,
+                    scope_dir: &scope_dir,
+                    run_id: &run_id,
+                    args: &parsed,
+                    head: head.as_deref(),
+                },
+                &mut selected,
+                emit,
+            ),
+            Err(error) => {
+                super::test_engine_selection::selection_build_inputs_reclassify(
+                    root,
+                    parsed.mode,
+                    None,
+                    &mut selected,
+                );
+                let failed = super::test_engine_build::EngineOutcome {
+                    issues: vec![Issue {
+                        kind: IssueKind::BuildFailed,
+                        unit_id: None,
+                        path: None,
+                        symbol: None,
+                        detail: Some(format!("engine scope unavailable: {error}")),
+                    }],
+                    ..Default::default()
+                };
+                (failed, BTreeMap::new(), Default::default())
+            }
+        }
+    } else {
+        super::test_engine_selection::selection_build_inputs_reclassify(
+            root,
+            parsed.mode,
+            None,
+            &mut selected,
+        );
+        (
+            super::test_engine_build::EngineOutcome::default(),
+            BTreeMap::new(),
+            Default::default(),
+        )
+    };
+    // The reclassification runs after the build, so its owners join the selection stage here. So
+    // do the processes that ran outside a stage, such as those of a selection the caller computed.
+    if let Some(stage) = stages.last_mut() {
+        stage.build_input_owners = std::mem::take(&mut selected.build_input_owners);
+        stage.processes.extend(STAGE_PROCESSES.take());
+    }
+    let platform = testrun_platform(root, engine.summary.as_ref());
+    // Units that the unit stage already computed keep that evidence. Any other unit ended without
+    // a job, so its evidence is computed here.
+    let mut evidence = reuse.evidence;
+    let remaining: Vec<UnitResult> = engine
+        .units
+        .iter()
+        .filter(|unit| !evidence.contains_key(&unit.unit_id))
+        .cloned()
+        .collect();
+    if let Some((toolchain, target_triple)) = platform.as_ref().filter(|_| !remaining.is_empty()) {
+        evidence.extend(super::test_evidence::evidence_for_units(
+            &super::test_evidence::EvidenceRequest {
+                root,
+                head: head.as_deref(),
+                working_copy: evidence_working_copy,
+                selection: &selected.units,
+                results: &remaining,
+                cases: &cases,
+                version_records: &engine.version_records,
+                toolchain,
+                target_triple,
+                environment: super::test_evidence::evidence_environment(std::env::vars()),
+            },
+        ));
+    }
+    let mut issues: Vec<Issue> = uncommitted.into_iter().collect();
+    issues.extend(selected.issues);
+    if build_skipped {
+        // Every selected unit was cited, so the ledger has nothing left to explain.
+        issues.extend(engine.issues);
+    } else {
+        testrun_ledger_units(&selected.units, &engine.units, engine.issues, &mut issues);
+    }
+    let mut input = RunInput {
+        run_id,
+        args: parsed,
+        base,
+        head,
+        tree,
+        stages: stages.into_iter().chain(engine.stages).collect(),
+        selection: selected.units,
+        units: engine.units,
+        cases,
+        issues,
+        notes: selected.notes,
+        selection_base: selected.selection_base,
+        build: engine.summary,
+        evidence,
+        citations: reuse.citations,
+        misses: reuse.misses,
+        contract_digest,
+        task_contract_digest,
+        build_skipped,
+        carried: RetryCarry::default(),
+    };
+    testrun_retry_carry(root, &mut input);
+    let path = write_run_record(&run_dir, &input)?;
+    if let Err(error) = super::test_evidence_index::index_record_run(
+        root,
+        &path,
+        &input.units,
+        &input.evidence,
+        &|unit_id| input.citations.contains_key(unit_id),
+    ) {
+        eprintln!("gal test-run: evidence index entries were not written: {error}");
+    }
+    Ok((path, input))
+}
+
+/// Runs a selection that the caller computed, through the same runner as `gal test-run`. The
+/// caller owns the precheck and the selection. Progress text goes to `emit`, and no run record
+/// line is printed. Returns the path of the run record and its content.
+pub(crate) fn run_selected(
+    root: &Path,
+    prompt: Option<&Path>,
+    mode: RunMode,
+    base: Option<&str>,
+    head: Option<&str>,
+    selected: super::test_engine_selection::Selection,
+    emit: &(dyn Fn(&str) + Sync),
+) -> Result<(PathBuf, RunInput), String> {
+    let args = TestRunArgs {
+        mode,
+        prompt: prompt.map(Path::to_path_buf),
+        task: None,
+        base: base.map(str::to_owned),
+        head: head.map(str::to_owned),
+        previous: None,
+    };
+    emit(&format!(
+        "test engine: running {} selected unit(s)",
+        selected.units.len()
+    ));
+    let (stage, (base, head, tree, uncommitted, _)) =
+        run_stage("entry", HEARTBEAT_INTERVAL, emit, |_wait| {
+            testrun_resolve_entry(root, &args, false)
+        });
+    // The caller selected already, so this stage only holds the owners that the build adds.
+    let (selection_stage, ()) = run_stage("selection", HEARTBEAT_INTERVAL, emit, |_wait| ());
+    let contract_digest = testrun_contract_digest(root, &args);
+    let task_contract_digest = testrun_task_level_digest(root, &args);
+    testrun_finish_selected(
+        PreparedRun {
+            root,
+            run_id: new_run_id(),
+            args,
+            stages: vec![stage, selection_stage],
+            base,
+            head,
+            tree,
+            uncommitted,
+            contract_digest,
+            task_contract_digest,
+            buildable: true,
+            selected,
+        },
+        emit,
+    )
+    .map_err(|error| format!("cannot write run record: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::cargo_test_commands::UnitKind;
+    use super::*;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    fn sample_input(issues: Vec<Issue>) -> RunInput {
+        RunInput {
+            run_id: "run-1".to_string(),
+            args: parse_args(&strings(&[
+                "test-run",
+                "--prompt",
+                "p.prompt.md",
+                "--mode",
+                "task",
+                "--task",
+                "alpha",
+            ]))
+            .unwrap(),
+            base: None,
+            head: Some("abc".to_string()),
+            tree: Some("def".to_string()),
+            stages: vec![StageRecord {
+                name: "entry".to_string(),
+                start: "2026-01-01T00:00:00.000Z".to_string(),
+                end: "2026-01-01T00:00:01.000Z".to_string(),
+                elapsed_ms: 1000,
+                wait_ms: 40,
+                build_input_owners: BTreeMap::new(),
+                processes: Vec::new(),
+            }],
+            units: vec![UnitResult {
+                unit_id: "u0".to_string(),
+                admission_seq: 0,
+                start: "s".to_string(),
+                end: "e".to_string(),
+                status: "passed".to_string(),
+                elapsed_ms: 5,
+                build_id: Some("b1".to_string()),
+                stdout: "out text".to_string(),
+                stderr: "err text".to_string(),
+            }],
+            selection: Vec::new(),
+            cases: BTreeMap::new(),
+            issues,
+            notes: Vec::new(),
+            selection_base: None,
+            build: None,
+            evidence: BTreeMap::new(),
+            citations: BTreeMap::new(),
+            misses: BTreeMap::new(),
+            contract_digest: None,
+            task_contract_digest: None,
+            build_skipped: false,
+            carried: RetryCarry::default(),
+        }
+    }
+
+    #[test]
+    fn record_ledger_notes_are_written_in_schema_one_and_omitted_when_empty() {
+        let dir = TempDir::new().unwrap();
+        let mut input = sample_input(Vec::new());
+        let without = write_run_record(&dir.path().join("without"), &input).unwrap();
+        assert!(read_record(&without).get("notes").is_none());
+        input.notes = ["src/a.rs", "docs/b.md"]
+            .map(|path| Note {
+                kind: NoteKind::NoTests,
+                path: path.to_string(),
+                detail: format!("detail of {path}"),
+            })
+            .to_vec();
+        let with = write_run_record(&dir.path().join("with"), &input).unwrap();
+        let record = read_record(&with);
+        assert_eq!(
+            record["notes"],
+            json!([
+                {"kind": "no-tests", "path": "src/a.rs", "detail": "detail of src/a.rs"},
+                {"kind": "no-tests", "path": "docs/b.md", "detail": "detail of docs/b.md"},
+            ])
+        );
+        assert_eq!(record["schema_version"], 1);
+        assert_eq!(record["issues"], json!([]));
+        assert_eq!(exit_code_for(&input.issues), ExitCode::Success);
+    }
+
+    #[test]
+    fn record_fence_cfg_unknown_notes_are_written_and_keep_the_exit_code() {
+        let dir = TempDir::new().unwrap();
+        let mut input = sample_input(Vec::new());
+        input.notes = [
+            (NoteKind::CfgUnknown, "feature gate"),
+            (NoteKind::NoTests, "disabled gate"),
+        ]
+        .map(|(kind, detail)| Note {
+            kind,
+            path: "src/a.rs".to_string(),
+            detail: detail.to_string(),
+        })
+        .to_vec();
+        let path = write_run_record(&dir.path().join("run"), &input).unwrap();
+        let record = read_record(&path);
+        assert_eq!(
+            record["notes"],
+            json!([
+                {"kind": "cfg-unknown", "path": "src/a.rs", "detail": "feature gate"},
+                {"kind": "no-tests", "path": "src/a.rs", "detail": "disabled gate"},
+            ])
+        );
+        assert_eq!(record["schema_version"], 1);
+        assert_eq!(record["issues"], json!([]));
+        assert_eq!(exit_code_for(&input.issues), ExitCode::Success);
+    }
+
+    fn read_record(path: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn retry_carry_unit(id: &str, key: Option<&str>, status: &str) -> Value {
+        let mut unit = json!({
+            "unit_id": id,
+            "status": status,
+            "stdout": format!("units/{id}/stdout.log"),
+            "stderr": format!("units/{id}/stderr.log"),
+        });
+        if let Some(key) = key {
+            unit["evidence"] = json!({"unit_key_digest": key});
+        }
+        unit
+    }
+
+    /// A previous record with these units and one selection entry per unit.
+    fn retry_carry_previous(dir: &Path, name: &str, units: Vec<Value>) -> PathBuf {
+        let selection: Vec<Value> = units
+            .iter()
+            .map(|unit| json!({"id": unit["unit_id"], "selector": unit["unit_id"]}))
+            .collect();
+        let run = dir.join(name);
+        std::fs::create_dir_all(&run).unwrap();
+        let record = json!({
+            "contract_digest": "v1:same",
+            "task_contract_digest": "v1-task:same",
+            "selection": selection,
+            "units": units,
+        });
+        let path = run.join("run.json");
+        std::fs::write(&path, record.to_string()).unwrap();
+        path
+    }
+
+    /// A retry run of one task that ran the unit with key `ran` again.
+    fn retry_carry_input(previous: &Path) -> RunInput {
+        let mut input = sample_input(Vec::new());
+        input.args.mode = RunMode::Failures;
+        input.args.previous = Some(previous.to_path_buf());
+        input.contract_digest = Some("v1:other-prompt".to_string());
+        input.task_contract_digest = Some("v1-task:same".to_string());
+        input.evidence = BTreeMap::from([("u0".to_string(), json!({"unit_key_digest": "ran"}))]);
+        input
+    }
+
+    #[test]
+    fn retry_carry_copies_a_unit_that_did_not_run_again() {
+        let dir = TempDir::new().unwrap();
+        let previous = retry_carry_previous(
+            dir.path(),
+            "first",
+            vec![
+                retry_carry_unit("unit-001", Some("ran"), "failed"),
+                retry_carry_unit("unit-002", Some("kept"), "passed"),
+            ],
+        );
+        let mut input = retry_carry_input(&previous);
+        testrun_retry_carry(dir.path(), &mut input);
+        let record = read_record(&write_run_record(&dir.path().join("retry"), &input).unwrap());
+        assert_eq!(record["issues"], json!([]));
+        let units = record["units"].as_array().unwrap();
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[1]["unit_id"], "carried-001");
+        assert_eq!(units[1]["status"], "passed");
+        assert_eq!(units[1]["evidence"]["unit_key_digest"], "kept");
+        assert_eq!(units[1]["carried_from"], previous.display().to_string());
+        assert_eq!(
+            record["selection"],
+            json!([{"id": "carried-001", "selector": "unit-002"}])
+        );
+        assert!(!dir.path().join("retry/units/carried-001").exists());
+    }
+
+    #[test]
+    fn retry_carry_copies_a_carried_unit_again() {
+        let dir = TempDir::new().unwrap();
+        let first = retry_carry_previous(
+            dir.path(),
+            "first",
+            vec![retry_carry_unit("unit-001", Some("kept"), "passed")],
+        );
+        let mut input = retry_carry_input(&first);
+        testrun_retry_carry(dir.path(), &mut input);
+        let second = write_run_record(&dir.path().join("second"), &input).unwrap();
+        let mut again = retry_carry_input(&second);
+        testrun_retry_carry(dir.path(), &mut again);
+        let record = read_record(&write_run_record(&dir.path().join("third"), &again).unwrap());
+        let units = record["units"].as_array().unwrap();
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[1]["unit_id"], "carried-001");
+        assert_eq!(units[1]["evidence"]["unit_key_digest"], "kept");
+        assert_eq!(units[1]["carried_from"], second.display().to_string());
+        assert_eq!(record["selection"][0]["id"], "carried-001");
+        assert_eq!(record["selection"][0]["selector"], "unit-001");
+    }
+
+    #[test]
+    fn retry_carry_unreadable_previous_record_reports_an_issue_without_a_unit() {
+        let dir = TempDir::new().unwrap();
+        let mut input = retry_carry_input(&dir.path().join("absent/run.json"));
+        testrun_retry_carry(dir.path(), &mut input);
+        let record = read_record(&write_run_record(&dir.path().join("retry"), &input).unwrap());
+        assert_eq!(record["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(record["issues"][0]["kind"], "retry-carry-unavailable");
+        assert_eq!(record["issues"][0]["unit_id"], Value::Null);
+        assert_eq!(record["units"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retry_carry_leaves_a_listing_unit_behind() {
+        let dir = TempDir::new().unwrap();
+        let previous = retry_carry_previous(
+            dir.path(),
+            "first",
+            vec![
+                retry_carry_unit("list-000", None, "passed"),
+                retry_carry_unit("unit-001", Some("kept"), "skipped"),
+            ],
+        );
+        let mut input = retry_carry_input(&previous);
+        testrun_retry_carry(dir.path(), &mut input);
+        assert_eq!(input.carried.units.len(), 1);
+        assert_eq!(
+            input.carried.units[0]["evidence"]["unit_key_digest"],
+            "kept"
+        );
+        assert_eq!(input.carried.selection.len(), 1);
+        assert_eq!(input.carried.selection[0]["selector"], "unit-001");
+    }
+
+    #[test]
+    fn record_writes_structure_and_unit_output_files() {
+        let dir = TempDir::new().unwrap();
+        let run_dir = dir.path().join("run-1");
+        let path = write_run_record(&run_dir, &sample_input(Vec::new())).unwrap();
+        assert_eq!(path, run_dir.join("run.json"));
+        let record = read_record(&path);
+        for key in [
+            "schema_version",
+            "run_id",
+            "mode",
+            "prompt",
+            "task",
+            "base",
+            "head",
+            "tree",
+            "target_triple",
+            "toolchain_identity",
+            "build_id",
+            "build_key",
+            "build_reused",
+            "slot",
+            "selection",
+            "stages",
+            "units",
+            "issues",
+        ] {
+            assert!(record.get(key).is_some(), "missing {key}");
+        }
+        assert_eq!(record["mode"], "task");
+        assert_eq!(record["stages"][0]["elapsed_ms"], 1000);
+        assert_eq!(record["stages"][0]["wait_ms"], 40);
+        assert_eq!(record["units"][0]["admission_seq"], 0);
+        assert_eq!(record["units"][0]["stdout"], "units/u0/stdout.log");
+        assert_eq!(
+            std::fs::read_to_string(run_dir.join("units/u0/stdout.log")).unwrap(),
+            "out text"
+        );
+        assert_eq!(
+            std::fs::read_to_string(run_dir.join("units/u0/stderr.log")).unwrap(),
+            "err text"
+        );
+    }
+
+    #[test]
+    fn record_task_level_digest_is_written_only_for_a_task_run() {
+        let dir = TempDir::new().unwrap();
+        let text = "# Plan\n\n## Requirements\n\n- one\n";
+        std::fs::write(dir.path().join("p.prompt.md"), text).unwrap();
+        let mut input = sample_input(Vec::new());
+        input.task_contract_digest = testrun_task_level_digest(dir.path(), &input.args);
+        let path = write_run_record(&dir.path().join("run"), &input).unwrap();
+        assert_eq!(
+            read_record(&path)["task_contract_digest"],
+            json!(pipeline::task_spec::task_contract_digest(text, "alpha"))
+        );
+        input.args.task = None;
+        assert_eq!(testrun_task_level_digest(dir.path(), &input.args), None);
+    }
+
+    /// A repo with two commits and a prompt whose text names the first commit as asked.
+    fn evidence_only_default_commit_repo(
+        record: impl Fn(&str, &str) -> String,
+    ) -> (TempDir, TestRunArgs, String, String) {
+        let dir = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let output = testrun_git_command(dir.path())
+                .args([
+                    "-c",
+                    "user.name=alpha",
+                    "-c",
+                    "user.email=a@example.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "-q", "-m", "first"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "--allow-empty", "-q", "-m", "second"]);
+        let second = git(&["rev-parse", "HEAD"]);
+        let task = format!("T-{:02}", 1);
+        std::fs::write(dir.path().join("p.prompt.md"), record(&task, &first)).unwrap();
+        let mut args = sample_input(Vec::new()).args;
+        args.task = Some(task);
+        (dir, args, first, second)
+    }
+
+    #[test]
+    fn evidence_only_default_commit_comes_from_the_task_bullet_or_the_status() {
+        let (dir, args, first, _) = evidence_only_default_commit_repo(|task, commit| {
+            format!("## Tasks\n\n- [x] {task} - done *({commit})*\n")
+        });
+        assert_eq!(
+            testrun_entry_commit(dir.path(), &args, true),
+            Ok(Some(first))
+        );
+        let (dir, args, first, _) = evidence_only_default_commit_repo(|task, commit| {
+            format!("## Tasks\n\n- [ ] {task} - open\n\n## Status\n\nTask Final Commit: {commit}\n")
+        });
+        assert_eq!(
+            testrun_entry_commit(dir.path(), &args, true),
+            Ok(Some(first))
+        );
+    }
+
+    #[test]
+    fn evidence_only_default_commit_missing_is_an_error_and_not_head() {
+        let (dir, args, _, _) = evidence_only_default_commit_repo(|task, _| {
+            format!("## Tasks\n\n- [ ] {task} - open\n")
+        });
+        let reason = testrun_entry_commit(dir.path(), &args, true).unwrap_err();
+        assert!(reason.contains("Task Final Commit"), "{reason}");
+    }
+
+    #[test]
+    fn evidence_only_default_commit_yields_to_a_named_head() {
+        let (dir, mut args, first, second) = evidence_only_default_commit_repo(|task, commit| {
+            format!("## Tasks\n\n- [x] {task} - done *({commit})*\n")
+        });
+        args.head = Some(second.clone());
+        assert_ne!(first, second);
+        assert_eq!(
+            testrun_entry_commit(dir.path(), &args, true),
+            Ok(Some(second))
+        );
+    }
+
+    #[test]
+    fn record_issue_kinds_are_the_closed_set_and_drive_exit_codes() {
+        let kinds = [
+            (IssueKind::ScopeGap, "scope-gap"),
+            (IssueKind::UnclassifiedPath, "unclassified-path"),
+            (IssueKind::BuildFailed, "build-failed"),
+            (IssueKind::ListFailed, "list-failed"),
+            (IssueKind::ZeroCases, "zero-cases"),
+            (IssueKind::UnsupportedHarness, "unsupported-harness"),
+            (IssueKind::CaseFailed, "case-failed"),
+            (IssueKind::Timeout, "timeout"),
+            (IssueKind::CleanupFailed, "cleanup-failed"),
+            (IssueKind::RetryCarryUnavailable, "retry-carry-unavailable"),
+        ];
+        assert_eq!(exit_code_for(&[]), ExitCode::Success);
+        for (kind, name) in kinds {
+            assert_eq!(kind.as_str(), name);
+            let issue = Issue {
+                kind,
+                unit_id: Some("u0".to_string()),
+                path: None,
+                symbol: None,
+                detail: Some("d".to_string()),
+            };
+            assert_eq!(exit_code_for(std::slice::from_ref(&issue)), ExitCode::Error);
+            let dir = TempDir::new().unwrap();
+            let path = write_run_record(dir.path(), &sample_input(vec![issue])).unwrap();
+            let record = read_record(&path);
+            assert_eq!(record["issues"][0]["kind"], name);
+            assert_eq!(record["issues"][0]["unit_id"], "u0");
+            assert!(record["issues"][0]["path"].is_null());
+            assert_eq!(record["issues"][0]["detail"], "d");
+        }
+    }
+
+    #[test]
+    fn record_locations_depend_on_prompt() {
+        let root = Path::new("root");
+        assert_eq!(
+            run_dir_for(root, Some(Path::new(".dev/plans/feat-x.prompt.md")), "r1"),
+            root.join(".dev/pipeline/feat-x/test-runs/r1")
+        );
+        assert_eq!(
+            run_dir_for(root, None, "r1"),
+            root.join(".dev/pipeline/test-runs/r1")
+        );
+    }
+
+    #[test]
+    fn record_case_unit_keeps_its_exact_case_name_in_schema_one() {
+        let dir = TempDir::new().unwrap();
+        let mut input = sample_input(Vec::new());
+        let without = write_run_record(&dir.path().join("without"), &input).unwrap();
+        assert!(read_record(&without)["units"][0].get("case").is_none());
+        input
+            .cases
+            .insert("u0".to_string(), "a::tests::a_case".to_string());
+        let with = write_run_record(&dir.path().join("with"), &input).unwrap();
+        let record = read_record(&with);
+        assert_eq!(record["units"][0]["case"], "a::tests::a_case");
+        assert_eq!(record["schema_version"], 1);
+    }
+
+    #[test]
+    fn record_write_failure_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "file").unwrap();
+        assert!(write_run_record(&blocker.join("run"), &sample_input(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn record_arg_parsing_requires_prompt_only_in_task_mode() {
+        assert!(parse_args(&strings(&["test-run", "--mode", "task", "--task", "alpha"])).is_err());
+        assert!(parse_args(&strings(&[
+            "test-run", "--mode", "affected", "--base", "a", "--head", "b"
+        ]))
+        .is_ok());
+        assert!(parse_args(&strings(&[
+            "test-run",
+            "--mode",
+            "failures",
+            "--previous",
+            "r.json",
+            "--base",
+            "a",
+            "--head",
+            "b"
+        ]))
+        .is_ok());
+        assert!(parse_args(&strings(&[
+            "test-run", "--mode", "failures", "--base", "a", "--head", "b"
+        ]))
+        .is_err());
+        assert!(parse_args(&strings(&["test-run", "--mode", "other"])).is_err());
+        assert!(parse_args(&strings(&["test-run", "--bogus"])).is_err());
+        assert!(parse_args(&strings(&["test-run"])).is_err());
+    }
+
+    #[test]
+    fn record_timestamp_formats_utc() {
+        assert_eq!(utc_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            utc_rfc3339(UNIX_EPOCH + Duration::from_millis(1_782_259_200_123)),
+            "2026-06-24T00:00:00.123Z"
+        );
+    }
+
+    #[test]
+    fn record_redecide_selection_base_is_written_in_schema_one_when_known() {
+        let dir = TempDir::new().unwrap();
+        let mut input = sample_input(Vec::new());
+        let without = write_run_record(&dir.path().join("without"), &input).unwrap();
+        assert!(read_record(&without).get("selection_base").is_none());
+        // A run that used a wider base writes that base beside its base option.
+        input.base = Some("narrow".to_string());
+        input.selection_base = Some("wide".to_string());
+        let with = write_run_record(&dir.path().join("with"), &input).unwrap();
+        let record = read_record(&with);
+        assert_eq!(record["selection_base"], "wide");
+        assert_eq!(record["base"], "narrow");
+        assert_eq!(record["schema_version"], 1);
+    }
+
+    #[test]
+    fn record_redecide_a_written_record_is_decided_again_by_a_failures_selection() {
+        use super::super::test_engine_selection::{
+            previous_failures, run_selection, SelectionRequest,
+        };
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let holder = TempDir::new().unwrap();
+        let config = holder.path().join("empty-config");
+        std::fs::write(&config, "").unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "head"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let prompt = PathBuf::from(".dev/plans/alpha.prompt.md");
+        let mut input = sample_input(Vec::new());
+        input.args.prompt = Some(prompt.clone());
+        input.head = Some(head.clone());
+        input.selection = ledger_selection(&["unit-001", "unit-002", "unit-003"]);
+        input.units = ledger_results(&["unit-001", "unit-002-0", "unit-002-1"]);
+        input.units[2].status = "timeout".to_owned();
+        input
+            .cases
+            .insert("unit-002-1".to_owned(), "slow_case".to_owned());
+        let mut timed_out = ledger_issue(IssueKind::Timeout, Some("unit-002-1"));
+        timed_out.symbol = Some("slow_case".to_owned());
+        let mut built = ledger_issue(IssueKind::BuildFailed, None);
+        built.path = Some(root.display().to_string());
+        input.issues = vec![timed_out, built, ledger_issue(IssueKind::ScopeGap, None)];
+        // A record of a task run has no base option, so its selection base is what a later run
+        // can widen to. A record without that field offers its base option.
+        for (option, selection_base, expected) in [
+            (None, Some(base.clone()), Some(&base)),
+            (Some(base.clone()), None, Some(&base)),
+            (None, None, None),
+        ] {
+            input.base = option;
+            input.selection_base = selection_base;
+            let run_dir = run_dir_for(root, Some(&prompt), "r1");
+            let path = write_run_record(&run_dir, &input).unwrap();
+            let (Ok(found) | Err(found)) =
+                previous_failures(root, &path, Some(&head), Some(&prompt));
+            let rows: Vec<(&str, Option<&str>)> = found
+                .reruns
+                .iter()
+                .map(|unit| (unit.id.as_str(), unit.filter.as_deref()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("unit-002", Some("slow_case")),
+                    ("unit-003", Some("unit-003"))
+                ]
+            );
+            assert_eq!(found.issues.len(), usize::from(expected.is_none()));
+            assert!(found.issues.iter().all(|issue| issue
+                .detail
+                .as_deref()
+                .unwrap()
+                .starts_with("ledger:")));
+            // The failures run over this record writes the base that its own diff started at.
+            let run = run_selection(&SelectionRequest {
+                root,
+                mode: RunMode::Failures,
+                prompt: Some(&prompt),
+                task: None,
+                base: Some(&head),
+                head: Some(&head),
+                previous: Some(&path),
+            });
+            let mut next = sample_input(Vec::new());
+            next.base = Some(head.clone());
+            next.selection_base = run.selection_base;
+            let written = write_run_record(&dir.path().join("next"), &next).unwrap();
+            assert_eq!(
+                read_record(&written)["selection_base"],
+                expected.unwrap_or(&head).as_str()
+            );
+        }
+    }
+
+    fn ledger_selection(ids: &[&str]) -> Vec<SelectionUnit> {
+        ids.iter()
+            .map(|id| {
+                let mut unit = SelectionUnit::test("pkg", "--lib", Some(id), &[], &[], "why");
+                unit.id = (*id).to_string();
+                unit
+            })
+            .collect()
+    }
+
+    fn ledger_results(ids: &[&str]) -> Vec<UnitResult> {
+        let template = sample_input(Vec::new()).units.remove(0);
+        ids.iter()
+            .map(|id| UnitResult {
+                unit_id: (*id).to_string(),
+                ..template.clone()
+            })
+            .collect()
+    }
+
+    fn ledger_issue(kind: IssueKind, unit_id: Option<&str>) -> Issue {
+        Issue {
+            kind,
+            unit_id: unit_id.map(str::to_owned),
+            path: None,
+            symbol: None,
+            detail: Some("seen".to_string()),
+        }
+    }
+
+    /// The unit id of each gap that the ledger adds after the issues it was given.
+    fn ledger_added(
+        selected: &[&str],
+        results: &[&str],
+        stage_issues: Vec<Issue>,
+    ) -> Vec<Option<String>> {
+        let given = stage_issues.len();
+        let mut issues = Vec::new();
+        testrun_ledger_units(
+            &ledger_selection(selected),
+            &ledger_results(results),
+            stage_issues,
+            &mut issues,
+        );
+        issues
+            .split_off(given)
+            .into_iter()
+            .map(|issue| {
+                assert_eq!(issue.kind, IssueKind::ScopeGap, "{issue:?}");
+                let detail = issue.detail.unwrap_or_default();
+                assert!(detail.starts_with("ledger: "), "{detail}");
+                issue.unit_id
+            })
+            .collect()
+    }
+
+    fn ledger_ids(ids: &[&str]) -> Vec<Option<String>> {
+        ids.iter().map(|id| Some((*id).to_string())).collect()
+    }
+
+    #[test]
+    fn ledger_result_under_the_unit_id_or_its_numeric_suffixes_covers_the_unit() {
+        let added = ledger_added(
+            &["unit-001", "unit-002", "unit-003", "unit-004"],
+            &[
+                "unit-001",
+                "unit-002-175",
+                "unit-003-0-12",
+                "unit-004-1-2-3",
+            ],
+            Vec::new(),
+        );
+        assert!(added.is_empty(), "{added:?}");
+    }
+
+    #[test]
+    fn ledger_issue_of_any_kind_under_the_unit_id_or_a_suffix_covers_the_unit() {
+        let added = ledger_added(
+            &["unit-001", "unit-002", "unit-003", "unit-004"],
+            &["unit-001"],
+            vec![
+                ledger_issue(IssueKind::BuildFailed, Some("unit-002")),
+                ledger_issue(IssueKind::ListFailed, Some("unit-003-1")),
+                ledger_issue(IssueKind::ScopeGap, Some("unit-004-0-2")),
+            ],
+        );
+        assert!(added.is_empty(), "{added:?}");
+    }
+
+    #[test]
+    fn ledger_id_that_only_starts_like_the_unit_id_does_not_cover_it() {
+        for other in [
+            "unit-00",
+            "unit-0010",
+            "unit-0010-1",
+            "unit-001-",
+            "unit-001--1",
+            "unit-001-1-",
+            "unit-001-a",
+            "unit-001-1a",
+            "unit-001-1-a",
+            "unit-001x",
+            "unit-001_1",
+            "unit-001.1",
+            "list-001",
+            "xunit-001",
+            "",
+        ] {
+            let by_result =
+                ledger_added(&["unit-001", "unit-002"], &["unit-002", other], Vec::new());
+            assert_eq!(by_result, ledger_ids(&["unit-001"]), "result {other:?}");
+            let by_issue = ledger_added(
+                &["unit-001", "unit-002"],
+                &["unit-002"],
+                vec![ledger_issue(IssueKind::CaseFailed, Some(other))],
+            );
+            assert_eq!(by_issue, ledger_ids(&["unit-001"]), "issue {other:?}");
+        }
+    }
+
+    #[test]
+    fn ledger_selected_ids_that_prefix_each_other_are_covered_separately() {
+        let selected = ["unit-100", "unit-1000"];
+        assert_eq!(
+            ledger_added(&selected, &["unit-1000"], Vec::new()),
+            ledger_ids(&["unit-100"])
+        );
+        assert_eq!(
+            ledger_added(&selected, &["unit-100-0"], Vec::new()),
+            ledger_ids(&["unit-1000"])
+        );
+    }
+
+    #[test]
+    fn ledger_every_uncovered_unit_beside_a_covered_one_gets_its_own_gap() {
+        // An issue without a unit id explains nothing once one unit is covered.
+        let added = ledger_added(
+            &["unit-001", "unit-002", "unit-003"],
+            &[],
+            vec![
+                ledger_issue(IssueKind::BuildFailed, Some("unit-002")),
+                ledger_issue(IssueKind::BuildFailed, None),
+            ],
+        );
+        assert_eq!(added, ledger_ids(&["unit-001", "unit-003"]));
+    }
+
+    #[test]
+    fn ledger_gap_of_a_unit_names_its_command() {
+        let mut selected = ledger_selection(&["unit-001", "unit-002"]);
+        selected[1].kind = UnitKind::Command;
+        selected[1].command = "node check.mjs".to_string();
+        let mut issues = Vec::new();
+        testrun_ledger_units(
+            &selected,
+            &ledger_results(&["unit-001"]),
+            Vec::new(),
+            &mut issues,
+        );
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(
+            issues[0].detail.as_deref(),
+            Some("ledger: selected unit unit-002 has no result and no issue: node check.mjs")
+        );
+        assert_eq!(issues[0].path, None);
+    }
+
+    #[test]
+    fn ledger_no_covered_unit_with_a_stage_issue_without_a_unit_adds_nothing() {
+        for kind in [IssueKind::BuildFailed, IssueKind::ListFailed] {
+            let added = ledger_added(
+                &["unit-001", "unit-002"],
+                &["list-000"],
+                vec![ledger_issue(kind, None)],
+            );
+            assert!(added.is_empty(), "{kind:?}: {added:?}");
+        }
+    }
+
+    #[test]
+    fn ledger_no_covered_unit_and_no_stage_reason_adds_one_gap_for_the_run() {
+        for stage_issues in [
+            Vec::new(),
+            vec![ledger_issue(IssueKind::ListFailed, Some("list-000"))],
+        ] {
+            let added = ledger_added(
+                &["unit-001", "unit-002", "unit-003"],
+                &["list-000"],
+                stage_issues,
+            );
+            assert_eq!(added, [None]);
+        }
+        assert_eq!(ledger_added(&["unit-001"], &[], Vec::new()), [None]);
+    }
+
+    #[test]
+    fn ledger_run_without_a_selected_unit_adds_nothing() {
+        assert!(ledger_added(&[], &[], Vec::new()).is_empty());
+        let added = ledger_added(
+            &[],
+            &["list-000"],
+            vec![ledger_issue(IssueKind::BuildFailed, None)],
+        );
+        assert!(added.is_empty(), "{added:?}");
+    }
+
+    #[test]
+    fn ledger_earlier_issues_neither_cover_nor_excuse_a_unit() {
+        // A failures run reports a deleted previous failure under the id it had in that run.
+        let earlier = vec![
+            ledger_issue(IssueKind::ScopeGap, Some("unit-001")),
+            ledger_issue(IssueKind::UnclassifiedPath, None),
+        ];
+        let selected = ledger_selection(&["unit-001", "unit-002"]);
+        let mut one = earlier.clone();
+        testrun_ledger_units(
+            &selected,
+            &ledger_results(&["unit-002"]),
+            Vec::new(),
+            &mut one,
+        );
+        assert_eq!(one.len(), 3, "{one:?}");
+        assert_eq!(one[2].unit_id.as_deref(), Some("unit-001"));
+        let mut none = earlier;
+        testrun_ledger_units(&selected, &[], Vec::new(), &mut none);
+        assert_eq!(none.len(), 3, "{none:?}");
+        assert_eq!(none[2].unit_id, None);
+    }
+
+    #[test]
+    fn record_unit_ledger_gaps_follow_the_kept_issues_and_fail_the_run() {
+        let dir = TempDir::new().unwrap();
+        let mut input = sample_input(Vec::new());
+        input.selection = ledger_selection(&["u0", "u1"]);
+        let mut issues = vec![ledger_issue(IssueKind::ScopeGap, None)];
+        testrun_ledger_units(
+            &input.selection,
+            &input.units,
+            vec![ledger_issue(IssueKind::BuildFailed, None)],
+            &mut issues,
+        );
+        input.issues = issues;
+        let path = write_run_record(&dir.path().join("run"), &input).unwrap();
+        let record = read_record(&path);
+        assert_eq!(
+            record["issues"],
+            json!([
+                {"kind": "scope-gap", "unit_id": null, "path": null, "symbol": null,
+                 "detail": "seen"},
+                {"kind": "build-failed", "unit_id": null, "path": null, "symbol": null,
+                 "detail": "seen"},
+                {"kind": "scope-gap", "unit_id": "u1", "path": null, "symbol": null,
+                 "detail": "ledger: selected unit u1 has no result and no issue: \
+                            cargo test -p pkg --lib u1"},
+            ])
+        );
+        assert_eq!(record["selection"].as_array().unwrap().len(), 2);
+        assert_eq!(record["units"].as_array().unwrap().len(), 1);
+        assert_eq!(record["schema_version"], 1);
+        assert_eq!(exit_code_for(&input.issues), ExitCode::Error);
+    }
+
+    #[test]
+    fn record_unit_ledger_covered_run_keeps_an_empty_issue_list_and_succeeds() {
+        let dir = TempDir::new().unwrap();
+        let mut input = sample_input(Vec::new());
+        input.selection = ledger_selection(&["u0"]);
+        testrun_ledger_units(
+            &input.selection,
+            &input.units,
+            Vec::new(),
+            &mut input.issues,
+        );
+        let path = write_run_record(&dir.path().join("run"), &input).unwrap();
+        assert_eq!(read_record(&path)["issues"], json!([]));
+        assert_eq!(exit_code_for(&input.issues), ExitCode::Success);
+    }
+
+    /// A fixture with an empty git config and a repository of `files` in one commit. The returned
+    /// closure runs git there and reads no config of the machine.
+    fn ledger_compile_tree_repo(
+        files: &[(&str, &str)],
+    ) -> (TempDir, PathBuf, impl Fn(&[&str]) -> String) {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("gitconfig");
+        std::fs::write(&config, "").unwrap();
+        let root = dir.path().join("repo");
+        for (path, text) in files {
+            let target = root.join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, text).unwrap();
+        }
+        let directory = root.clone();
+        let git = move |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&directory)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        (dir, root, git)
+    }
+
+    fn ledger_compile_tree_args(mode: &str, head: &str) -> TestRunArgs {
+        let mut args = vec!["test-run", "--mode", mode, "--base", head, "--head", head];
+        if mode == "failures" {
+            args.extend(["--previous", "run.json"]);
+        }
+        parse_args(&strings(&args)).unwrap()
+    }
+
+    #[test]
+    fn ledger_compile_tree_difference_is_one_gap_in_affected_and_failures_modes() {
+        let (_dir, root, git) = ledger_compile_tree_repo(&[
+            ("src/lib.rs", "pub const A: u8 = 1;\n"),
+            (".dev/state.md", "state\n"),
+        ]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let gap = |mode: &str| {
+            testrun_uncommitted_gap(&root, &ledger_compile_tree_args(mode, &head), Some(&head))
+        };
+        std::fs::write(root.join(".dev/state.md"), "state two\n").unwrap();
+        assert!(gap("affected").is_none());
+        assert!(gap("failures").is_none());
+        std::fs::write(root.join("src/lib.rs"), "pub const A: u8 = 2;\n").unwrap();
+        for mode in ["affected", "failures"] {
+            let found = gap(mode).unwrap();
+            assert_eq!(found.kind, IssueKind::ScopeGap);
+            assert_eq!(
+                (found.unit_id, found.path, found.symbol),
+                (None, None, None)
+            );
+            let detail = found.detail.unwrap();
+            assert!(detail.starts_with("uncommitted: "), "{detail}");
+            assert!(detail.contains(&head), "{detail}");
+        }
+        let task = parse_args(&strings(&[
+            "test-run",
+            "--mode",
+            "task",
+            "--prompt",
+            "p.prompt.md",
+            "--task",
+            "alpha",
+        ]))
+        .unwrap();
+        assert!(testrun_uncommitted_gap(&root, &task, Some(&head)).is_none());
+        // The pipeline retry selects in failures mode for a task.
+        let retry = TestRunArgs {
+            task: Some("alpha".to_owned()),
+            ..ledger_compile_tree_args("failures", &head)
+        };
+        assert!(testrun_uncommitted_gap(&root, &retry, Some(&head)).is_some());
+    }
+
+    #[test]
+    fn ledger_compile_tree_head_option_that_names_no_object_is_a_gap() {
+        let (_dir, root, _git) = ledger_compile_tree_repo(&[("src/lib.rs", "\n")]);
+        let args = ledger_compile_tree_args("affected", "no-such-head");
+        let detail = testrun_uncommitted_gap(&root, &args, None)
+            .unwrap()
+            .detail
+            .unwrap();
+        assert!(
+            detail.starts_with("uncommitted: ") && detail.contains("no-such-head"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn ledger_compile_tree_snapshot_tree_as_the_head_is_no_gap() {
+        let (dir, root, git) = ledger_compile_tree_repo(&[
+            ("src/lib.rs", "pub const A: u8 = 1;\n"),
+            (".dev/project.md", "project\n"),
+        ]);
+        std::fs::write(root.join("src/lib.rs"), "pub const A: u8 = 2;\n").unwrap();
+        std::fs::write(root.join("src/new.rs"), "pub const B: u8 = 2;\n").unwrap();
+        // A snapshot of the working copy outside `.dev`, built in an index of its own.
+        let index = dir.path().join("snapshot.index");
+        let snapshot = |args: &[&str]| {
+            let output = testrun_git_command(&root)
+                .env("GIT_INDEX_FILE", &index)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("gitconfig"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        snapshot(&["read-tree", "HEAD"]);
+        snapshot(&["add", "-A", "--", ".", ":(exclude).dev"]);
+        let tree = snapshot(&["write-tree"]);
+        let args = ledger_compile_tree_args("affected", &tree);
+        assert!(testrun_uncommitted_gap(&root, &args, Some(&tree)).is_none());
+        // The snapshot leaves `.dev` at the head, so a change there that a compiler can read
+        // still differs.
+        std::fs::write(root.join(".dev/project.md"), "project two\n").unwrap();
+        assert!(testrun_uncommitted_gap(&root, &args, Some(&tree)).is_some());
+        let head = git(&["rev-parse", "HEAD"]);
+        assert!(testrun_uncommitted_gap(&root, &args, Some(&head)).is_some());
+    }
+
+    fn ledger_compile_tree_issue(kind: IssueKind, path: Option<&str>, detail: &str) -> Issue {
+        Issue {
+            kind,
+            unit_id: None,
+            path: path.map(str::to_owned),
+            symbol: None,
+            detail: Some(detail.to_owned()),
+        }
+    }
+
+    #[test]
+    fn ledger_compile_tree_merge_writes_a_repeated_precheck_issue_once() {
+        use IssueKind::{ScopeGap, UnclassifiedPath};
+        let issue = ledger_compile_tree_issue;
+        let rows = |issues: &[Issue]| {
+            issues
+                .iter()
+                .map(|issue| {
+                    (
+                        issue.kind.as_str(),
+                        issue.path.clone(),
+                        issue.detail.clone().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let selected = vec![
+            issue(UnclassifiedPath, Some("a.txt"), "selected a"),
+            issue(ScopeGap, None, "same words"),
+            issue(ScopeGap, Some("b.rs"), "selected b"),
+        ];
+        let mut merged = selected.clone();
+        testrun_merge_precheck(
+            vec![
+                issue(UnclassifiedPath, Some("a.txt"), "other words"),
+                issue(ScopeGap, None, "same words"),
+            ],
+            &mut merged,
+        );
+        assert_eq!(rows(&merged), rows(&selected));
+        let distinct = vec![
+            issue(ScopeGap, Some("a.txt"), "another kind"),
+            issue(ScopeGap, Some("c.rs"), "another path"),
+            issue(ScopeGap, None, "first dirty reason"),
+            issue(ScopeGap, None, "second dirty reason"),
+            issue(UnclassifiedPath, None, "same words"),
+        ];
+        let mut merged = selected.clone();
+        testrun_merge_precheck(distinct.clone(), &mut merged);
+        assert_eq!(rows(&merged), [rows(&selected), rows(&distinct)].concat());
+    }
+
+    #[test]
+    fn ledger_compile_tree_selection_panic_after_a_precheck_issue_becomes_an_issue() {
+        use super::super::test_engine_selection::{Selection, SelectionRequest};
+        fn failing(_: &SelectionRequest) -> Selection {
+            panic!("selection broke")
+        }
+        let root = TempDir::new().unwrap();
+        let request = SelectionRequest {
+            root: root.path(),
+            mode: RunMode::Affected,
+            prompt: None,
+            task: None,
+            base: Some("abc"),
+            head: Some("abc"),
+            previous: None,
+        };
+        let stopped = testrun_select(&request, true, failing);
+        assert!(stopped.units.is_empty());
+        assert_eq!(stopped.selection_base.as_deref(), Some("abc"));
+        assert_eq!(stopped.issues.len(), 1);
+        assert!(stopped.issues[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .ends_with("selected nothing: selection broke"));
+        assert!(std::panic::catch_unwind(|| testrun_select(&request, false, failing)).is_err());
+    }
+
+    #[test]
+    fn ledger_compile_tree_record_of_a_stopped_retry_keeps_the_reruns_and_the_wider_base() {
+        use super::super::test_engine_selection::{run_selection, SelectionRequest};
+        let module = [
+            "pub ",
+            "fn",
+            " alpha() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    ",
+            "fn",
+            " a_case() {}\n}\n",
+        ]
+        .concat();
+        let (_dir, root, git) = ledger_compile_tree_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+            ),
+            ("src/lib.rs", "mod a;\n"),
+            ("src/a.rs", module.as_str()),
+        ]);
+        let wider = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "second"]);
+        let second = git(&["rev-parse", "HEAD"]);
+        let prompt = PathBuf::from(".dev/plans/alpha.prompt.md");
+        std::fs::create_dir_all(root.join(".dev/plans")).unwrap();
+        std::fs::write(
+            root.join(&prompt),
+            "## Tasks\n- [ ] alpha - body\n\n## Status\n",
+        )
+        .unwrap();
+        let mut unit = SelectionUnit::test("fixture", "--lib", Some("a::"), &[], &[], "why");
+        unit.id = "unit-001".to_owned();
+        let mut one = sample_input(vec![ledger_compile_tree_issue(
+            IssueKind::ScopeGap,
+            None,
+            "incomplete",
+        )]);
+        one.args.prompt = Some(prompt.clone());
+        one.head = Some(first.clone());
+        one.selection_base = Some(wider.clone());
+        one.selection = vec![unit.clone()];
+        one.units = ledger_results(&["unit-001"]);
+        one.units[0].status = "failed".to_owned();
+        let one = write_run_record(&run_dir_for(&root, Some(&prompt), "r1"), &one).unwrap();
+        let request = |base, head, previous| SelectionRequest {
+            root: &root,
+            mode: RunMode::Failures,
+            prompt: Some(prompt.as_path()),
+            task: Some("alpha"),
+            base: Some(base),
+            head: Some(head),
+            previous: Some(previous),
+        };
+        // The retry that a precheck issue stops selects, and runs nothing.
+        let mut stopped = testrun_select(&request(&first, &second, &one), true, run_selection);
+        testrun_merge_precheck(
+            vec![ledger_compile_tree_issue(
+                IssueKind::ScopeGap,
+                Some("scratch.txt"),
+                "dirty",
+            )],
+            &mut stopped.issues,
+        );
+        let mut issues = stopped.issues;
+        testrun_ledger_units(&stopped.units, &[], Vec::new(), &mut issues);
+        let mut two = sample_input(issues);
+        two.args.prompt = Some(prompt.clone());
+        two.head = Some(second.clone());
+        two.selection_base = stopped.selection_base;
+        two.selection = stopped.units;
+        two.units = Vec::new();
+        let two = write_run_record(&run_dir_for(&root, Some(&prompt), "r2"), &two).unwrap();
+        let three = run_selection(&request(&second, &second, &two));
+        assert_eq!(three.selection_base, Some(wider));
+        assert!(
+            three
+                .units
+                .iter()
+                .any(|found| found.command == unit.command),
+            "{:?}",
+            three.units
+        );
+    }
+
+    #[test]
+    fn heartbeat_emits_one_line_per_injected_interval() {
+        let lines = Mutex::new(Vec::<String>::new());
+        let emit = |line: &str| lines.lock().unwrap().push(line.to_string());
+        let (stage, ()) = run_stage("build", Duration::from_millis(40), &emit, |_| {
+            std::thread::sleep(Duration::from_millis(230));
+        });
+        let lines = lines.into_inner().unwrap();
+        assert!(
+            (4..=6).contains(&lines.len()),
+            "unexpected heartbeat count {lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .all(|line| line.starts_with("TEST_RUN_HEARTBEAT: build ")));
+        assert!(stage.elapsed_ms >= 230);
+        assert_eq!(stage.name, "build");
+    }
+
+    #[test]
+    fn heartbeat_is_silent_for_stages_shorter_than_the_interval() {
+        let lines = Mutex::new(Vec::<String>::new());
+        let emit = |line: &str| lines.lock().unwrap().push(line.to_string());
+        let (stage, value) = run_stage("entry", Duration::from_secs(30), &emit, |wait| {
+            wait.fetch_add(7, Ordering::Relaxed);
+            3
+        });
+        assert_eq!(value, 3);
+        assert_eq!(stage.wait_ms, 7);
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn run_selected_writes_the_run_record_for_a_given_selection() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"selected\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            concat!("#[test]\n", "fn", " marker() {}\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n.dev/\n").unwrap();
+        assert!(Command::new("cargo")
+            .current_dir(root)
+            .args(["generate-lockfile", "--offline"])
+            .status()
+            .unwrap()
+            .success());
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=no-hooks-here",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        ] {
+            assert!(testrun_git_command(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let mut selected = super::super::test_engine_selection::Selection::default();
+        let mut unit = SelectionUnit::test("selected", "--lib", None, &[], &[], "given");
+        unit.id = "unit-001".to_owned();
+        selected.units.push(unit);
+        let lines = Mutex::new(Vec::<String>::new());
+        let emit = |line: &str| lines.lock().unwrap().push(line.to_string());
+        let (path, input) = run_selected(
+            root,
+            None,
+            RunMode::Affected,
+            Some("HEAD"),
+            Some("HEAD"),
+            selected,
+            &emit,
+        )
+        .unwrap();
+        let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(path.starts_with(root.join(".dev")), "{}", path.display());
+        assert_eq!(record["run_id"], input.run_id.as_str());
+        assert_eq!(record["mode"], "affected");
+        assert_eq!(
+            record["selection"][0]["command"],
+            "cargo test -p selected --lib"
+        );
+        assert!(
+            input
+                .units
+                .iter()
+                .any(|unit| unit.unit_id.starts_with("unit-001") && unit.status == "passed"),
+            "{record}"
+        );
+        assert!(input.issues.is_empty(), "{:?}", input.issues);
+        let lines = lines.into_inner().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "test engine: running 1 selected unit(s)"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.starts_with("TEST_RUN:")),
+            "{lines:?}"
+        );
+    }
+}

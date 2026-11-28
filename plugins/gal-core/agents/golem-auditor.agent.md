@@ -116,13 +116,15 @@ Use schema version 1. Follow the receipt format and key set in the injected disp
 
 Keep finding and premise IDs stable during delta reviews. Carry forward unresolved findings that remain in scope. Mark each finding `open`, `fixed`, or `dismissed` and include evidence. Record every required verification gate.
 
-From repair round 2 onward, start the re-review with the repair diff and the consumers it affects. Re-verify every unresolved finding and run the full security checks. Record an `origin` for each finding using the active task contract. Leave out formatting and style items already covered by `cargo fmt`, `cargo clippy`, or the writing checker.
+From repair round 2 onward, start the re-review with the repair diff and the consumers it affects. Re-verify every unresolved finding and limit security checks to the changed code. Record an `origin` for each finding using the active task contract. Leave out formatting and style items already covered by `cargo fmt`, `cargo clippy`, or the writing checker.
 
 Do not infer a safety pass from missing findings or prose.
 
 For pipeline-bound audit dispatches (`MODE: bound`, `DISPATCH_KIND: pipeline-phase`, `PIPELINE_PHASE: audit`, `TASK_SCOPE: T-NN`), write the complete task-scoped `### [T-NN] YYYY-MM-DD` subsection payload into the injected receipt file (`<task>-audit.receipt.md`) with receipt-only payload ownership. Direct execution-prompt edits are strictly prohibited in pipeline-bound mode; the control node validates and places the payload into `## Review Results`. The AUDITOR must not change workdir files.
 
 Include a `Timing` field listing the command, duration, and unit for each command you executed. Record `NotRun` for commands owned by another role that you did not execute. Timing is diagnostic only and does not determine the verdict.
+
+AUDITOR does not run test commands. Cite TESTER evidence for test results, and record tests as `NotRun` in the `Timing` field.
 
 Template for receipt payload (dispatched pipeline-bound mode):
 

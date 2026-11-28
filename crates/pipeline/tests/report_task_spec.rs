@@ -20,6 +20,7 @@ fn criterion_specs_preserve_version_one_and_list_bound_combinations() {
     let template = r#"## Tasks
 
 - [ ] {T1} — Exercise behavior.
+  - **Files**: `src/a.rs`
 
 ## Test Plan
 
@@ -88,6 +89,50 @@ fn criterion_specs_preserve_version_one_and_list_bound_combinations() {
             .markdown;
     assert_eq!(audit_empty, audit_populated);
     assert!(audit_populated.contains("schema_version=1"));
+}
+
+fn evidence_input<'a>(body: &'a str, task: &'a str) -> TaskSpecInput<'a> {
+    TaskSpecInput {
+        task_scope: task,
+        phase: "test",
+        prompt_path: "plan.prompt.md",
+        prompt_body: body,
+        generated: "date",
+        git_branch: "branch",
+        git_head: "head",
+        convention_hints: None,
+        receipt_path: None,
+        agent_contract_body: None,
+        fix_mode: false,
+    }
+}
+
+#[test]
+fn canonical_wrapper_evidence_spec_lists_only_files_paths() {
+    let task = plan_id("T", 1);
+    let body = format!(
+        "## Tasks\n\n- [ ] {task} — Exercise behavior.\n  - **Files**: `src/a.rs`\n  - **Change**: `src/narrative.rs`\n"
+    );
+    let spec =
+        assemble_plan_task_spec_with_evidence(&evidence_input(&body, &task), Some(binding(vec![])))
+            .unwrap()
+            .markdown;
+    assert!(spec.contains("- `src/a.rs`"), "{spec}");
+    assert!(!spec.contains("- `src/narrative.rs`"), "{spec}");
+    assert!(spec.contains("Pipeline Evidence"), "{spec}");
+}
+
+#[test]
+fn canonical_wrapper_evidence_spec_refuses_missing_files() {
+    let task = plan_id("T", 1);
+    let body = format!(
+        "## Tasks\n\n- [ ] {task} — Exercise behavior.\n  - **Change**: `src/narrative.rs`\n"
+    );
+    assert!(assemble_plan_task_spec_with_evidence(
+        &evidence_input(&body, &task),
+        Some(binding(vec![])),
+    )
+    .is_err());
 }
 
 fn plan_id(prefix: &str, number: u32) -> String {

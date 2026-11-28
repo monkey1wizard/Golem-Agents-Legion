@@ -74,6 +74,10 @@ cli        ─> gal-foundation, mcp, projection, dispatch, pipeline, gal-engine 
 | `gal-engine` | Workflow CLI primitives: canonical root rendering (`~/.gal/plugins/gal/`), CLI types, doctor checks, Git filter hooks. | Must not project files directly to external tool paths or call `dispatch` or `pipeline`. |
 | `cli` | Executable entry point: argument parsing, `gal doctor` aggregation, adapter generation (`render.rs`), and internal verification gates. | Must not bypass preflight validation or access internal crate structures across boundaries. |
 
+### Task File Set Parser
+
+`pipeline::task_spec::parse_plan_task_files` in [`task_spec`](../crates/pipeline/src/task_spec.rs) is the only parser that turns a plan task's **Files** field into a file set. It reads the task's **Files** field and returns the paths or an error. Plan task specification assembly and fix authority extraction in the `pipeline` crate call it. The boundary, prompt, refining, preflight, documentation route, dispatch, driver, converge, recovery, and report capture code in the `cli` crate uses it directly or through those entries. Generic task assembly and generic path extraction remain separate for raw specs. The accepted forms and the behavior of each consumer are described in [Task File Sets And Criterion Freeze](workflows.md#task-file-sets-and-criterion-freeze).
+
 ### Repository Structure and Protected Paths
 
 ```text
@@ -113,6 +117,8 @@ Golem-Agents-Legion/
 
 `source-worktree` validation uses an immutable executable under the canonical worktree. `downstream-installed` repositories use the package-manager-installed executable. Only the package manager may install or promote the shared executable. `CoordinatorState.execution_binding` is the only durable binding authority. Trusted receipts carry its digest.
 
+In a GAL checkout, valid `usage` write commands `begin`, `end`, `criterion-result`, `correction`, `collect`, and `assess` hand off to the `source-worktree` executable. `usage report` and invalid arguments do not hand off. As with other trust-bearing commands, the executable binding follows the checkout containing the current working directory, not the `--worktree` argument.
+
 ```text
 (start) a gal command needs a trusted executable
   │
@@ -142,6 +148,16 @@ Golem-Agents-Legion/
               (end √) continue with the new generation
 ```
 
+#### Source Archives and Closure
+
+- An archive proof classes each item as a live source, a historical version, or a link descriptor. A version 1 proof keeps its original digest.
+- Each recorded plan or prompt version is verified from its recorded snapshot, the identical current file, or a blob from the run's base commit or a later commit. A run without a recorded base searches the committed history. A preflight receipt rewritten after entry is verified from the bytes that the entry record embeds. A missing or tampered version refuses the archive. Live receipt, log, and spec digests stay strict.
+- A link inside a task's `red-proof` directory is archived as a descriptor when the task has an attempt record, every attempt has terminated, and no record names the link as a source. The target content is not archived, and cleanup removes only the link node. Other links stay refused.
+- A terminated host attempt can be archived, including one whose task and phase are both `finalize-review`. When the shared prompt snapshot of a terminated attempt no longer matches its recorded digest, the current content is archived. An abandoned `finalize-review` attempt can be archived without its receipt. An unterminated `finalize-review` attempt refuses the archive.
+- A closure marker records its boundary. A `pipeline-clean` closure covers its plan scope, and a `worktree-remove` closure covers the whole worktree. A later `pipeline-clean` archive does not narrow a whole-worktree closure. An older marker without a boundary covers the whole worktree unless a single verifiable proof shows a narrower boundary.
+- A gate applies a closure by the plan scope that it resolved for its target, not by the receipt path. A failed evidence capture leaves the gate result unchanged and is not reported as saved.
+- A main checkout without a run association accepts a prior worktree proof only when the proof is verified and not revoked, matches the run, scope, and Git common directory, and its closure markers still match. Sources of the removed worktree come from that proof unchanged.
+
 ### Pipeline Attempt Ownership
 
 #### Host-Subagent Attempt and Coordinator Binding
@@ -150,7 +166,7 @@ Host-subagent execution is host-managed and participates in pipeline authority w
 
 Under guarded continuation, the host-subagent resume is bound to the coordinator's durable checkpoint publication. The driver emits the exact binding consumed by the `resume_host_subagent` JSON action. Legacy close uses `--close` and `--session`. Neither path permits mutation of an existing run pin.
 
-The pipeline serializes write operations to a canonical prompt using a prompt-writer lease. It acquires this lease before taking an immutable prompt snapshot and preparing mutable phase state. It then acquires a receipt lease, releasing both leases in reverse order only after placing the receipt, capturing terminal evidence, and confirming process cleanup. If process cleanup cannot be confirmed, GAL retains all active leases and recovery artifacts. The pipeline attempt captures validated receipt bytes and their digest under the receipt lease. Phase writeback consumes this immutable snapshot, and final gate checks verify that on-disk receipts match it. GAL never infers ownership from lock age and never automatically takes over an abandoned lease.
+The pipeline serializes write operations to a canonical prompt using a prompt-writer lease. It acquires this lease before taking an immutable prompt snapshot and preparing mutable phase state. It then acquires a receipt lease, releasing both leases in reverse order only after placing the receipt, capturing terminal evidence, and confirming process cleanup. If process cleanup cannot be confirmed, GAL retains all active leases and recovery artifacts. The pipeline attempt captures validated receipt bytes and their digest under the receipt lease. Phase writeback consumes this immutable snapshot, and final gate checks verify that on-disk receipts match it. GAL never infers ownership from lock age and never automatically takes over an abandoned lease. A correctable `--close` failure retains both leases, so the owner can fix the cause and close again. When a published ordinary host attempt has lost a lease, `--abandon --recover-missing-leases` reacquires the missing lease for that same attempt only. It runs only after the owner approves and confirms the old writer stopped. The flag applies only to an ordinary host-subagent attempt whose requested worktree, task, phase, and host match an existing attempt manifest, with no coordinator state and no receipt. GAL refuses the flag before it changes any lease or artifact when it is combined with `--close`, `--session`, `--dispatch`, a tier option, a one-shot route option, `--fix`, `--receipt`, or `--phase finalize-review`, when the input is a raw spec instead of a plan-scoped prompt, when no manifest exists, when the attempt is coordinator-owned, or when `--abandon` is missing. This restricted reacquisition is not automatic takeover. The owner must close or abandon the old attempt first and then `OPEN` again.
 
 Workflow continuation (using `from <task>`) and executable phase or task arguments are distinct interfaces. Malformed or invalid continuation inputs fail before process spawn and never fall back to executing a default task. Dispatched Codex child processes run with `--dangerously-bypass-approvals-and-sandbox`, outside the Codex sandbox, regardless of the parent session's approval mode, because the Codex Windows sandbox currently fails before it runs any command. Availability lookup, process launch, provider responses, terminal execution states, receipt validation, and gate results are tracked as distinct evidence stages. For user-facing Codex configuration and recovery workflows, see [setup.md](setup.md#codex-pipeline-execution-setup). The host contract for waiting on the original session after a tool yields is defined under `Headless Executor Dispatch` in the `gal-pipeline` skill.
 
@@ -164,7 +180,7 @@ The coordinator does not make semantic judgments. The same ORCHESTRATOR thread o
 
 Each semantic checkpoint kind has exactly one consuming entry. The guarded `--submit-checkpoint-receipt` entry consumes `task_quality` and `boundary_widening` receipts, and `pipeline-handback-check` consumes the `goal_backward` receipt. A `boundary_widening` checkpoint binds the HEAD at the time it is raised. Its receipt is accepted when that commit is HEAD or an ancestor of HEAD, so the ORCHESTRATOR can first commit the allowlist edit that the Boundary Widening Protocol requires. An accepted receipt makes the coordinator re-run the task boundary check without a new dispatch. A pass advances to test, and a failure blocks with `boundary-widening-recheck-failed`. A rejected receipt blocks with `boundary-violation`. The coordinator never decides that a widening is acceptable.
 
-Retry is a mechanical coordinator transition. When a guarded test or audit verdict fails, the coordinator writes or refreshes one OPEN `Retry Handoff` block in the execution prompt and resolves it when a later verdict of the same origin passes. The guarded `fix` phase dispatches implement fix mode (`--phase implement --fix`) after the retry ceiling check, because the dispatcher accepts no `fix` phase and `--fix` requires that OPEN handoff. A failed fix dispatch records a retry and never advances to test. A resume phase without a handler fails closed before any coordinator write.
+Retry is a mechanical coordinator transition. When a guarded test or audit round ends in a semantic failure, the coordinator records one retry and writes or refreshes one OPEN `Retry Handoff` block in the execution prompt and resolves it when a later verdict of the same origin passes. The guarded `fix` phase dispatches implement fix mode (`--phase implement --fix`) after the retry ceiling check, because the dispatcher accepts no `fix` phase and `--fix` requires that OPEN handoff. A failed fix dispatch never advances to test. It records one retry only for a pre-dispatch refusal or an unclassified failure. A format failure or an executor failure consumes no retry attempt. A resume phase without a handler fails closed before any coordinator write.
 
 A design stop ends the retry path before the retry ceiling. The handback check reports `design-defect` when two completed repair rounds leave an unresolved `fix-regression` or `missing-contract` finding for the same premise and gate, or when a proven fix needs a file outside the task allowlist. The coordinator persists the stop as a blocked action bound to its revision and execution binding. A retry record, a checkpoint receipt, or a restart does not turn it into a runnable action, and an active attempt keeps its custody. The existing security, Protected Path, high or critical, and boundary-scope stops keep their precedence. The ORCHESTRATOR returns to the source plan, and the revised plan must pass prompt-check, preflight, and the execution binding again before any dispatch.
 
@@ -177,6 +193,12 @@ Every v2 dispatch persists its intent before process spawn. Its attempt identity
 `EvidenceContract: v2` adds bindings for plan, task, phase, attempt, receipt digest, provider session, prompt or specification digest, and tested commit or diff. The successful provider-session identity and provenance must agree in the dispatch outcome, terminal attempt log, and v2 evidence before downstream gates classify the attempt. The v2 Agy path reads the native session UUID from bounded JSON output produced by the same process or SSH stdout that belongs to the attempt. Missing, malformed, duplicated, mismatched, truncated, or oversized output is a typed evidence failure. A resumed dispatch must return the requested session UUID.
 
 The binary gate evaluates the v2 Three-Condition PASS rule from evidence bound to the same attempt and tested change. Older `completed` evidence cannot validate newer code. Missing or ambiguous v2 evidence does not consume semantic TEST or AUDIT retries and does not trigger automatic redispatch. These additions do not change the v1 receipt, exit-code, public `Dispatch:` marker, CLI, or mutation-order contract.
+
+The test engine also records evidence for test units in `run.json`. The evidence identity of a unit comes from its unit key and inputs. The inputs include the git trees of the unit's package and of the workspace packages it depends on, the tested tree outside `crates/` without non-compile inputs such as `.dev/plans`, dependency files and build script paths outside those packages, paths that a `CARGO_MANIFEST_DIR` anchor resolves to, the toolchain identity, compile environment variables such as `RUSTFLAGS`, and `GAL_` environment variables. The identity leaves out the binary hash. It also leaves out the commit hash, except for a commit-bound unit. Such a unit is an integration test whose file contains `rev-parse` and `HEAD` and points at the real repository, for example with `env!("CARGO_MANIFEST_DIR")`. The evidence keeps the build ID, binary hash, and toolchain identity as provenance.
+
+When GAL cannot establish the input coverage of a unit, the unit binds the whole tested tree in place of those file inputs, so any tree change gives it a new identity. The evidence names the reason and the location. Examples are an opaque command, unreadable dep-info, a dependency file in a location that GAL does not allow outside the repository, a build script path that is outside both the tested tree and the git directory, an anchor that resolves to the repository root, a non-compile input, or a missing path, and an integration test that discovers the repository at run time. A unit has no identity, with reason `no-identity`, when its build record lacks the evidence fields, or when it is commit-bound and GAL builds from a dirty working copy.
+
+A passed unit with an identity gets an entry in the shared evidence index at `gal/test-evidence/v1/<unit-key-digest>/<identity>.json` under the git common directory. All worktrees of the repository share the index. A failed or timed-out result gets no entry, and GAL does not rewrite an existing entry. The Test Engine section of `docs/workflows.md` describes how the engine cites an entry.
 
 #### Durable State and Crash Recovery
 
@@ -221,6 +243,16 @@ Task progress across the prompt, source plan, and `.dev/state.md` uses a durable
 ```
 
 `legacy_interactive` retains its existing host-owned recovery and continuation behavior. It does not require a Codex marker, canary, hook, grant, or coordinator-owned continuation.
+
+### Test Engine, Shared Slots, and Capacity Budget
+
+`gal test-run` is the engine that selects, builds, and runs tests. Pipeline TEST entry calls it, and an operator can run it directly. A run reports its result in one `run.json` record. The user-facing contract is in the Test Engine section of `docs/workflows.md`.
+
+A run with a prompt uses two build slots under the plan pipeline directory, `cargo-target-base` and `cargo-target-head`. A slot path that would be too long moves under the system temporary directory. Later runs of the same plan can reuse a build that a slot holds under the same build key. A routed pipeline TESTER on a local executor points `CARGO_TARGET_DIR` at the slot that `test-slot.current.json` names, or at slot 0 when that file is missing. A remote pipeline TEST dispatch gets a `CARGO_TARGET_DIR` prefix for slot 0 under the remote workdir.
+
+The capacity budget is a lock file named `regression-capacity-<digest>.lock`. For a run with a prompt, the file is in the plan pipeline directory. A run takes the slot locks in slot-number order and then takes the budget.
+
+Moving finalize and quickfix onto the engine belongs to the plan `feat-finalize-test-rounds`. Until that plan lands, those two flows keep their current test execution.
 
 ## Data Transformation Pipeline
 
@@ -298,6 +330,12 @@ A control read is a no-inference protocol read. Its trace shows the protocol beh
 ### Trusted Local Operator Limit
 
 Usage evidence assumes a trusted local operator. The store is an ordinary local file store. Integrity and conflict checks detect inconsistent records. They do not prove that no one with write access to the Git common directory edited a record.
+
+Capture stores own raw governance evidence and usage records, which remain immutable. The report module owns derived governance results, using frozen references under [governance-report](../plugins/gal-core/conventions/governance-report.md). Context supports historical interpretation without entering the current run's denominators or costs.
+
+`MetricInput` reads saved criterion membership and opportunity records to expose population coverage without rescanning storage. `MetricResult` owns derived states, ratio bounds, exact decimal monetary totals, and provenance. Renderers read its public queries and `RunAggregate` results. They do not infer missing denominators from collected event counts.
+
+Failure recovery, cost and efficiency, correction effectiveness, and the correction CLI use one shared incident derivation. Design effectiveness reads the versioned design roster that is embedded from the same governance-report convention. It reports observed opportunities and directly measured cost. It leaves causal effect unknown.
 
 ## Component Model
 

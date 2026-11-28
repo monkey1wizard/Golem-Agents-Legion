@@ -74,7 +74,7 @@ The source plan is the human-readable plan document for:
 
 If assumptions remain unresolved, record them in `## Open Questions` with stable `OQ-NN` IDs marked as raised by `planning`. OQ IDs use two-digit zero-padded format — see `conventions/open-questions.md`.
 
-For structural/multi-file/Protected-Path plans, populate the `## Diagrams` section with a Mermaid `flowchart TD` or description that aids comprehension. Use `text-flowcharts` for terminal plain-text diagrams. Depth-scaled: obvious local-fix plans may leave this section empty or omit it entirely.
+Use Mermaid `flowchart TD`, prose, or delete the `## Diagrams` section. See `coding.md` for diagram rules.
 
 Do not create `.dev/plans/<plan-slug>.prompt.md` in this command.
 

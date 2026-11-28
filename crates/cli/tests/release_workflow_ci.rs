@@ -21,6 +21,34 @@ fn workflow_source() -> String {
         .replace("\r\n", "\n")
 }
 
+fn ci_source() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+    fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+        .replace("\r\n", "\n")
+}
+
+#[test]
+fn ci_test_matrix_runs_every_shard() {
+    let test_job = job(&ci_source(), "test");
+    for expected in [
+        "fail-fast: false\n",
+        "os: [ubuntu-latest, windows-latest]\n",
+        "shard: [0, 1, 2, 3]\n",
+        "SHARD_TOTAL: 4\n",
+        "node .github/scripts/test-shards.mjs \"$SHARD\" \"$SHARD_TOTAL\" -- \"${skips[@]}\"",
+        "cargo test --workspace --doc --locked",
+        "cargo build --locked --workspace --bins --examples\n",
+        "if [[ \"$SHARD\" == 0 ]]; then\n",
+        "exit \"$status\"\n",
+    ] {
+        assert!(
+            test_job.contains(expected),
+            "expected {expected:?} in the test job"
+        );
+    }
+}
+
 /// Return one top-level job: its header line through the line before the
 /// next two-space-indented key or comment.
 fn job(workflow: &str, name: &str) -> String {
@@ -155,6 +183,17 @@ fn hosted_test_job_gates_signing() {
     assert!(
         job(&workflow, "assemble").contains("needs: [meta, build, test, writing, ignored-tests]"),
         "expected signing to wait for build, hosted tests, the writing check, and ignored tests"
+    );
+    let meta = job(&workflow, "meta");
+    assert!(
+        meta.contains(
+            "EXPECTED=\".github/workflows/release.yml push release-candidate $SHA completed success\""
+        ) && meta.contains("if [ \"$RUN\" != \"$EXPECTED\" ]; then"),
+        "expected publish to refuse a rehearsal run that did not conclude success"
+    );
+    assert!(
+        !workflow.contains("continue-on-error") && !ci_source().contains("continue-on-error"),
+        "a failed job must fail the rehearsal run"
     );
     assert!(
         job(&workflow, "writing").contains("node tools/writing/check.mjs --required"),

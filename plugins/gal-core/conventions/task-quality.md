@@ -4,6 +4,8 @@ Canonical questions for checking whether a task is sufficiently specified in its
 `Change` and `Acceptance` text. The producer writing `## Tasks` answers every applicable question;
 questions that do not apply are not mentioned.
 
+Follow the [bounded acceptance contract](../workflows/coding.md#bounded-acceptance-contract). Plan TP first, implement first, then verify. Use final-only by default. Reuse valid results and add tests or rerun only for concrete coverage gaps. Differential retains the existing red-proof rules. Unversioned prompts retain their prior semantics until explicit migration.
+
 ## Questions
 
 Before locking tasks, ground the plan in current behavior and answer these four
@@ -31,11 +33,7 @@ symbol only when the behavior requires a new API.
    both `Acceptance` and every covering `TP-NN` row. Route evidence that none
    can produce to `## Owner Acceptance` or `## Preconditions` before lock. Do
    not make acceptance depend on behavior introduced by a later task.
-4. **Baseline-relative pass rule:** Which existing acceptance commands must run
-   once on the base in read-only mode, what results must be recorded in
-   `### Engineering Review`, and what is the pass rule relative to that
-   baseline? If a suite already fails at the base, require no new failures
-   against its recorded failure set.
+4. **Baseline-relative pass rule:** Does a named TP need comparison evidence? If so, identify the fixed base, the bounded commands in `Baseline`, the reusable result, and the comparison rule in `### Engineering Review`. Run only missing or invalid baseline obligations. A new task does not require another baseline execution. If a selected check already fails at base, require no new failures against its recorded failure set.
 
 These questions supplement the applicable questions below. Do not duplicate an
 answer when the task text already makes it explicit. The task must still cite

@@ -136,7 +136,7 @@ steward エージェントは、計画フェーズと finalize フェーズに�
 
 **プロンプトの作成と更新**: `/plan-to-prompt` はソースの実際のパスを解決し、バイト列を一度読み取る。同じバイト列から `- Human approval: [approved]`、適用されるアーキテクチャの審査結果、`<!-- ENG_REVIEW: CLEAR -->` を含む独立したエンジニアリング審査を確認し、初期 SHA-256 ダイジェストを計算する。実装契約は完成している必要がある。計画の深さと Protected Paths の規則に従い、構造変更、複数ファイルの変更、保護対象の変更には、適用されるアーキテクチャの APPROVE と `<!-- ARCH_REVIEW: CLEAR -->` が必要である。理由を付けた `[not-required]` は、明確に対象となる局所的な変更に限り認める。免除の対象外または適用が不明な場合は停止する。
 
-作成と更新のどちらでも、同じ作業ツリー内の一つの固定した GAL 実行ファイルで、同じソースに対して `planning-check`、`refining-check` の順に実行する。各チェックには、`.dev/pipeline/<plan-scope-key>/` の下に今回専用の証拠ディレクトリを設け、異なる未作成のパスを `--receipt` で指定する。各チェックは終了コード 0、期待する受領記録の種別、`overall: pass` を満たし、同じ実行ファイルによる `doctor --verify-receipt <receipt> --expect-scope standalone` に合格する必要がある。最初の失敗で停止する。過去の合格済み受領記録だけではソースのリビジョンを確認できない。
+作成と更新のどちらでも、同じ作業ツリー内の一つの固定した GAL 実行ファイルで、同じソースに対して `planning-check`、`refining-check` の順に実行する。各チェックには、`.dev/pipeline/<plan-scope-key>/` の下に今回専用の証拠ディレクトリを設け、異なる未作成のパスを `--receipt` で指定する。各チェックは終了コード 0、期待する受領記録の種別、`overall: pass` を満たし、同じ実行ファイルによる `doctor --verify-receipt <receipt> --expect-scope standalone` に合格する必要がある。最初の失敗で停止する。過去の合格済み受領記録だけではソースのリビジョンを確認できない。すべてのゲートは、追跡対象の `.dev/plans/` ディレクトリ内を指す `--receipt` パスを終了コード 64 で拒否し、受領記録を書き込まない。Windows では、すべてのゲートが `C:dir\x.md` のようなドライブ相対パスも拒否する。
 
 最初のチェック前、チェックの間、二つ目のチェック後、プロンプトまたは状態の書き込み前に、実際のパスとダイジェストが初期値と一致することを確認する。連続する確認の間に作業がなければ、一度の確認を共有できる。変更があれば停止し、再試行時は承認の読み取りからやり直す。失敗時は既存のプロンプト、実行履歴、状態を維持し、失敗項目と証拠の場所を報告する。その後のプロンプトチェックと既存の形式修復規則も適用する。
 
@@ -165,7 +165,11 @@ steward エージェントは、計画フェーズと finalize フェーズに�
 
 すべての正式な plan-task 利用箇所は、同じ task bullet 文法を使います。インデント可能なハイフン箇条書きに `[ ]` または `[x]`、`T-` と ASCII 数字 2 桁を置き、ID 全体を対応する `**` で囲む形式も許可します。ID の直後、または閉じる `**` の後は、行末または ASCII 単語文字以外でなければなりません。`T-NN — title`、`T-NN: title`、`T-NN title`、`**T-NN** title` は有効です。`NN` は 2 桁の数字を表します。1 桁や 3 桁、大文字の checkbox `X`、対応しない太字、ASCII の英字・数字・下線が続く形式は無効です。task に見える不正な bullet は診断され、直前の task 本文に取り込まれません。チェック済み状態と必須セクションの方針は各利用箇所が個別に適用します。一般的な synthetic task assembly の動作は維持します。
 
-Rust task の acceptance では、task の明示的な Files 一覧を使います。列挙された `.rs` パスが属する Cargo package は `cargo metadata --no-deps --format-version 1` で特定します。Acceptance 内のリテラルな `cargo test` command を調べ、信頼できる任意の `rtk` prefix を許可します。各 package は `-p` / `--package` または `--workspace` で選択し、該当 package を除外してはなりません。列挙されたファイルに `#[cfg(test)]` module がある場合、未フィルターの package test または `--all-targets` が必要です。`--lib` または `--bins` は、対象 root が直接特定され、selector の対象に含まれる場合だけ有効です。filter、`--no-run`、`--doc`、integration-only の `--test`、実行時の `--ignored` や `--skip` など、test を省く引数は拒否します。不明な wrapper、alias、shell 展開は対象範囲の証明になりません。このチェックは metadata とファイルを調べますが、acceptance command は実行しません。Rust source path がない task はこの範囲チェックに合格します。
+Rust task の acceptance では、task の明示的な Files 一覧を使用する。列挙された `.rs` パスが属する Cargo package は `cargo metadata --no-deps --format-version 1` で特定する。`cargo test` command を許可するのは、同じ task の `Acceptance` フィールドだけである。`Change`、`Criteria`、Verification Map、他の task は command の権限を与えない。GAL は、バッククォートで囲まれた完全な command と、command だけの独立した行を文書の順に読む。信頼できる `rtk` prefix は表示専用であり、GAL は Cargo を直接起動する。パーサーはどの command も起動する前に command 群全体を検証するため、無効な command が 1 つあれば全体が拒否される。完全な argv をソース順に保持し、先に現れた argv と完全に同一の重複だけを除く。
+
+宣言には有限の文法を使う。範囲はちょうど 1 つ必要であり、`--workspace` または `--all`、あるいは 1 つ以上の `-p NAME`、`--package NAME`、`--package=NAME` である。workspace 範囲と package 範囲は混在できない。次の flag を受け付ける。`--locked`、`--offline`、`--frozen`、`--no-fail-fast`、`--release`、`--all-features`、`--no-default-features`、`--all-targets`、`--lib`、`--bins`、`--tests`、`--examples`、`--benches`、`--doc` である。次の flag は値を取る。`--bin`、`--test`、`--example`、`--bench`、`--features`、`-F`、`--target`、`--profile`、`--exclude` であり、`--exclude` には `--workspace` が必要である。位置引数のテスト filter は 1 つまで許可する。`--` の後では `--exact`、`--ignored`、`--include-ignored`、`--nocapture`、`--show-output`、`--skip NAME`、`--test-threads=1` だけを許可する。target 名は ASCII の英字、数字、下線、ハイフンで構成し、ハイフンで始めない。`--doc` は他の target selector と併用できない。拒否される形式は、`--no-run` のような未知の flag、値の欠落、範囲の欠落または混在、引用符、`&&` のような shell 構文、閉じていないバッククォート、その他の libtest 引数である。拒否メッセージは `unsupported argument <word>`、`select exactly one workspace or package scope`、`unsupported libtest argument <word>` のいずれかである。パイプラインの TEST 入口は、その先頭に `invalid regression declaration:` を付ける。
+
+カバレッジの確認には、列挙された各 package を除外せずに選択する command と、列挙された各 source ファイルを所有する選択済み target が必要である。`#[cfg(test)]` を含む source には、既定の target、`--all-targets`、`--lib`、`--bins` などの選択済みユニットテスト target も必要である。`--doc` の実行はユニットテストを一切カバーしない。テスト filter はこの所有権の確認を狭めない。したがって、この確認は command が source に到達できることを示すだけであり、filter が正しいケースを選ぶことは証明しない。不明な wrapper、alias、shell 展開は対象範囲の証明にならない。このチェックは metadata とファイルを調べるが、acceptance command は実行しない。Rust source path がない task はこの範囲チェックに合格する。
 
 失敗または未実行の gate 行を修復できるのは、新しく取得した繫結済み receipt で、該当するすべての行がカタログ化された修復を伴う `format` と示されている場合だけです。`format` は、同じ内容への意味を変えない表示上の変更で既存 validator が通る場合を指します。`owner` 行が 1 つでもあれば、receipt 全体の修復を拒否します。内容の欠落や曖昧さ、古いまたは非結合の証拠、作業上の失敗、不確実性、未対応の不具合は owner 対応です。helper を呼ぶ前に、target が追跡済み、commit 済み、clean で staged entries がないことを確認します。条件を満たさない場合は helper を呼ばず、round を消費せず停止します。owner に target を commit してもらい、元の gate を再実行して、新しく適格となった receipt だけを使います。helper は同時変更された target も拒否します。候補修復は task と requirement の意味・順序、承認、レビュー標識、test 行、ファイル一覧、証拠、status、verdict、未知の内容を維持します。不一致があれば公開前に候補を拒否します。許可された文書修復後は、元の gate を再実行し、新しい検証済み合格を要求します。
 
@@ -176,6 +180,52 @@ Rust task の acceptance では、task の明示的な Files 一覧を使いま�
 復旧を停止する場合は、失敗した check、receipt path、receipt 行の要約または `gal format-repair: <reason>` の正確な出力、確認した内容、そして次に行う 1 つの具体的な操作を報告します。失敗した receipt と executor 出力を保持し、残存 path を報告します。古い合格を主張したり、executor 出力を復元したり、無関係なファイルを削除したり、成功した修復 commit を取り消したりしません。停止種別ごとの具体的な次の操作は[bounded format-recovery contract](../../../plugins/gal-core/conventions/token-budget.md#stop-and-next-action) が定めます。
 
 この説明は操作者向けの要約です。詳細な task grounding の契約は[task-quality](../../../plugins/gal-core/conventions/task-quality.md) が定めます。共通 task bullet 文法は [`task_spec`](../../../crates/pipeline/src/task_spec.rs) により適用され、この要約では受理・拒否される形式を示します。文書と payload の修復は bounded format-recovery contract が定めます。linked worktree の復旧は [`format_repair::recover_primary_tip`](../../../crates/cli/src/commands/format_repair.rs) に実装されています。[self-bootstrap](../../../plugins/gal-core/conventions/self-bootstrap.md) は実行ファイル binding と receipt 検証を扱い、linked worktree の復旧は扱いません。
+
+### Task のファイル集合と criterion freeze
+
+task のファイル集合と criterion freeze は、task の **Files** フィールドからのみ得られる。`parse_plan_task_files`（[`task_spec`](../../../crates/pipeline/src/task_spec.rs) 内）が、選択された task のこのフィールドを解析する。散文、task のタイトル、**Change**、**Acceptance**、フェンスされたコード、`reference/file.rs:22` のような行参照に現れるパスは除外される。重複するパスは大文字小文字を区別せずに除き、最初に現れた順序を保持する。
+
+受け入れられる Files の形式は次のとおりである。
+
+- task の箇条書きの下にネストされた `**Files**:` 項目。その下に、それぞれバッククォートで囲まれたパスで始まるネストされた箇条書きが続く。例は ``- `src/main.rs` `` である。
+- カンマ区切りのバッククォート付きパスを並べた単一の `**Files**:` 行。例は `` `one.rs`, `two.rs` `` である。
+- バッククォート内のパスにおける波括弧による代替記法。例は `src/{one,two}.rs` である。
+- 既知の拡張子を持つ、バッククォート付きのルート直下のファイル名。例は `README.md` である。
+- パスの後に続くコロン、全角コロン `：`、またはダッシュ `—`。区切り文字の後のテキストは説明であり、解析されない。
+
+拒否される Files の形式は次のとおりである。
+
+- `**Files**` フィールドがない場合、またはフィールドにパスの宣言がない場合。
+- `**Files**` フィールドの重複、または同じ task の箇条書きの重複。
+- 閉じる太字記号の直後にコロンがない `**Files**` 行。
+- バッククォートで囲まれたパスで始まらない宣言、閉じられていないバッククォート、またはディレクトリ区切り文字も既知の拡張子もないパス。例は `not-a-path` である。
+- パスの後に読点 `、`、全角括弧 `（`、またはその他の受け入れられない区切りのテキストが続く場合。
+- フェンスされたコードブロック内にしか現れないパス。
+- task ブロック内で `T-NN` で始まるネストされた箇条書き、またはその他の不正な task 箇条書き。
+
+Files フィールドがない場合、または形式が不正な場合、criterion freeze は失敗する。形式固有の拒否では、task、計画ファイルの 1 始まりの行番号、形式が示される。Files の宣言の形式は `ideographic comma list`、`fullwidth parenthetical note`、`unsupported declaration form` である。task の箇条書きに対する形式は、`nested bullet beginning with T-NN` または `malformed task bullet` である。欠落、重複、その他の一般的な拒否では task のみが示される。
+
+プロンプトまたはソース計画では、次の利用側が同じ解析器を通して同じファイル集合を読む。どの利用側も、計画の他の箇所に書かれたパスで代用しない。
+
+| 利用側 | 集合の用途 | Files フィールドがない、または不正な場合 |
+| --- | --- | --- |
+| `gal prompt-check` | `--assemble-dry-run` は各 task の仕様を組み立てる。プロンプトまたはソース計画に `Criteria` 列がある場合、`criterion-source-parity` は criterion に対応する task の Files 集合を比較する。 | 集合を読むチェックが失敗する。どちらの条件も満たさない場合、`gal prompt-check` はこのフィールドを読まない。 |
+| `gal boundary-check` | task の許可リスト。`--boundary-kind state-recording` は固定の許可リストを使い、このフィールドを読まない。 | `NotRun` となり、ゲートを通過できない。 |
+| `gal refining-check` | `declared-vs-touched` と `acceptance-scope` | `declared-vs-touched` が失敗する。未チェックの task では `acceptance-scope` も失敗する。 |
+| `gal pipeline-preflight` の criterion freeze | プロンプトに `Criteria` 列がある場合の、criterion に対応する task のマニフェストのファイル集合 | 凍結を拒否する。`criterion-source-parity` の行がその Files エラーをすでに報告している場合、`criterion-membership-freeze` の行は追加しない。 |
+| ドキュメント経路 | 宣言されたドキュメントのパス | この経路は使わず、プログラム経路を適用する。 |
+| ワーカーのディスパッチと fix authority | task 仕様と影響ファイルの許可リスト | task 仕様の組み立てが失敗する。 |
+| パイプラインドライバー | criterion の成果物パスと task-quality チェックポイントのレシート | 成果物パスの集合またはレシートを拒否する。 |
+| 最終コミットのドリフト確認 | Task Final Commit の後に変更してはならないパス。TEST または AUDIT のディスパッチで、HEAD がそのコミットと異なる場合に読む。 | ドリフトを報告する。HEAD がそのコミットと同じ場合は、このフィールドを読まない。 |
+| `gal pipeline-converge-check` | 再計算した task 仕様のダイジェスト。v2 の試行ログだけが対象である。 | ダイジェストが一致しない。v1 のログではこの比較を行わない。 |
+| 実装の復旧 | 復旧の許可リストと、v2 の試行ログに対する再計算した仕様のダイジェスト | 復旧を拒否する。 |
+| criterion レポートの取得 | criterion 結果の成果物集合 | 登録を拒否する。この集合を必要とする既存の結果は、合格として扱わない（`Unverified`）。 |
+
+ドキュメント経路は解析器より厳しい。Files フィールドに説明、重複するパス、波括弧がなく、すべてのパスが `config.paths` の内側にあることも必要である。条件を満たさない場合は、プログラム経路を適用する。
+
+ガード付きエントリーの観測記録はテレメトリーであり、何も拒否しない。フィールドを解析できない場合は、空の `allowed_files` 配列を記録し、理由を `allowed_files_error` に記録する。
+
+raw spec は計画ではない。`gal boundary-check` と汎用の task 組み立てでは、汎用のパス抽出を維持する。
 
 ### パイプライン実行: 開始、一時停止、再開
 
@@ -204,7 +254,9 @@ GAL は既定で `legacy_interactive` 継続プロファイルを使用します
 
 ORCHESTRATOR は task-quality review、boundary-widening judgment、convergence judgment、および goal-backward verification を保持します。task が開始する前に、その task-quality checkpoint が通過しなければなりません。検証済みの進行を projection する前に、boundary と convergence のチェックが通過しなければなりません。最後の task が収束した後、ORCHESTRATOR は `goal_backward` checkpoint を完了します。ORCHESTRATOR checkpoint では、`await_orchestrator` アクションで示されるとおり、その checkpoint、coordinator revision、prompt または specification hash、および commit に束縛されたレシートを送信します。次に、現在のゲートが返した 1 つの型付き resume アクションを実行します。後続の呼び出しは永続 coordinator を再開します。
 
-guarded モードでは、失敗した test または audit の round が retry handoff を書き込み、implement fix mode を通じて再試行します。`--submit-checkpoint-receipt` オプションは `task_quality` と `boundary_widening` の checkpoint を消費します。`pipeline-handback-check` コマンドは `goal_backward` checkpoint を消費します。
+guarded モードでは、test または audit の round の意味上の失敗が retry handoff を書き込み、implement fix mode を通じて再試行します。`--submit-checkpoint-receipt` オプションは `task_quality` と `boundary_widening` の checkpoint を消費します。`pipeline-handback-check` コマンドは `goal_backward` checkpoint を消費します。
+
+ディスパッチ前の拒否は再試行回数を 1 回消費します。形式の失敗とエグゼキューターの失敗は同じロール内で扱い、再試行回数を消費しません。形式の失敗は 2 回まで再送し、その後は `format-repair:<phase>` で停止します。形式修復のラウンド予算を使い切ると、そのフェーズは `format-repair-exhausted:<phase>` で停止します。test または fix のディスパッチでのエグゼキューターの失敗は 2 回まで再ディスパッチし、その後は `executor-failure:<phase>` で停止します。test の round で解決できないルートは直ちに `executor-failure:test` で停止します。
 
 `legacy_interactive` のルーティング済み headless 実行では、条件を満たすコミット前の task 境界チェック失敗に対し、task 試行ごとに最大 1 回の境界修復ラウンドを実行する。適用条件は、implement ディスパッチが `completed` で終了し、変更のないベースラインが記録され、OPEN の `IMPLEMENT` retry handoff が存在せず、Boundary Widening Protocol の例外が適用されないことである。executor は implement fix mode で、列挙された許可リスト外のパスを `HEAD` の内容に戻し、列挙された未追跡パスを削除する。task に必要なパスのみ残し、その理由をレシートに記載する。許可リスト内のファイルは変更してはならない。逆方向のガード `boundary-repair-touched-scope` は、これらのファイルを変更したラウンドを拒否し、イベントを記録して出力を保持し、エラーで終了する。境界の再チェックが通れば handoff を解決済みにし、task を続行する。それ以外の結果は `gal-pipeline` 契約の handback 規則に従う。
 
@@ -238,11 +290,79 @@ journal の復旧時に、GAL は target が記録済みの old hash と一致�
 
 `continue` 判定では、handback アクションは `/gal pipeline <prompt> from T-NN [stop-at T-MM]` です。任意の `stop-at` target は保留中もアクションに残ります。checker はこの閉じた workflow 文法と、指定された復旧アクションだけを受け付けます。終端判定では `continue_action: none` を使用します。`gal.exe pipeline <prompt> from T-NN` 形式は有効な CLI 呼び出しではありません。
 
-再試行（リトライ）ラウンドの実行には、更新された承認と具体的なコード変更が求められます。テストまたは監査で失敗が発生した場合、パイプラインは未解決の再試行引き継ぎメモを記録し、`--fix` フラグを付与して実装ワーカーを再ディスパッチします。後続の試行において、以前とまったく同じ目標、引き継ぎメモ、許可リスト、契約が繰り返された場合、実行開始前に再試行が拒否されます。また、エグゼキューターが正常終了しても許可リスト内のファイルが一切変更されていなかった場合、プロンプトのログやレシートの更新だけでは実質的な作業とみなされないため、`fix-round-no-change` として失敗扱いになります。
+再試行（リトライ）ラウンドの実行には、更新された承認と具体的なコード変更が求められます。テストまたは監査で意味上の失敗が発生した場合、パイプラインは未解決の再試行引き継ぎメモを記録し、`--fix` フラグを付与して実装ワーカーを再ディスパッチします。後続の試行において、以前とまったく同じ目標、引き継ぎメモ、許可リスト、契約が繰り返された場合、実行開始前に再試行が拒否されます。また、エグゼキューターが正常終了しても許可リスト内のファイルが一切変更されていなかった場合、プロンプトのログやレシートの更新だけでは実質的な作業とみなされないため、`fix-round-no-change` として失敗扱いになります。
 
-パイプラインは、未解決のブロッカーが人間の判断を要する場合、task が 3 回の失敗による retry 上限に達した場合、リポジトリのブランチが分岐した場合、スコープ境界が問題になった場合、または goal-gap check が失敗した場合に停止します。ガード付きモードでは、これらの結果を型付き handback または終端 status として返します。goal verification は、そのレシートが通過した後にだけ `goal-verified` を返します。`human-required`、`retry-ceiling`、`stop-at`、および終端検証エラーはパイプラインを停止させ、実行可能な継続アクションを持ちません。すべての `human-required` 停止は handback ブロックを 1 つ書き出し、`Next human step` に加えて `What to check`、`Expected result`、`Pass/fail rule` を含めます。オーナーはそのブロックだけで合否を判断できます。自動実行パイプラインは対話的な稼働時間の Hard Stop の対象外です。実行時間の上限に達した場合は、中断メモと復旧専用の resume marker を出力します。承認を生成したり、final response を許可したりすることはありません。
+パイプラインは、未解決のブロッカーが人間の判断を要する場合、task が 3 回の失敗による retry 上限に達した場合、リポジトリのブランチが分岐した場合、スコープ境界が問題になった場合、または goal-gap check が失敗した場合に停止します。ガード付きモードでは、これらの結果を型付き handback または終端 status として返します。goal verification は、そのレシートが通過した後にだけ `goal-verified` を返します。`human-required`、`retry-ceiling`、`stop-at`、`design-defect`、`format-repair`、`gal-defect`、および終端検証エラーはパイプラインを停止させ、実行可能な継続アクションを持ちません。`format-repair` の判定は、自発的な final response を許可しません。すべての `human-required` 停止は handback ブロックを 1 つ書き出し、`Next human step` に加えて `What to check`、`Expected result`、`Pass/fail rule` を含めます。オーナーはそのブロックだけで合否を判断できます。自動実行パイプラインは対話的な稼働時間の Hard Stop の対象外です。実行時間の上限に達した場合は、中断メモと復旧専用の resume marker を出力します。承認を生成したり、final response を許可したりすることはありません。
 
 レガシーの中断から復旧するには、根本原因を解消して同じ `/gal pipeline` コマンドを再実行します。ガード付きの中断から復旧するには、許可された型付きアクションで同じ prompt と coordinator を再開します。GAL は activation digest と attempt identity が一致する場合にだけ再開します。不明または競合する identity は人間による解決を必要とし、自動的な reclaim、プロセス終了、または再ディスパッチを許可しません。以前の試行が replay detection によって拒否された場合は、引き継ぎメモに異なる是正内容を記録します。完了済みの task は保持され、後続の実行時に自動的にスキップされます。
+
+#### 中断した操作の制御された復旧
+
+ガード付きの実行は、中断した 2 種類の操作を明示的に復旧できる。1 つは TEST の前に実行する Cargo 回帰であり、もう 1 つは IMPLEMENT の `--fix` round である。同じ command を通常どおり再送した場合は、これまでどおり停止する。復旧は常に一組で使う 2 つの option で行う。`--recover-attempt <attempt-id>` と `--recovery-evidence <path>` である。各 option には空でない値が必要であり、指定は 1 回までである。この組は、回帰の `--phase test`、または fix round の `--phase implement --fix` にだけ適用される。GAL は、単独の option、他の phase、`--close`、`--abandon`、route override の `--executor`、`--model`、`--effort`、および他のアクションとの併用を拒否する。この組には、その計画の `codex_stop_v1` coordinator も必要である。`legacy_interactive` の実行には coordinator がないため、そこでは拒否される。
+
+証拠ファイルは要求であり、証明ではない。そのパスは `.dev/pipeline/<plan-scope>/<task-id>/recovery/<attempt-id>.json` と完全に一致しなければならない。ファイルは閉じた `investigation_v1` の JSON object であり、`schema_version` が 1、`record_kind`、`predecessor_attempt_id`、`expected_revision`、`operation_key`、`binding_digest`、空でない `reason`、空でない `refs` 一覧を含む。各 ref は、`claim`、`started`、`result`、`terminal`、`stdout`、`stderr` のいずれかの `kind`、repo 相対の `path`、そのファイルの `sha256` を持つ。パスは runtime が導出する位置 `.dev/pipeline/<plan-scope>/<task-id>/operations/<operation-key>/<attempt-id>/<file>` と等しくなければならない。未知のフィールドは拒否される。ファイルには結果、クリーンアップ、provider の事実を含めない。`reason` の文章は、環境による免除も自動再試行も与えない。
+
+GAL はファイルの主張を無視する。計画全体の操作 custody の下で、元の記録を自分で読み、すべてのハッシュ、binding、所有者、driver envelope、元の lineage を確認する。次の条件がすべて成り立つ場合に限り、復旧は適格となる。
+
+- 元の操作が一度も開始されていないか、元の runtime が起動証拠を拒否し、Windows job または Unix process group が空であることを確認した後に回帰を終了させている。後者は回帰だけが使える。fix は、provider 呼び出しの前に記録された `not_started` の結果を必要とする。
+- binding が前の試行と完全に一致する。標準の worktree と prompt、run、task、phase、完全な commit、完全な argv または fix 権限のハッシュ、baseline、prompt のハッシュ、実行 binding を含む。
+- coordinator が要求に示された revision のままであり、driver envelope が開いたままで、生存している所有者がその claim を保持していない。
+- 元の lineage に後続の試行がなく、retry 上限、手動停止、設計停止、未消費の checkpoint、保留中の host custody のいずれも適用されない。
+
+次の場合は停止したままとなる。GAL は何も変更も削除もせず、これらに対して provider も TESTER も起動しない。
+
+- 終了コードが 0 以外、または終了コードのない完了済み Cargo 実行。これは失敗のままである。
+- 生存している所有者、待機エラー、親プロセスの死亡、単なる死亡の観測、不明なクリーンアップ、不十分な旧形式の記録。
+- 開始済みの fix。provider 境界や host OPEN を越えた fix を含む。host close には `--fix` が不要であり、fingerprint も lineage も再び消費しない。
+- 正常に終了して envelope を閉じた実行、または元の claim の後に変更された prompt。
+- 欠落、破損、または binding が誤った記録。拒否メッセージは欠けている事実を示す。例は `recovery result.json unavailable` と `recovery terminal outcome is not trusted` である。
+
+すべての条件が成り立つと、GAL は `.dev/pipeline/<plan-scope>/<task-id>/operations/<operation-key>/lineages/<original-lineage-id>/successor.json` に `create_new` で、元の lineage に対して後続の試行をちょうど 1 つ作成する。一致する driver envelope だけを退役させ、同じ task と phase の再開を設定し、coordinator の revision を 1 進める。その後、操作を 1 回実行し、`recovery successor created` を出力する。retry 回数、停止理由、最後に検証した証拠、checkpoint、前の試行のファイルは元のバイト列のまま残る。同じ lineage に対する 2 回目の要求は、元の試行 ID でも後続の試行 ID でも、`recovery successor already exists` で失敗する。どの拒否も coordinator のバイト列を変えず、何も起動しない。
+
+次の表の 5 つの操作は 5 つの不具合を扱う。サポート対象外の組み合わせは、既存の拒否を維持する。
+
+| 操作 | 入口 | サポート |
+| --- | --- | --- |
+| TEST の前に回帰を順に完了する | `gal pipeline <prompt> --task T-NN --phase test` | `legacy_interactive` と `codex_stop_v1`、routed と host-subagent。入口は、テスト結果を `gal test-run --mode task` から得る。各ケース単位とコマンド単位には、setup と cleanup を含めて 300 秒の上限がある。後述のテストエンジンを参照する。 |
+| 一度も起動しなかった fix の後続試行 | `--phase implement --fix` とその組 | `codex_stop_v1` のみ。routed と host-subagent は同じ規則に従い、host OPEN は未起動の証明にならない。fix は acceptance モードに依存しない。 |
+| 中断した回帰の復旧 | `--phase test` とその組 | `codex_stop_v1` と旧形式の acceptance のみ。versioned の acceptance は、custody、後続試行、coordinator への書き込みより前に `scope-gap: versioned recovery requires bounded successor binding` で失敗する。 |
+| 宣言済みの task と範囲の handback | `gal pipeline-handback-check <prompt>` | すべてのプロファイルとディスパッチモード。下の必須証拠の規則を参照する。 |
+| Verification Map の解析 | `gal prompt-check`、`gal refining-check` | すべてのプロファイルとディスパッチモード。「検証とレビューの契約」の Map 規則を参照する。 |
+
+次の 2 つの例は空の fixture から始める。否定例には設定が不要である。テスト対象の command は何も書き込まず、何も起動しない。
+
+```text
+mkdir fixture && cd fixture
+mkdir -p .dev/plans
+printf '# Plan\n' > .dev/plans/example.prompt.md
+gal pipeline .dev/plans/example.prompt.md --task <task-id> --phase test --recover-attempt fixture
+```
+
+command は 0 以外で終了し、stderr に `--recover-attempt and --recovery-evidence must be paired` を含む。`--recovery-evidence fixture` だけを指定しても同じ拒否になる。`.dev/pipeline/example/<task-id>/` の下に `test.log` は現れない。
+
+肯定例には、runtime の記録が fix は provider に到達しなかったと示す前の試行が必要である。公開テスト `guarded_fix_recovery_consumes_one_successor_only_for_a_never_started_fix` が、一時的な Git リポジトリでこの fixture を作る。このテストは失敗するガード付き fix を 1 回実行し、その試行の `result.json` と `terminal.json` を `not_started` の結果に書き換える。provider の前に fix を止める公開入口がないためである。操作者が記録を編集することはない。`.dev/pipeline/continuity/<task-id>/operations/` から `<attempt-id>` と `<operation-key>` を読み取り、要求ファイルを書く。
+
+```json
+{"schema_version":1,"record_kind":"investigation_v1","predecessor_attempt_id":"<attempt-id>","expected_revision":<coordinator revision>,"operation_key":"<operation-key>","binding_digest":"<operation-key>","reason":"the fix did not reach the provider","refs":[{"kind":"claim","path":".dev/pipeline/continuity/<task-id>/operations/<operation-key>/<attempt-id>/claim.json","sha256":"<sha256 of claim.json>"},{"kind":"result","path":".dev/pipeline/continuity/<task-id>/operations/<operation-key>/<attempt-id>/result.json","sha256":"<sha256 of result.json>"},{"kind":"terminal","path":".dev/pipeline/continuity/<task-id>/operations/<operation-key>/<attempt-id>/terminal.json","sha256":"<sha256 of terminal.json>"}]}
+```
+
+これを `.dev/pipeline/continuity/<task-id>/recovery/<attempt-id>.json` として保存し、次の組を実行する。
+
+```text
+gal pipeline --require-codex-stop-v1 .dev/plans/continuity.prompt.md --phase implement --fix --recover-attempt <attempt-id> --recovery-evidence .dev/pipeline/continuity/<task-id>/recovery/<attempt-id>.json
+```
+
+command は 0 で終了し、`recovery successor created` を出力する。新しい試行ディレクトリと `lineages/<attempt-id>/successor.json` が現れ、provider は 1 回起動し、前の試行のファイルは元のバイト列のまま残る。同じ command を繰り返すと 0 以外で終了し、`recovery successor already exists` を表示する。回帰の場合は、`--fix` なしの `--phase test` を使う。起動済みの前の試行に対して同じ command を実行すると、`recovery terminal outcome is not trusted` で拒否される。
+
+#### 必須のディスパッチ証拠
+
+Handback は宣言済みの範囲だけを判定する。範囲とは、実行プロンプトのチェック済みと未チェックの `T-NN` task、`finalize-review` ライフサイクル範囲、および必須証拠を持つすべての範囲である。計画範囲の下にある宣言されていないディレクトリは補助出力であり、たとえば `goal-verification` や単なる `test.log` である。これは task を形成せず、task を作り出すこともできない。正式なディスパッチログ、GAL のログヘッダー、または host 試行ディレクトリを含む場合にだけ失敗し、理由コードは `unexpected-dispatch-scope` である。宣言済み task の実際のログは引き続き厳格なスキャナーを通るため、不正な形式のログは失敗する。リンクである、または worktree の外に出る範囲パスは `unreadable-log-directory` で失敗する。
+
+パイプラインの実行は、バックエンド呼び出しや host OPEN の前に、必須の v2 証拠を公開する。記録は Git common-directory の証拠ストアに置かれる。各 provider 試行には、`source_version` が 2 の `attempt-expected` 記録と `route-disposition` 記録が 1 つずつある。両者は、標準の worktree、prompt、run、範囲、phase ごとに 1 本の鎖に加わる。最初のシーケンス番号は 1 であり、各記録は直前の記録にリンクする。公開の失敗、競合、未知の前任記録、再生された公開は、起動しないことを意味する。close、abandon、reconcile は義務を追加しない。中断した試行は義務を保持し、新しく承認された試行が必要である。
+
+Handback は、各範囲と phase の最新の必須試行をシーケンス番号で選び、一意に対応するログと disposition を要求する。最新のログの欠落、または必須範囲の欠落は失敗となり、古い成功にさかのぼることはない。必須試行に対応するログがない場合の理由コードは `required-attempt-missing` である。必須証拠が読めない、不正な形式、分岐している、欠落がある、または binding や受理済み証拠の参照が一致しない場合の理由コードは `evidence-chain-invalid` である。pin がある場合に、最新の試行が旧形式の v1 expected 記録だけで宣言されていれば、必須の義務を持たないため理由コードは `legacy-expected-only` である。真の no-routing ディスパッチは、モデルを使わない text disposition を記録し、expected 記録は作らない。文書チェックポイントは、受理済み証拠にリンクする必須でない disposition を記録する。どちらも先行する必須義務を満たすことも隠すこともできず、それぞれモデルのログではなく固有の証明を必要とする。disposition だけでは成功を証明しない。direct dispatch と invoke は v1 証拠を維持する。文書の選択、finalize レビューの version binding、Protected Paths、terminal の再確認は従来どおりである。
+
+pin のない手動 finalize は、固定の証拠 identity を使う。それは `plan-evidence-` に、標準の Git common directory、worktree、prompt パスの SHA-256 を付けた run である。HEAD、prompt の内容、試行、時刻はこれに含まれないため、identity は新しい commit の後も残る。この経路は pin、ガード付きまたは host の権限、usage 操作を作らない。pin 付きの run は、まずその固定の名前空間に不変の `pipeline-run-binding` 記録を公開し、次に pin の run の下に expected 記録を公開する。読み取り側は binding を検証するだけで、作成はしない。証拠が読めない、または不正な形式である場合、および既存の binding、coordinator、host custody がある状態で pin が欠けている場合は停止し、手動 identity にはフォールバックしない。`gal pipeline-preflight` は、binding 済みの鎖または必須証拠がある状態での `run_id` の切り替えを、引き続き `pin-switch-refused: <reason> (existing run <id>)` で拒否する。同じ `run_id` 内での host または dispatch mode の切り替えは受け入れられ、置き換えられた pin は固定の plan 名前空間に不変の `pipeline-pin-history` 記録として公開される。記録 ID の接頭辞は `pinhist-` である。記録には `run_id`、`host`、`dispatch_mode`、開始時刻を含む `effective_from_unix`、終了時刻を含まない `effective_until_unix` が含まれる。最初の期間は 0 から始まる。チェッカーは各試行を、その `timestamp_start` に有効な pin に基づいて判定する。この契約の前に切り替えた run については、`--record-prior-pin` と `--effective-until` を指定した `gal pipeline-preflight` が owner による一回限りの復旧手段である。この操作は保持された receipt を受け取り、同じ `run_id` を要求し、receipt の SHA-256 を保存する。記録された host を変えるために試行ログを編集することはない。binding は切り替え、リセット、アンロックの権限を与えない。
 
 ### ワンショットの汎用呼び出し
 
@@ -261,7 +381,7 @@ executor の stdout がタスク結果です。stderr には診断情報と終�
 - **調整とコミット**: ORCHESTRATOR は変更されたファイルが許可リストと一致していることを確認し、`gal boundary-check` を実行した上で、標準の `git commit` を用いて「Task Final Commit」を作成します。
 - **テスト**: `TESTER` は「Task Final Commit」を検証し、`TP-NN` の定義に一致するテストケースを実行して、その結果を `## Test Results` 配下に記録します。テスターがコミットを作成することはありません。
 - **監査**: `AUDITOR` は「Task Base Commit..Task Final Commit」の変更差分を検査し、エビデンスに裏付けられた指摘事項を `## Review Results` に追加します。
-- **収束確認**: ORCHESTRATOR は出力とレシートを評価します。不整合がある場合は担当ロールを再ディスパッチします。テストや監査で失敗した場合は、`--fix` フラグを付けて実装ロールを再ディスパッチし、得られた変更を更新された「Task Final Commit」に記録します。
+- **収束確認**: ORCHESTRATOR は出力とレシートを評価します。不整合がある場合は担当ロールを再ディスパッチします。テストや監査が意味上の失敗を報告した場合は、`--fix` フラグを付けて実装ロールを再ディスパッチし、得られた変更を更新された「Task Final Commit」に記録します。
 
 各ロールは互いに独立して動作します。ディスパッチされたワーカーが、他のロールが生成した内部引き継ぎメモ、生の差分、レシートを直接受け取ることはありません。
 
@@ -269,17 +389,22 @@ executor の stdout がタスク結果です。stderr には診断情報と終�
 
 クイックフィックスレーンは、計画ファイルも finalize も使わずに、失敗した小さなプロジェクトチェックを修復します。契約は [`gal-quickfix`](../../../plugins/gal-core/commands/gal-quickfix/SKILL.template.md) で、`$gal-quickfix` として呼び出します。
 
-`.dev/project.md` のプロジェクトチェックコマンドが 1 つ以上失敗し、修復が上限値に収まる場合は、`/planning` ではなくこのレーンを選びます。上限値は `quickfix` キーの `maxFiles`、`maxLines`、`maxAttempts` で、[設定](configuration.ja.md#クイックフィックスレーン-quickfix)で説明しています。修復は Protected Path と依存関係ファイルに触れてはいけません。実行中の `/gal pipeline` があってもいけません。修復に設計判断が必要な場合や上限値を超える場合は、`/planning` を使います。
+`.dev/project.md` のプロジェクトチェックコマンドが 1 つ以上失敗し、修復が上限値に収まる場合は、`/planning` ではなくこのレーンを選びます。上限値は `quickfix` キーの `maxFiles`、`maxLines`、`maxAttempts` で、[設定](configuration.ja.md#クイックフィックスレーン-quickfix)で説明しています。修復では依存関係ファイルを変更できません。Protected Path を変更する場合は、プロジェクトチェックに通ったあとでアーキテクトの審査が必要です。実行中の `/gal pipeline` があってもいけません。修復に設計判断が必要な場合や上限値を超える場合は、`/planning` を使います。
 
 このレーンは Claude Code（`--host claude`）と Codex（`--host codex`）で動作します。手順は次のとおりです。
 
-1. 失敗を再現します。
+1. `gal quickfix-check --receipt <path>` で失敗を再現し、プロジェクトチェックが 1 つ以上失敗することを確認します。失敗がなければ、報告して停止します。
 2. `gal quickfix-run --open --host <claude|codex>` でアテンプトを開きます。
-3. 出力されたモデルでホストサブエージェント (host subagent) を 1 つ起動します。ファイルを編集するのはサブエージェントだけです。
+3. 出力されたモデルでホストサブエージェント (host subagent) を 1 つ起動し、修復を任せます。
 4. `gal quickfix-run --close <attempt> --session <host>:<id>` でアテンプトを閉じます。クローズ処理は 2 つの作業ツリースナップショットの差分から変更を測り、コピーではなく実際の作業ツリーでゲートを実行します。
-5. 結果をオーナーに報告します。
-6. オーナーの確認後、`gal quickfix-run --commit <attempt>` を実行します。
-7. オーナーの再確認後、`gal quickfix-run --merge <attempt>` を実行します。
+5. クローズ結果が `QUICKFIX: arch-review-required` の場合は、同じホストで `ARCH_MODEL` を使って別のアーキテクトサブエージェントを起動します。プロンプトには `<attempt>` ID を含めます。ツールで `ARCH_SPEC` を読み、`.dev/` 以外のファイルは変更しないように指示します。審査結果と `Verdict: APPROVE`、`Verdict: REVISE`、`Verdict: REJECT` のいずれか 1 行を `.dev/pipeline/quickfix/<attempt>/arch-review.receipt.md` に書かせます。その後、アーキテクトのセッション参照を使って `gal quickfix-run --arch-review <attempt> --session <host>:<id>` を実行します。クローズ結果が `completed` の場合、この手順は不要です。
+6. 結果をオーナーに報告します。`arch-review-fail` の場合はコミットしません。審査結果を伝え、変更を元に戻すか `/planning` に切り替えるかはオーナーが判断します。
+7. アテンプトが `completed` になり、オーナーが確認したら、`gal quickfix-run --commit <attempt>` を実行します。クローズのレシートと、必要な場合はアーキテクトのレシートも再確認します。
+8. オーナーの再確認後、`gal quickfix-run --merge <attempt>` を実行します。
+
+再現チェックは finalize と同じ規則でテストを選びます。対象は `refs/gal/last-good` から HEAD までの差分と、HEAD から作業ディレクトリまでの未コミットの変更です。`refs/gal/last-good` がないか HEAD の祖先でない場合は、すべての単位を実行し、レシートに理由を記録します。テストコマンドは内部でテストエンジンに渡され、各テスト単位は 300 秒に制限され、完全な問題一覧が報告されます。テスト以外のコマンドはそのまま実行します。`cargo fmt --check` や文章チェックのようにコンパイルしないコマンドは、それぞれ 300 秒に制限されます。`cargo clippy` のようなコンパイルコマンドには、この制限を適用しません。修正後の再検証では、以前の失敗と修正差分が影響するテストだけを実行します。
+
+アーキテクトの審査を待っている間は、別の `--open` を実行できません。セッション記録または判定がなければ、状態は `arch-review-required` のままです。記録がそろったら再試行できます。審査では `arch-review-not-required`、`session-invalid`、`model-tier-mismatch`、`head-moved`、`snapshot-changed` が返る場合もあります。各結果への対応はコマンドの契約を参照してください。
 
 クイックフィックスのコミットは `quickfix/<attempt>` ブランチに作成されます。コミットに含まれるのはアテンプト中に変更されたファイルだけで、`.dev/` 配下のものは決して含まれません。アテンプトが行っていない作業ツリーの変更はそのまま残ります。コミットとクローズの出力は、それらを `OUTSIDE:` 行として一覧にします。マージは元のブランチへの通常の `git merge` です。
 
@@ -300,9 +425,25 @@ executor の stdout がタスク結果です。stderr には診断情報と終�
 - 表示された行に対するオーナーの明示的な確認は `accepted` として記録されます。行を指定した明示的な免除は `waived` として記録され、測定された合格として報告されることはありません。単なる finalize 要求や再開の指示は、そのどちらでもありません。
 - マージの前、または計画がすでに main ブランチにある場合はティアダウンと削除の前に、finalize は承認済みの対象を再確認します。承認済みの基準または対象に実質的な変更があれば、影響を受ける行の再承認が必要です。無関係なメタデータやドキュメントの変更は、承認を無効にしません。
 
+**テスト範囲とラウンド**: Full モードは宣言された全スイートの `cargo test` コマンドを実行せず、テスト以外の公式コマンドはそのまま実行する。ラウンド 1 は、ブランチの差分、変更パッケージを利用する workspace 内のパッケージ、各タスクの Acceptance コマンドからテストを選ぶ。タスク単位の証拠クエリが HEAD tree で合格した場合は、そのタスクの TEST 結果を再利用する。選んだ単位はテストエンジンで実行する。失敗した単位があっても他の単位は止めず、同じラウンドでは再実行しない。同じ証拠識別で合格済みの単位は結果を引用し、起動しない。各テスト単位は 300 秒に制限され、超過した単位は `timeout` の失敗になる。`cargo fmt --check` や文章チェックなど、コンパイルしないテスト以外のコマンドにも同じ制限がある。ビルド失敗、名前付きケースのない失敗、利用できない選択は、要約が `BLOCKER` で始まる `fail` または `not-run` の行になる。1 回の実行で、すべての失敗を単位、エンジンの問題種別、出力パスとともに報告し、その後にレシートのパスと次の手順を示す。1 回の実行に複数の失敗がある場合は、1 つの `finalize-failure-list` 行にすべての失敗をまとめる。修正担当は完全な一覧を受け取り、ラウンド 2 の前に一覧の失敗をまとめて修正する。
+
+すべてのラウンドはラウンド台帳に記録し、1 つの計画は最大 3 ラウンドである。台帳、各ラウンドの選択、停止条件は[Finalize ゲート失敗の解決](#finalize-ゲート失敗の解決)で説明する。全スイートを失敗の再試行に使うことはない。
+
+finalize の差分が `Cargo.lock`、`rust-toolchain`、`rust-toolchain.toml`、ルートの `Cargo.toml`、`.cargo/config`、`.cargo/config.toml` のいずれかを変更する場合、ラウンド 1 は全スイートを実行する。オーナーがその実行に `GAL_FINALIZE_FULL_SUITE=1` を設定した場合も同じである。サブディレクトリの `Cargo.toml` は対象にならない。この実行も同じテストエンジンを使い、ある単位の失敗があっても他の単位は止めない。ラウンド 2 と 3 は、トリガーを理由に全スイートへ切り替えない。
+
 **独立レビュー**: トップダウンレビューは、`AUDITOR` ルートが選んだ新しい executor で実行されます。ルートと失敗時の規則は [Finalize Review Route](../../configuration.md#finalize-review-route) を参照してください。
 
-- レビュアーが受け取るのは、元の計画の目標、要件、成功基準、テスト計画、および公式コマンドです。ブランチの差分と作業ツリーは、レビュアー自身が読みます。仕様には、プロンプトの履歴、レシート、判定は含まれません。
+Full モードの `finalize-check` と `finalize-review` は、同じ規則でコマンドを選択する。文書チェックを選ぶには、作業ツリーがクリーンで、信頼済み設定が変わっておらず、差分全体と両側の履歴が文書のみであり、全タスクに有効なバインド済み証拠が必要である。その他の変更や証明できない場合は、元のプロジェクトコマンドを実行する。選択結果には、宣言した統合ブランチ、固定した共通基準、完全な HEAD、その tree、計画契約のダイジェスト、順序付きコマンドを記録し、統合ブランチの先端は記録しない。計画はこのブランチを `## Status` の `Integration Branch: <name>` 行で宣言し、この行がない計画は `main` を使う。ゲートの後、finalize は統合ブランチを機能ブランチにマージする。続いて `gal finalize-check <prompt> --integration-merge <gate-head>` を実行する。新しい内容がない場合、この手順はゲートの結果を再利用する。それ以外の場合は、マージ差分が影響するチェックと、統合側の履歴チェックを実行する。この手順のテストは、ゲートの[テストラウンド](#finalize-ゲート失敗の解決)に含める。選択したコマンドはゲートが実行する。レビュアーはコマンドを実行せず、代わりにゲートの制限付き生証拠ビュー (restricted raw evidence view) を読む。`reason=no-routing` の場合、`FINALIZE_REVIEW_INPUT` がローカルレビュー用に固定範囲を含むレビュー仕様を出力する。
+
+Full モードのゲートは、このビューを `.dev/pipeline/<plan-slug>/finalize-review/evidence-view.md` に書き出す。ビューには、HEAD、tree、共通基準を含む選択バインド、テスト以外のコマンド、台帳のラウンド別のエンジン段階とテスト単位、固定範囲の差分を含める。判定は含めない。エンジン段階には、各実行が記録するビルド、`cargo metadata`、sysroot、`--ignored` のケース列挙のプロセス出力を示す。ビルドを再利用した実行は、自身のビルド出力を記録しない。以前のラウンドで合格し再実行しなかった単位には、そのラウンドと HEAD を示す。引用した単位には、元のテスト対象コミット、元のビルド ID、出力ハッシュを示す。
+
+- 差分の予算は 2,097,152 B である。差分から除外するのは `.dev/state.md` と `.dev/plans/` 配下の `.md` ファイルだけである。ビューは除外した各パスをバイト数と理由とともに列挙し、バインドは `excluded_workflow_state` として記録する。残りの差分が予算を超える場合、ビューは差分の代わりに各パスのバイト数を列挙する。レビュアーは固定範囲の差分を Git で読み、ゲートはこれを理由に停止しない。
+- 生出力の予算は 4,194,304 B である。exit 0 で終了したビルドまたは metadata のプロセス、合格したコマンド、合格したケース単位は、名前、結果、バイト数、検証済みダイジェストだけを示し、予算に数えない。引用した単位は出力を保持する。失敗したビルドと metadata のプロセス、コマンド、単位は全出力を保持する。すべてのラウンドの列挙と sysroot のプロセスは全出力を保持する。最後のラウンドで実行した、名前付きケースのない単位も全出力を保持する。保持する出力は予算に数える。予算を超える場合、ゲートは全コマンド、全段階プロセス、全単位のバイト数を付けて `BLOCKER finalize-review-evidence-over-budget` を報告し、ビューを書き出さない。
+- 記録したダイジェストと異なる出力があると、ビューの作成は失敗する。レビューのディスパッチは、存在しないビュー、レビュー仕様の生成後に変更されたビュー、バインドが現在の選択と異なるビューを拒否し、`gal finalize-check` の再実行を求める。
+
+文書要件の L1 は、現在の差分と、ゲートの制限付き生証拠ビューから読んだ選択済み全文書コマンドの出力を引用する。動作要件には、宣言したテスト型を維持する。レビュー修正、索引更新、統合ブランチの移動後は、Full モードの `finalize-check` を再実行し、影響するレビュー結論を更新する。着地前に最新の選択がレビューのバインドと一致することを確認し、レビューした正確なコミットをマージする。プロジェクト索引や投影の変更には、原則として完全検証が必要である。例外には、当該 doc-sync による変更とジェネレーターの正確な出力を証明し、更新を `## Verified Facts` に限定する必要がある。外部バイト列、動作データ、設定は同一でなければならない。二重レンダリングの冪等性だけでは、この例外の証明にならない。
+
+- レビュアーが受け取るのは、元の計画の目標、要件、成功基準、テスト計画、およびゲートの制限付き生証拠ビューのパスと SHA-256 です。ブランチの差分と作業ツリーは、レビュアー自身が読みます。仕様には、プロンプトの履歴、レシート、判定は含まれません。この証拠ビューは、禁止入力の唯一の例外です。レビュアーはレビューの開始時と終了時に、HEAD、その tree、共通基準を確認し、バインドが一致しない場合は承認しません。
 - 成功には、新しい空でないレシート、`completed` で終わる試行ログ、およびプロバイダーのセッション証拠が必要です。レビューは、`Review Independence: full` を持つ 1 つの管理対象 `### Finalize Review <date>` ブロックとして記録されます。
 - `AUDITOR` ルートが存在しない場合は、プロセス内レビューが許可され、`Review Independence: DEGRADED_SAME_RUNTIME` として記録されます。ホストサブエージェントを明示的に選び、能力チェックに合格した場合は、ホストレビューの例外が許可され、`Review Independence: DEGRADED_HOST_SUBAGENT` として記録されます。設定やルートの不備、executor の利用不可、起動の失敗、タイムアウト、証拠の不足、無効な結果は、フォールバックなしで finalize を停止します。
 - レビュアーは、コミット、マージ、タグ付け、計画ファイルの削除を行いません。ドキュメント同期、Git 操作、ライフサイクルの権限はオーケストレーターが保持します。
@@ -324,7 +465,11 @@ executor の stdout がタスク結果です。stderr には診断情報と終�
 
 **削除前の証拠保存**:
 
-preflight receipt に `run_id:` 行がある場合、finalize は次の二つの削除境界を保護する。
+GAL 自体が pipeline operation を終了するのは、パイプラインが実際に終了した場合だけである。`gal usage end` でも終了できる。形式修復などの checkpoint や再試行では開いたままである。Finalize operation は最初のアーカイブ境界より前に終了する。終了していない finalize operation は、所有者プロセスの記録がなくてもアーカイブを阻止する。
+
+`pipeline-clean` のアーカイブは自身の plan scope だけを閉じるため、同じ checkout にある別の計画の作業は継続できる。その作業の operation が未終了で計画を指定していない場合（planning operation など）は、アーカイブした計画の検証やアーカイブを阻止することがある。`worktree-remove` のアーカイブは worktree 全体を閉じる。
+
+preflight receipt に `run_id:` 行がある場合、finalize は次の二つの削除境界を保護する。worktree のアーカイブ後は、main に `run_id:` 行がなくても、その worktree proof を使って main をアーカイブする。
 
 1. worktree の削除前に、`gal finalize-check <plan-or-prompt> --archive --run <run-id> --source-worktree <absolute-path> --boundary worktree-remove` を実行し、`archive_proof_id` と `source_set_id` を保持する。オーケストレーターが worktree を削除する直前に、`gal finalize-check --verify-archive --archive-proof <worktree-proof-id> --run <run-id> --source-worktree <absolute-path> --source-set <source-set-id> --boundary worktree-remove` を実行する。
 2. main の hygiene-only receipt と closeout データがそろった後、`gal finalize-check <main-plan-or-prompt> --archive --run <run-id> --source-worktree <main-absolute-path> --boundary pipeline-clean` を実行する。worktree proof がある場合は `--prior-proof <worktree-proof-id>` を付ける。最初から main 上で実行する場合はこのフラグを省略するが、main proof は必要である。計画の削除前に、`gal finalize-check --verify-archive --archive-proof <main-proof-id> --run <run-id> --source-worktree <main-absolute-path> --source-set <source-set-id> --boundary pipeline-clean` を実行する。既存のゲートが計画の削除を許可した後、`gal pipeline-clean <plan-or-prompt> --run <run-id> --archive-proof <main-proof-id>` を実行する。
@@ -333,11 +478,13 @@ Collector は run、scope、登録済みソースからソース集合を導出�
 
 アーカイブまたは検証が失敗した場合、削除を停止してソースを保持する。Cleanup は削除と同じロック内で、残っているソース集合とダイジェスト、書き込み処理の停止、run の識別情報、削除済みの計画と prompt の保存内容を検証する。未保存のファイル、ソースの変更、実行中の書き込み処理、main のクリーンアップへの worktree proof の流用は拒否される。Common directory の closeout operation は完了または拒否で終了し、`terminal_operation_id:` を出力する。Proof、検証記録、クリーンアップ結果は Git common directory の `gal/archive/v1/` に残る。クリーンアップ後も common directory から証拠と使用量の記録を読み取れる。
 
-`run_id:` 行がない場合、finalize はアーカイブコマンドを実行せず、二つの引数で `gal pipeline-clean <plan-or-prompt>` を呼び出す。Run にバインドされていない scope は従来どおりにクリーンアップし、`archive: none (no-bound-run)` を出力する。Closeout operation は作成しない。バインド済みまたは関連付けが不明な scope は `refused` を返し、必要なアーカイブコマンドを表示する。Finalize は拒否結果を報告に記録するだけであり、手動のクリーンアップは所有者が行う。Proof フラグが一つだけの場合は Usage を返す。
+`run_id:` 行も worktree proof もない場合、finalize はアーカイブコマンドを実行せず、二つの引数で `gal pipeline-clean <plan-or-prompt>` を呼び出す。Run にバインドされていない scope は従来どおりにクリーンアップし、`archive: none (no-bound-run)` を出力する。Closeout operation は作成しない。バインド済みまたは関連付けが不明な scope は `refused` を返し、必要なアーカイブコマンドを表示する。Git common directory に同じ scope の worktree アーカイブまたは closure がある場合や、その保存先を読み取れない場合も、二つの引数の形式は拒否する。Finalize は拒否結果を報告に記録するだけであり、手動のクリーンアップは所有者が行う。Proof フラグが一つだけの場合は Usage を返す。
 
 復旧時は common directory の closeout 記録から proof の識別情報、検証引数、実際のクリーンアップ結果を確認する。ソースへの書き込みや再開があった場合、削除前に再アーカイブと検証が必要である。Common directory に書き込めない場合、診断情報を出力して元のソースを保持する。すべての保存先が同時に失敗した場合、記録の永続化は保証できない。
 
 Mistake register を更新した後、`gal usage correction --input <json-path>` で修正を登録する。Version-1 入力は incident ID、修正の仕組み、規則のバージョンと発効時刻、検証証拠への参照、register のダイジェストを結び付ける。規則のバージョンまたは発効時刻が不明な場合、再発の証明には使えない。規則の適用機会は収集しないため、再発の分母は `unavailable` のままである。登録の書き込み失敗は元の操作結果を変更しない。
+
+`main` では、計画と prompt の正確な削除、および再構築できる状態行の削除をコミットしてから、アーカイブにバインドした `pipeline-clean` を呼び出す。その後に `refs/gal/last-good` を進める。クリーンアップが成功すると、既存の close record にアーカイブ ID、計画 scope、クローズコミット範囲を記録する。タスク検証と finalize は、その範囲の検証を共有する。古いアーカイブ、無関係な変更、証明できない範囲は完全検証を維持し、クリーンアップ結果は変更しない。
 
 **状態の記録**:
 
@@ -359,7 +506,7 @@ Mistake register を更新した後、`gal usage correction --input <json-path>`
 
 ### パイプラインの判定と優先順位
 
-Handback の判定は `continue`、`goal-verified`、`human-required`、`retry-ceiling`、`stop-at`、`design-defect` の6種類である。分類の前に証拠を検証する。既存の安全、Protected Path、high/critical、境界範囲による停止が優先される。これらの確認後に `design-defect` を判定し、既存の `retry-ceiling`、`stop-at`、その他の分類より優先する。終端判定には `continue_action: none` が付き、ディスパッチや finalize を許可しない。
+Handback の判定は `continue`、`goal-verified`、`human-required`、`retry-ceiling`、`stop-at`、`design-defect`、`format-repair`、`gal-defect` の8種類である。分類の前に証拠を検証する。既存の安全、Protected Path、high/critical、境界範囲による停止が優先される。これらの確認後に `design-defect` を判定し、既存の `retry-ceiling`、`stop-at`、その他の分類より優先する。終端判定には `continue_action: none` が付き、ディスパッチや finalize を許可しない。`format-repair:<phase>` の停止は `format-repair` になる。`format-repair-exhausted:<phase>` または `executor-failure:<phase>` の停止は `gal-defect` になる。この2つの判定は、許可されていない `continue` だけを上書きする。
 
 ### Verification Impact と Verification Map
 
@@ -367,17 +514,75 @@ Handback の判定は `continue`、`goal-verified`、`human-required`、`retry-c
 
 Verification Map には Task、Layer、Proof Command、Expected、Producer、Evidence の6列がある。各タスクは、必要な各レイヤーについて少なくとも1つの有効な行を持つ。各行には既知のタスク ID とレイヤーを指定し、すべてのセルとコマンドを埋め、タスクとレイヤーの組み合わせを重複させない。Preflight と prompt check は Proof Command をテキストとして扱い、実行しない。
 
+Map のセル内のパイプは、直前に連続するバックスラッシュが奇数個ある場合に限り、そのセルに属する。例は `\|` である。偶数個の場合は、0 個も含めて、セルを終了する。GAL は、各セルの外側の境界パイプと外側の空白だけを取り除き、他のすべてのバイトを保持するため、バックスラッシュはセル内に残る。セルのエスケープ解除、結合、空セルの読み飛ばしは行わない。エスケープされていないパイプが余分にあると列が 1 つ増え、その行は 6 列の規則に違反する。同じ宣言を `gal prompt-check`、文書ルート、refining のベースラインが共用する。他の Markdown 表の解析は変わらない。JSON の `Criteria` セルでは、パイプを `|` と書く。
+
 ### タスクの検証と復旧
 
-実装者は対象を絞った検査と必要な `cargo build --workspace --tests` を実行する。TEST 入口では、オーケストレーターが dispatch 前にタスクの最終 SHA とコマンドごとに完全な package 回帰を一度実行または再利用する。記録にはコマンド、SHA、出力、終了コード、所要時間を含める。回帰の失敗や未完了の記録は、調査してから続行する。TEST と AUDIT のレシートには、実行した各コマンドの所要時間と単位を記録し、他の役割が担当するコマンドを `NotRun` とする。時間は診断用である。
+実装者は変更した各 crate に `cargo check -p <changed-crate> --tests` だけを実行し、完全な回帰は `NotRun` と記録して ORCHESTRATOR に任せる。TESTER は `gal test-run --mode task` が現在のタスクに選んだ範囲だけを実行する。crate 全体の Acceptance コマンドは有効な選択ではない。解決できない呼び出し元の範囲は scope-gap と記録し、選択は広げない。各スケジュール単位は、共有コンパイルを除いて 300 秒以内とする。共有の Cargo 入力は commit とプラットフォームごとに 1 回コンパイルし、実行ごとに完全な問題一覧を 1 つ報告する。TEST 入口では、GAL が dispatch の前に、そのタスクのテスト結果を `gal test-run --mode task` から得る。実行記録は `.dev/pipeline/<plan-slug>/test-runs/` の下にある。失敗した記録や未完了の記録は、調査してから続行する。実行が問題を報告した場合、GAL は TESTER を dispatch しない。これらの回帰と TESTER を省略できるのは、selector が確認した文書タスクだけであり、Markdown の拡張子だけでは決して免除されない。TEST と AUDIT のレシートには、実行した各コマンドの所要時間と単位を記録し、他の役割が担当するコマンドを `NotRun` とする。時間は診断用である。
 
 独立した TESTER は probe を `.dev/pipeline/<plan-slug>/<task>/red-proof/` に作成する。この場所は両方の分離 checkout の外である。宣言された公開入口または既存の公開 API を通じて観察可能な動作を検証する。base に存在する公開入出力フィールドは使えるが、非公開構造や当該タスクで追加したフィールドは使わない。両 checkout は一つの target ディレクトリを共有する。書き込み者の停止後、GAL は TEST の成否にかかわらず、そのディレクトリ配下の登録済み worktree を削除し、probe とレシートを残す。書き込み者の状態または cleanup を確認できない場合は、パス、原因、復旧操作を記録し、安全な cleanup を確認するまで合格にしない。通常の `no-routing` は checkout を作成しない。
 
 最初の routed TEST が `timeout-midrun` または `workdir-changed` で終了した場合、自動で host-subagent TEST を一度だけ実行できるのは `legacy_interactive` のみである。書き込み者の停止を確認し、必要なら変更を修復する。その後、workdir がクリーンでタスクと HEAD が一致し、固定された host の身元と能力を検証できることを確認する。host OPEN の前に未解決の修復 handoff を解消し、元の固定設定を維持する。AUDIT に進むには、host TEST の明示的な PASS レシート、完全な証拠、成功した cleanup が必要である。`Verification Independence: DEGRADED_HOST_SUBAGENT` を記録する。dispatch の失敗または証拠不足は owner に引き継ぎ、2 回目の host TEST は行わない。完了したアサーション失敗は通常の修復フローに従う。guarded `codex_stop_v1` は Human Handback を使い、自動で降格しない。closeout は先行する routed 結果と完了した host の証拠が同じ run、host、最終 SHA に属することを検証する。`degraded_phase: task=<id> phase=test reason=<state>` は元の失敗を示す。
 
-TEST 入口では、記録された commit が HEAD の祖先で、タスクの Files 一覧が空でなく、変更または名前変更されたパスの両側が一覧に一致しない場合に限り、最終 SHA の差異を受け入れる。入口は最終 SHA を更新し、Deviation を一件追加する。その他の差異は拒否する。AUDIT は差異を拒否し、先に TEST を実行するよう指示する。
+TEST 入口では、記録された commit が HEAD の祖先で、タスクの Files 一覧が空でなく、変更または名前変更されたパスの両側が一覧に一致しない場合に限り、最終 SHA の差異を受け入れる。入口は最終 SHA を更新し、Deviation を一件追加する。その他の差異は拒否する。
+
+AUDIT 入口は、最終 SHA の差異に同じ祖先条件と Files 条件を適用する。次に GAL は HEAD の tree でタスク単位の証拠クエリを実行する。クエリが通ると、AUDIT は最終 SHA を更新し、Deviation を一件追加する。通らない場合、AUDIT は拒否し、先に TEST を実行するよう指示する。メッセージにはクエリの理由を示す。理由が `unit-miss` の場合は、一致しなかった各単位とその理由を列挙する。差異がある場合、入力カバレッジが確立していない単位は、tree が同一でも `coverage-unestablished` の不一致として数える。計画ファイルだけを変更する commit の後、TEST の時点になかった `GAL_` 変数があると、単位は `environment-changed` で不一致になる。検証記録を持つ文書タスクの差異は、クエリを実行せずに AUDIT が拒否する。Acceptance Contract を持つタスクでは、現在の最終 commit でクエリが通る場合、bounded selection ポインターはテスト対象の commit を保持できる。run が変わった場合は、引き続き binding 不一致で拒否する。AUDITOR はテストコマンドを実行しない。テスト結果には TESTER の証拠を引用し、`Timing` 欄ではテストを `NotRun` と記録する。
+
+タスク単位の証拠クエリは、`test-run.current.json` が指す記録が存在し、現在の契約ダイジェストを持ち、問題がなく、証拠単位を一つ以上持ち、すべての証拠単位がクエリ対象の tree で共有証拠インデックスに一致する場合に通る。listing 単位は証拠単位ではない。記録のパスは、リポジトリのルート配下のファイルに解決されなければならない。クエリは `passed` と `skipped` の単位だけを受け付け、skipped の単位は skipped として引用する。それ以外の場合は、`no-run-record`、`record-outdated`、`contract-changed`、`issues-present`、`no-evidence-units`、`unit-miss` の順で、最初に該当する理由を報告する。`record-outdated` は、契約ダイジェストのない記録、`task_contract_digest` を持ちながらタスクのない記録、ID フィールドのない単位を対象とする。`unit-miss` には単位キーと単位の理由が付く。converge は各タスク自身の最終 commit の tree を照会するため、後の依存変更で以前のタスクが失敗することはない。AUDIT の差異判定と finalize は HEAD の tree を照会する。
+
+ゴール検証は、同じ HEAD の TESTER の証拠を再利用する。テストもビルドも実行せず、証拠がない場合はギャップを報告する。
+
+次の規則は、文書検証記録のないタスクに適用する。guarded TEST が `Verdict: PASS` を報告してもクエリが通らない場合、GAL はクエリの理由とともに `Verdict: NotRun` を書き込む。クエリが通らない場合、プロンプトに `Verdict: PASS` があっても、converge は `phase-test` の行を失敗にする。差異がない場合も、host の AUDIT 入口はクエリが通るまで拒否する。この変更より前に書かれた記録など、契約ダイジェストのない記録は `record-outdated` を報告する。`task` モードで TEST を再実行して置き換える。
+
+finalize は、HEAD の tree でクエリが通る場合にタスクの結果を再利用する。記録が現在の HEAD を指す必要はない。クエリが通らない場合、finalize はタスクの `Acceptance` コマンドを再実行し、レシートに理由と一致しなかった各単位を示す。
 
 既定の 1200 秒の制限は routed TEST dispatch に適用し、事前の回帰や全体の経過時間には適用しない。owner は指定された負荷規模で実際の executor を使って受け入れを実施する。一回の routed TEST が 1200 秒未満で完了し、有効なレシート、有効な独立 probe、成功した cleanup があり、降格していない場合に限り合格とする。dispatch 前の回帰と全体の所要時間は別々に記録する。
+
+### テストエンジン
+
+`gal test-run` は、テストを選択、ビルド、実行する。問題のない実行は終了コード 0 で終わり、問題のある実行は終了コード 1 で終わる。コマンドは、その記録を指す `TEST_RUN: <path>` を出力する。heartbeat の間隔より長く続くステージは、`TEST_RUN_HEARTBEAT: <stage> <elapsed seconds>` の行を出力する。他の保持者が持つ容量予算を待つ前に、実行は `TEST_RUN_WAIT: capacity budget` を stderr に出力する。
+
+記録 `run.json` は、時刻と `wait_ms` を持つステージ、単位、問題を保持する。各単位には `stdout.log` と `stderr.log` のファイルがある。`--prompt` を指定した実行は、`.dev/pipeline/<plan-slug>/test-runs/` の下に書き込む。`--prompt` を指定しない実行は、`.dev/pipeline/test-runs/` の下に書き込む。
+
+記録は `notes` と `selection_base` も保持できる。注記は種類、パス、detail を持ち、終了コードを変えない。種類は `no-tests` または `cfg-unknown` であり、注記のない記録には `notes` フィールドがない。`selection_base` は選択の diff が始まる完全な commit id であり、選択がベースを解決しなかった記録には `selection_base` フィールドがない。
+
+コマンドには三つのモードがある。
+
+- `--mode task --prompt <prompt> --task <task>` は、`Acceptance` と `Baseline` で宣言された `cargo test` コマンドを選択する。`scope-gap` の問題ではない変更関数については、その関数のソースファイルのモジュールのテストと、その直接の呼び出し元のモジュールのテストも選択する。GAL は diff とソースファイルをテキストで走査して変更関数、呼び出し元、テストを見つけ、コンパイラーの呼び出しグラフは使わないので、変更、呼び出し元、テストを見落とすことがある。crate ルートのファイルにはモジュールフィルターがないので、crate ルートのファイルでは、GAL はモジュールではなく正確な名前でテスト関数を選択する。`--workspace` を使う `Acceptance` コマンドは `scope-gap` の問題になり、実行されない。パッケージを指定し、ターゲットセレクターもフィルターもない `Acceptance` コマンドも `scope-gap` の問題になり、実行されない。`Acceptance` コマンドの `--doc` または `--bench` の部分は `unsupported-harness` の問題になり、単位を生まない。
+- `--mode affected --base <rev> --head <rev>` は、二つのリビジョン間の diff から選択し、`--prompt` は任意である。`Cargo.lock` の変更のようなフルスイートのトリガーは、フルスイートを選択する。
+- `--mode failures --previous <run.json> --base <rev> --head <rev>` は、再実行が必要な以前の単位と、修正 diff が届くテストを選ぶ。列挙単位ではない以前の単位は、以前の記録に結果がないか、別の選択項目が同じ id を持つ場合、単位全体を再び実行する。unit id を持つ以前の問題は、`scope-gap` と `unclassified-path` の問題を除き、その単位を再び実行するか、その問題の symbol が指すケースだけを再び実行する。再び実行するテスト単位、または単位の一つのケースが head にもう存在しない場合、それは単位ではなく `scope-gap` の問題になる。GAL は以前の問題をコピーせず、この実行の問題は再び実行する単位を取り除かない。無効な記録は `scope-gap` の問題になる。head が `--base` と異なる記録、`schema_version` が異なる記録、prompt が異なる記録、別の scope の `test-runs` ディレクトリにある記録は無効である。以前の結果または問題が指す id を持つ選択項目がない場合、GAL は選択項目が一致するまで、末尾の数字の接尾辞を一つずつ取り除く。たとえば、`unit-007-175` は `unit-007` に解決される。列挙単位以外の id がどの項目にも一致しない場合、`passed` でも `skipped` でもない結果か、`scope-gap` と `unclassified-path` 以外の問題の id なら、`scope-gap` の問題になる。以前の選択のすべての単位に結果がある場合、`list-000` のような列挙単位の失敗は、task モードでの再実行を求める `scope-gap` の問題になる。unit id を持たない以前の問題のパスはこの実行の変更パスに加わり、修正 diff が変更しないそのようなパスは `no-tests` の注記を得て、単位を生まない。以前の `scope-gap` か `unclassified-path` の問題に unit id も使えるパスもなければ、diff は記録の `selection_base`、なければ `base` から始まる。`--base` のほうが古い場合、実行は `--base` を使い続ける。
+
+task モードと failures モードでは、選択が単位または問題で完全には扱わない変更項目は、detail が `ledger:` で始まりその項目を指す `no-tests` の注記を得る。そのうえで GAL は、その項目のためにより広い単位を選択しない。affected モードでは、GAL はそのような項目の選択を広げる。所有者がライブラリーの場合、広げた単位は所有パッケージとその逆依存パッケージを対象とする。所有者がバイナリーの場合、単位はそのバイナリーのターゲットと、同じパッケージのすべての統合テストのターゲットを対象とする。このモードでは、どの Cargo ターゲットも所有しないパスは detail が `ledger:` で始まる `scope-gap` の問題を得る。Cargo がテストしない所有者だけを持つパスは `no-tests` の注記を得る。
+
+task モードでは、GAL がこのプラットフォームで無効と証明する `cfg` 属性の下の変更は、そのプラットフォームを指す `no-tests` の注記を得て、その項目は単位を生まない。このプラットフォームで証明できない `feature` や `debug_assertions` などの `cfg` 式の下の変更は、通常の規則に従い `cfg-unknown` の注記でその式を示す。`test` アトムを含む `cfg` 式は、通常の規則に従い、注記を追加しない。どのモードでも、head に残る変更 Rust ソースのベースか head の版が UTF-8 として無効なら、detail が `unreadable:` で始まる `scope-gap` の問題になる。
+
+選択処理が `docs/` 配下のファイルのような変更ファイルをドキュメントに分類し、そのファイルが `documentation.paths` に一致し、信頼されたドキュメント設定を利用できる場合、ドキュメントコマンドは単位として選択に加わる。diff が Cargo テストを選択する場合や、フルスイートを起動する場合も同じである。`tools/writing/` 配下のファイルを変更する diff には、ドキュメント単位が追加されない。ドキュメントパスを含む diff では、マージベースと異なるドキュメント設定は `scope-gap` の問題になり、ドキュメント単位は追加されない。
+
+Cargo のテスト単位を持つ task の実行は、entry、precheck、selection、build、list、units の各ステージを通る。precheck が問題を報告した場合、次の段落の build script の場合を除き、実行はビルドの前に停止し、一回の実行で複数の precheck の問題を報告できる。precheck の問題の後も、selection ステージは実行される。task モードでは、HEAD が `Task Final Commit` と異なる場合や、作業ツリーに余分な未コミットのファイルがある場合に、precheck が `scope-gap` の問題を報告する。
+
+`unclassified-path` の問題と build script を持つパッケージがあれば、パスの所有者を見つけられるよう、実行は単位がなくても head をビルドする。affected モードでは、precheck が報告する未分類のパスはこのビルドを止めないが、他の precheck の問題はまだビルドを止めることがある。head のビルドがそのようなパスに build script の所有者を与えた場合、affected モードは所有パッケージとその逆依存パッケージのテストを選択する。task モードと failures モードでは、代わりにそのパスに `no-tests` の注記を付ける。宣言された build script の入力が届かないパスは、`unclassified-path` の問題のままである。head のビルド記録に build script パッケージの入力宣言がないか記録がなければ、`unclassified-path` の問題はすべて、宣言のないパッケージを指す `scope-gap` の問題になる。
+
+同じビルドキーのビルドをスロットがまだ保持している場合、実行はそのビルドを再利用するので、一つの commit の順次または並行の実行は一つのビルドを共有できる。ビルドキーは、コンパイル入力ツリー、ターゲットトリプル、ツールチェーン識別子、テストプロファイル、コンパイルに影響する環境変数を対象とする。異なるターゲットトリプルは異なるキーになる。コンパイル入力ツリーは、`.dev/state.md`、`.dev/plans`、`.dev/research`、`.dev/mistake-register.md`、`.dev/verify` を含まない。サイズまたは更新時刻がビルド記録と異なり、SHA-256 も異なるテストバイナリは、再ビルドを引き起こす。
+
+affected モードと failures モードでは、実行は作業コピーのコンパイル入力ツリーを `--head` の指す commit のものと比べる。両者が異なる場合、実行は detail が `uncommitted:` で始まり両方のツリーを指す `scope-gap` の問題を一つ報告する。ビルドと単位はそれでも実行される。`.dev/state.md` のようにコンパイル入力ツリーが含まないパスだけの変更は、この問題を生まない。
+
+実行は、スロット番号の順にビルドスロットをロックし、スロットロックの後に容量予算を取得する。実行は別の実行を待つことがあり、ステージはその待ち時間を `wait_ms` に記録する。
+
+ビルド中にツールチェーン識別子が変わった場合、実行は `build-failed` を報告し、ビルド記録を書かない。テストケースの実行中に識別子が変わった場合、実行はケース単位とコマンド単位の結果を `invalidated` にして `build-failed` を報告し、変更後の識別子による後続の実行は新しいビルドキーを得る。
+
+各ケース単位とコマンド単位には、setup と cleanup を含めて 300 秒の上限がある。上限を超えた単位は `timeout` の問題になり、GAL が確認できない cleanup は `cleanup-failed` の問題になる。実行は異なる単位の問題を一つの問題一覧に集め、失敗したケースがあっても他の単位は停止しない。
+
+実行が問題を報告した場合、パイプラインの TEST 入口は失敗し、`TEST_RUN:` のパスと問題を出力して、TESTER を dispatch しない。head が `Task Final Commit` と一致する実行の後、入口は `test-run.current.json` を書き込む。実行が問題を報告した場合も書き込む。ビルドスロットを持つ実行では `test-slot.current.json` も書き込み、ビルドスロットを持たない実行ではそのファイルを削除する。ポインターが指す記録に問題がない場合、TESTER の spec には、`TEST_RUN:` のパスと要約を含む `Executed Acceptance Selection` ブロックが入る。単独で実行した `gal test-run` は、どちらのファイルも書き込まない。GAL は、head が `Task Final Commit` と異なる記録を拒否する。
+
+retry では、`test-run.current.json` が同じタスクの別の commit の記録を指す場合に限り、TEST 入口は failures モードで実行する。その記録には、`scope-gap` の問題、`unclassified-path` の問題、unit id を持たない問題のどれもあってはならない。その記録が `--previous`、その head が `--base`、`Task Final Commit` が `--head` になる。実行はタスクで宣言された `Acceptance` コマンドも選択する。以前の記録に失敗した単位がなく、修正が計画ファイルだけを変更する場合、retry はそれらのコマンドだけを実行する。それ以外の場合、TEST 入口は task モードで実行する。retry の記録は、前の記録の単位のうち単位キーが再実行されなかったものも、その証拠、状態、選択エントリとともに持つ。この単位は `carried-<n>` の id と `carried_from` のパスを持ち、実行はそのためのインデックスエントリも出力ディレクトリも作らない。前の記録を読み取れない場合、または契約ダイジェストが異なる場合は何も引き継がず、記録は単位 id のない `retry-carry-unavailable` の問題を報告する。
+
+エンジンは単位を起動する前に、git common directory の下にある共有証拠インデックス `gal/test-evidence/v1` でその単位を探す。リポジトリのすべての worktree がこのインデックスを共有する。エンジンは、単位キーが同じ各エントリについて、そのエントリが記録した入力の現在の値を読み、ID を再計算する。エントリの入力の種類とパスが単位の入力と同じで、再計算の結果がエントリの ID と等しく、エントリが現在のスキャン規則バージョンの合格結果であり、エントリのダイジェストが一致する場合に限り、そのエントリは単位に利用できる。skipped の結果は、専用のエントリファイル `<identity>.skipped.json` を持つ。これを引用するのはタスク単位のクエリだけであり、skipped としてのみ引用する。元の実行の出力が残っている間は、出力ハッシュも一致しなければならない。引用された単位はプロセスを起動しない。その実行記録は `citation` を持ち、元のテスト対象 commit、元の実行記録のパス、ビルド ID、バイナリーハッシュ、適用先 commit、判定の根拠を含む。
+
+利用できるエントリがない単位は、`no-identity`、`no-record`、`record-corrupt`、`output-mismatch`、`toolchain-changed`、`environment-changed`、`coverage-unestablished`、`input-set-changed`、`input-changed` のいずれかの理由を記録する。`input-set-changed` は、環境変数以外の入力の種類またはパスが異なることを示す。環境変数が異なる場合の理由は `environment-changed` である。ソースを修正した後、エンジンは新しい ID になった単位を実行し、その他の合格済みの単位はインデックスから提供する。
+
+タスクを対象とする実行は、プロンプトの不変の契約ダイジェストを `contract_digest` に、そのタスクのダイジェストを `task_contract_digest` に書き込む。`task_contract_digest` はそのタスクのブロックとプロンプトの共有セクションだけを対象とするため、他のタスクのブロックを変更しても変わらない。記録に `task_contract_digest` がある場合、タスク単位のクエリは記録が示すタスクについてこれを比較し、ない場合は `contract_digest` を比較する。タスクのチェック、commit 注記の追加、`## Status` の更新、タスクの Test Results または Review Results の小節への書き込みでは、ダイジェストは変わらない。要件、TP Criteria、Files、Depends、受け入れモードの変更はダイジェストを変える。`test-run.current.json` が指す記録の契約ダイジェストと選択が同じで、その中のすべての単位が一致する場合、`task` モードの実行はビルドを省略できる。ビルドを省略した実行は build ステージを持たず、何も起動しない。その記録は `build_skipped` が `true`、`build_id` が null になり、各引用は元のビルド ID を保持する。契約を変更した後は、実行は先にビルドし、その後で各単位を照会する。
+
+`--evidence-only` は `task` モードでのみ受け付け、他のモードは終了コード 64 で終わる。`task` モードは `--evidence-only` と併用する場合に限り `--head` を受け付ける。`--head` がない場合、実行はそのタスクの Task Final Commit を照会する。これはチェック済みのタスク行の commit 注記であり、なければ `## Status` の `Task Final Commit` である。どちらにも commit がない場合、実行は終了コード 1 で終わり、HEAD には切り替えない。この実行は記録された単位を照会するだけで、ビルドも起動もしない。クエリが通ると終了コード 0 で終わる。それ以外は終了コード 1 で終わり、detail がクエリの理由で始まる `scope-gap` の問題を一件持つ。
 
 ### Red-proof とリポジトリ検証
 
@@ -440,6 +645,31 @@ dispatch-offload になれるのは、有効で完了したホスト試行だけ
 legacy 実行では `--close` と `--session` で試行をクローズします。guarded 実行では、既存の GAL パイプラインプロンプトの `--require-codex-stop-v1` JSON アクション入口を通じて、`kind: resume_host_subagent` と、永続的な checkpoint の公開後にドライバーが出力する正確なバインディングを使ってクローズします。
 
 通常のホストサブエージェントの `OPEN` が manifest の公開前に失敗した場合は、所有者の承認を得て、元のサブエージェントが停止してレシートに書き込めないことを確認します。タスクとフェーズの標準レシートが存在せず、リースの所有権を示す証拠が一致する場合に限り、`--abandon` で残ったリースを解放できます。標準パスを指定する場合も、この復旧では `--receipt` を省略します。GAL は相対パスも含めて各パス要素を確認し、シンボリックリンクや Windows ジャンクションがあれば解放を拒否します。GAL はプロンプト、バックアップ、spec、その他の証拠を保持します。一部のリースだけが解放された場合は、所有者の承認を再度得て、元のサブエージェントが停止したままであることを確認してから再試行します。manifest が公開済みの試行には既存の復旧手順を使います。
+
+公開済みの通常ホスト試行が prompt-writer リース、receipt リース、または両方を失った場合は、`--abandon --recover-missing-leases` を使う。このフラグがない場合、`--abandon` は非終了状態の試行に対して両方のリースの存在を要求する。このフラグが変えるのはリースの存在要件だけである。上記の所有者の承認と、書き込み側の停止確認は緩和されない。
+
+このフラグは、次の前提条件がすべて成立する場合に限り使える。
+
+- 試行が通常のホストサブエージェント試行である。guarded コーディネーターのプロファイルを使う試行は拒否され、そのタスクにコーディネーター状態が存在する間の復旧も拒否される。
+- 要求されたワークツリー、タスク、フェーズ、ホストが manifest の同一性と一致し、プロンプトが manifest に記録されたプランスコープのプロンプトである。
+- 試行の manifest が存在する。manifest がない場合は、上記の未公開試行の復旧手順を使う。
+- 試行ログがまだ `started` である。標準レシートも記録されたレシートも存在せず、同じタスクに未解決の別試行がなく、プロンプトが試行のスナップショットと一致している。
+
+GAL は、リースや成果物を変更する前に、次の組み合わせを拒否する。
+
+| 組み合わせ | 結果 |
+| --- | --- |
+| `--close`、`--session`、`--dispatch`、または tier オプションとの併用 | 拒否 |
+| ワンショットのルートオプションとの併用 | 拒否 |
+| `--fix` との併用 | 拒否 |
+| プランスコープのプロンプトではなく raw spec を指定 | 拒否 |
+| その試行に既存の manifest がない | 拒否 |
+| コーディネーター所有の試行、または既存のコーディネーター状態 | 拒否 |
+| `--receipt` との併用 | 拒否 |
+| `--phase finalize-review` との併用 | 拒否 |
+| `--abandon` なし | 拒否 |
+
+`--close` が修正可能な理由で失敗した場合は、たとえば session 参照が拒否された場合である。試行は `started` のままとなり、両方のリースが保持される。原因を直して `--close` を再実行するか、`--abandon` で復旧する。`--recover-missing-leases` は、リースが実際に失われている場合にだけ使う。復旧が成功すると、旧試行は `abandoned` になる。復旧の順序は、まず close または abandon を行い、その後に再度 `OPEN` することである。旧試行がリースを保持している間や、リースが欠けている間は `OPEN` を実行しない。
 
 試行 ID は、`host_<pid>_<nanos>` のように英小文字、数字、アンダースコアだけを使います。オーケストレーターがこの ID を Codex の `spawn_agent` の `task_name` として渡し、この欄はほかの文字を受け付けないためです。セッション参照は、ホストツールが返したサブエージェントを指します。Claude Code では `claude:<agent-id>` です。Codex では `codex:<agent-path>` で、`spawn_agent` が返す `/root/<task_name>` のようなパスを使います。`codex:<rollout-id>` も使えます。クローズは、同じ作業ディレクトリで `session_meta` にその agent path または rollout ID が記録された Codex rollout を探します。Codex のサブエージェントは、自身の agent path 宛ての `agent_message` としてタスクを受け取り、クローズはこのメッセージを試行のバインディングとして受け入れます。クローズは rollout ID を `session_id` として記録します。セッション検証に失敗した場合、クローズは `working directory mismatch` や `attempt id absent from user message` のような型付きの原因を出力し、試行を `started` のまま残します。
 
@@ -739,6 +969,22 @@ gal usage assess --run run-a --snapshot snap-a --input assessment.json
 
 衛生チェックは `project-source-doc-existence`、`state-bound`、`project-md-bound`、`durable-layer-commit`、`finalize-review-shape`、`contract-roster-parity`、`doc-link-resolution`、`working-tree-clean` の 8 項目を評価します。ルートに `plugins/gal-core/` がない場合は、最後の契約整合性とリンク解決の 2 項目を除く 6 項目です。計画ファイルを削除する前に、作業ツリーがクリーンであり、`### Finalize Review <date>` の構造が妥当であることを確認します。有限インデックスに関する `project-source-doc-existence`、`state-bound`、`project-md-bound` の検出結果は `advisory` であり、レシートをブロックしません。GAL は該当ゲートの前に `.dev/project.md` と `.dev/state.md` を正規化・修復し、同じチェックを一度再実行します。問題が残る場合、実行中の計画 slug をキーに `.dev/state.md` の `Hygiene debt:` 行を追加または更新し、引き継ぎと finalize の報告に含めます。再チェックが成功すると行を削除します。`fail`、`not-run`、証拠の欠落は引き続きブロックします。詳細は[唯一の規約](../../../plugins/gal-core/conventions/token-budget.md#dev-findings-hygiene-and-integrity)を参照してください。
 
+空でない選択で新しい HEAD をテストするゲート実行は、1 回ごとに 1 テストラウンドです。ラウンド台帳は Git common directory 配下の `gal/finalize-rounds/<plan-scope-key>.json` で、範囲モードと全スイートモードが共有します。再起動、`gal pipeline-clean`、`.dev/pipeline/` の削除、worktree の削除を行っても、ラウンド数はリセットされません。中断した実行は記録を残しません。選択が空の新しい HEAD はラウンドを追加しません。
+
+- ラウンド 1 は、[Finalize](#finalize-成果物の永続化とクリーンアップ) の説明に従ってテストを選びます。
+- ラウンド 2 と 3 は、前のラウンドの失敗と、修正差分が影響するテストだけを選びます。全スイートへは切り替えず、`GAL_FINALIZE_FULL_SUITE` は効果がありません。変更した trait method が影響するテストをエンジンが判定できない場合、そのラウンドは候補テストを実行し、レシートと台帳に理由を記録します。影響が全単位に及ぶ場合は、両方に理由を示します。
+- 以前に失敗したケースを修正で削除すると、そのラウンドは失敗します。テスト単位を持たない以前の問題は、エンジンが報告し続ける限り失敗のままです。
+- 同じ HEAD で、ツールチェーンの識別情報と全スイート要求が同じ場合、ゲートは記録したテスト結果を再生します。テスト単位は起動せず、ラウンドも追加しません。テスト以外のコマンドは再び実行します。
+- 同じ HEAD でツールチェーンの識別情報が変わった場合は、最後のラウンドをその場で再実行します。最後のラウンドがラウンド 1 で全スイートを要求していなかった場合は、`GAL_FINALIZE_FULL_SUITE=1` の設定でもそのラウンドを再実行します。この変数のその他の変更では、どのラウンドも再実行しません。再実行で選ばれなかった以前の失敗は、そのラウンドに残ります。
+- 最後のラウンドがゲートの HEAD で実行されていた場合、統合マージ手順はそのラウンドをその場で更新し、マージ後の HEAD を記録します。ゲートがラウンドを記録せず、マージの選択が空でない場合は、同じ上限の下で新しいラウンドを開始します。同じゲート HEAD とマージ後 HEAD でマージ手順を繰り返すと、その結果を再生します。
+
+次の 2 つの blocker は、テスト単位を開始する前に実行を止め、finalize は人の介入を待って停止します。
+
+- `BLOCKER finalize-rounds-ledger-invalid`: 台帳を読み取れないか解析できない場合、または最後のラウンドの HEAD が現在の HEAD の祖先でない場合です。amend の後が一例です。ゲートはラウンド 1 から再開しません。統合ブランチをマージしても、以前の HEAD は祖先のままです。
+- `BLOCKER finalize-rounds-exhausted`: 台帳に 3 ラウンドがあり、4 回目が必要な場合です。ラウンド 3 に失敗が残っているか、新しい HEAD の選択が空でないことが原因です。全件合格のラウンドも数えます。ラウンド 3 に失敗がある同じ HEAD では、ツールチェーンの識別情報が変わらない限り、再生せずにこの blocker を報告します。メッセージは残りの失敗、または残っていないことと、台帳のパスを示します。
+
+人の介入とは、メッセージが示す台帳ファイルをオーナーが削除することです。次の実行はラウンド 1 から始まります。エージェントはラウンド台帳を削除してはいけません。
+
 ゲートの失敗はカテゴリ別に対処してください。
 
 - 公式コマンド（Authoritative command）のエラー、環境の不備、または未コミットファイルが存在する場合は、個別に是正措置を講じてください。finalize の処理中にアドホックな修正を試みてはいけません。
@@ -839,13 +1085,13 @@ Write-Back エラーのトラブルシューティング:
 
 | サブコマンド | ワークフローフェーズ | 主な機能 |
 | --- | --- | --- |
-| `gal planning-check` | Planning | 初期計画の構造的要件を検証します。`diagram-orientation` チェックは、`## Diagrams` 配下で向きが `LR`、`RL`、`BT` の Mermaid フローチャートを拒否します。 |
+| `gal planning-check` | Planning | 初期計画の構造要件を検証する。`diagram-orientation` チェックは、`## Diagrams` 内で向きが `LR`、`RL`、`BT` の Mermaid フローチャートを拒否する。`diagram-format` チェックは、所有者がチャットで明示的に求めた非 Mermaid 図の依頼を逐語引用する有効な `<!-- diagram-format: text; owner: "<owner verbatim>" -->` マーカーが1つだけある場合を除き、Mermaid 以外の図を拒否する。 |
 | `gal refining-check` | Refining | ソースプラン内の構造的整合性を検証します。 |
 | `gal prompt-check` | Prompt Generation | プロンプトスキーマを検証します。`--assemble-dry-run` を付与してタスクの組み立てをテストできます。 |
 | `gal pipeline-preflight` | Pipeline Entry | パイプライン開始時の検証ゲート。コード変更を開始する前に必ず `pass` を返さなければなりません。復旧時は `--terminal-reverify` を使用します。 |
-| `gal boundary-check` | Pre-commit | 変更されたファイルをタスクの許可リストと照合します。許可リストの起点は、`## Tasks` 内のタスク項目にバッククォートで示されたパスです。読む範囲は、次のタスク項目または `###` 見出しまでです。そのパスが `## Files to Create or Modify` のある行の対象であれば、その行のバッククォートのパスはすべて許可されます。項目にパスがない場合は、`## Files to Create or Modify` の全パスを使います。 |
+| `gal boundary-check` | Pre-commit | 変更されたファイルをタスクの許可リストと照合します。プロンプトまたはソース計画の場合、許可リストはタスクの **Files** フィールドだけから作ります。詳細は [Task のファイル集合と criterion freeze](#task-のファイル集合と-criterion-freeze) を参照してください。フィールドがないか不正な場合、結果は `NotRun` です。raw spec の場合は、信頼済みの証明コマンドを除いた後、`## Tasks` 内のタスク項目にバッククォートで示されたパスを起点にします。読む範囲は、次のタスク項目または `###` 見出しまでです。そのパスが `## Files to Create or Modify` のある行の対象であれば、その行のバッククォートのパスはすべて許可されます。項目にパスがない場合は、`## Files to Create or Modify` の全パスを使います。実行中の計画のプロンプト、ソース計画、`.dev/state.md` は常に対象外です。`--boundary-kind state-recording` は固定の許可リストを使い、**Files** を読みません。 |
 | `gal pipeline-converge-check` | Task Convergence | 3 つの整合性チェックを実行します。3 つの面のチェックボックスが一致し、各面でタスクが完了としてマークされていること、タスクに記録されたコミットメモが実在するコミットに解決されること、`Current Task:` がそのタスクを指していないことを確認します。さらに、必要な各 phase（`implement`、`test`、`audit`）を、最新のディスパッチログから `dispatch-offload`、`recovered-in-conversation`、`in-conversation` のいずれかに分類します。終了していない試行や不正なログがあれば、レシートは fail-closed になります。 |
-| `gal pipeline-handback-check` | Pipeline Exit | 各タスクが収束した後の次の継続判定を返します。判定は `continue`、`goal-verified`、`human-required`、`retry-ceiling`、`stop-at` のいずれかです。`goal_backward` checkpoint のレシートを消費します。終了判定では `continue_action: none` を返します。 |
+| `gal pipeline-handback-check` | Pipeline Exit | 各タスクが収束した後の次の継続判定を返します。判定は `continue`、`goal-verified`、`human-required`、`retry-ceiling`、`stop-at`、`design-defect`、`format-repair`、`gal-defect` のいずれかです。`goal_backward` checkpoint のレシートを消費します。終了判定では `continue_action: none` を返します。 |
 | `gal pipeline-log append` | Global | パイプラインのイベントログに構造化エントリを追記します。 |
 | `gal pipeline-clean` | Finalize | `.dev/pipeline/<plan-slug>/` 内の一時成果物をクリーンアップします。 |
 | `gal state-merge` | Finalize | 計画キーに基づいて `.dev/state.md` のテーブルを決定論的にマージします。 |
@@ -926,7 +1172,7 @@ Git はチェックアウトおよびコミット操作の際にこれらのフ�
 
 ### 決定木チャート（`text-flowcharts`）
 
-[`text-flowcharts`](../../../plugins/gal-core/skills/text-flowcharts/SKILL.md) スキルは、条件分岐ロジック、パイプライン、および状態遷移を記述するための、等幅 ASCII および Unicode 決定木を生成します。Claude Code では `/text-flowcharts` から呼び出すことができます。また、条件付き制御フローを説明する際や、フローチャートが明示的に要求された場合にも自動的に起動されます。
+[`text-flowcharts`](../../../plugins/gal-core/skills/text-flowcharts/SKILL.md) スキルは、条件分岐ロジック、パイプライン、および状態遷移を記述する等幅 ASCII および Unicode の決定木を生成する。Claude Code では `/text-flowcharts` から呼び出せる。計画書の図は Mermaid `flowchart TD` を既定とし、このスキルは所有者がテキストフローチャートを明示的に求めた場合にのみ使う。
 
 チャートは、開始点から順次条件判定を経て最終結果に至るまでの個別のレコードの流れをトレースします。視覚的な表記には以下の標準文字を使用します。
 

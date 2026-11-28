@@ -1,8 +1,8 @@
 ---
 source: docs/architecture.md
 lang: zh-Hant
-source_commit: 7c9a0cd6c4b98662a347ba91a0c9521ba2d8edf0
-translated_at: 2026-11-03
+source_commit: 05c873a4d0ba6b48d9b88376d7749602f2e8f1e4
+translated_at: 2026-11-28
 type: Architecture
 title: GAL 架構
 description: GAL 的常設約束、crate 與分層邊界、儲存拓樸、遷移路徑、文件治理與 ADR 索引。
@@ -18,6 +18,12 @@ status: stable
 # 架構
 
 治理證據以不可變紀錄儲存在 Git common directory 的 `gal/evidence/v1/<run-id>/`。此位置獨立於 `gal/usage/v1/`，不改變用量紀錄或收據的權限。發布的 manifest 決定紀錄是否可見，並綁定其摘要。
+
+原始治理證據與用量紀錄由擷取儲存區保存，且不可變更。衍生治理結果使用固定參照，並遵循 [governance-report](../../../plugins/gal-core/conventions/governance-report.md)。歷史脈絡只供解讀，不計入目前執行的分母或成本。
+
+`MetricInput` 讀取已保存的條件成員與機會紀錄，提供母體涵蓋率，不重新掃描儲存區。`MetricResult` 負責衍生狀態、比率上下界、精確十進位金額總計與來源參照。呈現端透過公開查詢介面讀取結果與 `RunAggregate`，不以已收集的事件數推算未知分母。
+
+失敗復原、成本與效率、修正成效與修正命令列共用同一套事件推導。設計成效讀取版本化的設計名冊，該名冊取自同一份內嵌的 governance-report 慣例。設計成效回報觀察到的機會與直接量測的成本，因果效果維持未知。
 
 ## Technical Baselines
 
@@ -80,6 +86,10 @@ cli        ─> gal-foundation, mcp, projection, dispatch, pipeline, gal-engine 
 
 工作流程接續（`from <task>`）與可執行的階段及任務引數屬於不同表示方式。格式錯誤的接續請求會在啟動行程前失敗，不會代換為預設任務。無論外層 Codex 工作階段使用哪種核准模式，Codex 子行程一律以 `--dangerously-bypass-approvals-and-sandbox` 啟動，在 Codex 沙盒外執行。原因是 Codex 的 Windows 沙盒目前會在執行任何指令之前就失敗。可用性、啟動、供應商回應、最終結果、收據與關卡證據各為不同階段。Codex 主機設定與復原步驟請參閱[安裝與初始化](./setup.zh-Hant.md#codex-管道執行設定)。工具讓出控制權後，原始工作階段的等待方式依 `gal-pipeline` 技能中 `Headless Executor Dispatch` 的規定處理。
 
+### 任務檔案集合解析器
+
+[`task_spec`](../../../crates/pipeline/src/task_spec.rs) 中的 `pipeline::task_spec::parse_plan_task_files` 是唯一把計畫任務的 **Files** 欄位轉成檔案集合的解析器。它讀取任務的 **Files** 欄位，回傳路徑或錯誤。`pipeline` crate 的計畫任務規格組裝與 fix authority 擷取會呼叫它。`cli` crate 的 boundary、prompt、refining、preflight、文件路由、派送、驅動、converge、復原與報告擷取程式，直接呼叫它或透過上述進入點使用它。一般任務組裝與通用路徑擷取另外保留，供 raw spec 使用。接受的形式與各使用者的行為，詳見[任務檔案集合與 criterion freeze](workflows.zh-Hant.md#任務檔案集合與-criterion-freeze)。
+
 ### 儲存庫分層結構與保護路徑
 
 ```text
@@ -119,6 +129,8 @@ Golem-Agents-Legion/
 
 `source-worktree` 會使用正規工作樹中的不可變執行檔驗證。`downstream-installed` 儲存庫會使用套件管理器安裝的執行檔。只有套件管理器可以安裝或升級共用執行檔。`CoordinatorState.execution_binding` 是唯一長期執行綁定依據。可信收據會記錄這項依據的摘要。
 
+在 GAL checkout 中，參數有效的 `usage` 寫入子命令 `begin`、`end`、`criterion-result`、`correction`、`collect` 和 `assess` 會交由 `source-worktree` 執行檔執行。`usage report` 和參數無效的命令不會交接。與其他需要信任驗證的命令相同，執行檔綁定依據目前工作目錄所在的 checkout，而非 `--worktree` 參數。
+
 ```text
 (start) gal 指令需要可信的執行檔
   │
@@ -148,6 +160,16 @@ Golem-Agents-Legion/
              (end √) 使用新版本繼續
 ```
 
+#### 來源封存與 closure
+
+- 封存 proof 將每個項目分類為 live 來源、歷史版本或連結描述。版本 1 的 proof 保留原始摘要。
+- 每個登錄的計畫或 prompt 版本，由其記錄的快照、內容相同的目前檔案，或 run 基準 commit 及其後 commit 的 blob 驗證。沒有記錄基準的 run 會搜尋已提交的歷史。進入執行後被改寫的 preflight receipt，由 entry 記錄內嵌的位元組驗證。版本缺失或遭竄改時拒絕封存。Live 的 receipt、log 與 spec 摘要維持嚴格檢查。
+- 當 task 有 attempt 紀錄、每次 attempt 都已終止，且沒有任何紀錄將該連結列為來源時，其 `red-proof` 目錄內的連結以描述形式封存。目標內容不納入封存，cleanup 只移除連結節點。其他連結仍然拒絕。
+- 已終止的 host attempt 可以封存，task 與 phase 都是 `finalize-review` 的 attempt 也包含在內。已終止 attempt 的共用 prompt 快照與其記錄的摘要不符時，封存目前內容。已放棄的 `finalize-review` attempt 缺少 receipt 時仍可封存。未終止的 `finalize-review` attempt 會使封存被拒絕。
+- Closure marker 記錄其邊界。`pipeline-clean` closure 涵蓋自己的 plan scope，`worktree-remove` closure 涵蓋整個 worktree。之後的 `pipeline-clean` 封存不會縮小整個 worktree 的 closure。沒有邊界的舊 marker 涵蓋整個 worktree，除非唯一一份可驗證的 proof 顯示較窄的邊界。
+- Gate 依它為目標解析出的 plan scope 套用 closure，不依 receipt 路徑。證據擷取失敗不改變 gate 結果，也不回報為已保存。
+- 沒有 run 關聯的 main checkout 只在下列條件全部成立時接受先前的 worktree proof：proof 已驗證且未撤銷，run、scope 與 Git common directory 相符，而且它的 closure marker 仍然相符。已移除 worktree 的來源原樣取自該 proof。
+
 ### 管道嘗試所有權
 
 #### 宿主子代理程式 (host subagent) 嘗試與協調器綁定
@@ -158,7 +180,9 @@ Golem-Agents-Legion/
 
 管道會透過提示檔寫入租約，序列化對標準提示檔的寫入。管道先取得此租約，再建立不可變的提示檔快照並準備可變階段狀態。接著，管道會取得收據租約。只有在放置收據、擷取終端證據並確認行程清理完成後，才會依取得順序的反向順序釋放兩種租約。若無法確認行程已清理，GAL 會保留所有作用中的租約與復原產物。
 
-管道嘗試會在收據租約期間擷取並驗證收據位元組及其摘要。階段回寫會使用這份不可變快照。最後的關卡檢查會確認磁碟上的收據與快照相符。GAL 絕不依鎖定時間推定所有權，也不會自動接管遭棄置的租約。
+管道嘗試會在收據租約期間擷取並驗證收據位元組及其摘要。階段回寫會使用這份不可變快照。最後的關卡檢查會確認磁碟上的收據與快照相符。GAL 絕不依鎖定時間推定所有權，也不會自動接管遭棄置的租約。可修正的 `--close` 失敗會保留兩個租約，讓擁有者修正原因後重新關閉。已發布的一般宿主嘗試若遺失租約，`--abandon --recover-missing-leases` 只會為同一個嘗試重新取得遺失的租約。這項操作只有在擁有者核准並確認舊寫入者已停止後才會執行。這個旗標只適用於一般宿主子代理程式嘗試，且所要求的 worktree、任務、階段與宿主必須與既有的嘗試 manifest 相符，同時不存在協調器狀態，也不存在 receipt。若搭配 `--close`、`--session`、`--dispatch`、tier 選項、單次路由選項、`--fix`、`--receipt` 或 `--phase finalize-review`，或輸入為原始規格而非計畫範圍的提示檔，或不存在 manifest，或嘗試由協調器擁有，或缺少 `--abandon`，GAL 會在變更任何租約或成品之前拒絕。這種受限的重新取得不是自動接管。擁有者必須先關閉或放棄舊嘗試，之後才再次 `OPEN`。
+
+受防護的測試或稽核回合以語意失敗結束時，協調器記錄一次重試，並在執行提示中寫入或更新一個 OPEN 的 `Retry Handoff` 區塊。同一來源之後的判定通過時，協調器將它標記為已解決。失敗的 fix 派送絕不前進到測試，只有派送前拒絕或未分類失敗才記錄一次重試。格式失敗與執行器失敗不消耗重試次數。
 
 工作流程接續（`from <task>`）與可執行的階段或任務引數是不同介面。格式錯誤或無效的接續輸入會在啟動行程前失敗，且不會改為執行預設任務。Codex 子行程一律以 `--dangerously-bypass-approvals-and-sandbox` 啟動，在 Codex 沙盒外執行，不受父工作階段核准模式影響。原因是 Codex 的 Windows 沙盒目前會在執行任何指令之前就失敗。可用性查詢、行程啟動、供應商回應、終端執行狀態、收據驗證與關卡結果，皆分別追蹤為不同證據階段。Codex 使用者設定與復原流程請參閱[安裝與初始化](./setup.zh-Hant.md#codex-管道執行設定)。工具讓出控制權後，原始工作階段的等待方式依 `gal-pipeline` 技能中 `Headless Executor Dispatch` 的規定處理。
 
@@ -179,6 +203,12 @@ Golem-Agents-Legion/
 `EvidenceContract: v2` 會增加計畫、任務、階段、嘗試、收據摘要、供應商工作階段、提示檔或規格摘要，以及受測 commit 或差異的綁定。在下游關卡判定嘗試前，成功的供應商工作階段身分與來源資訊必須同時符合派送結果、終端嘗試記錄及 v2 證據。v2 Agy 路徑會從該次嘗試所屬行程輸出或 SSH 標準輸出的有界 JSON 輸出中，讀取原生工作階段 UUID。輸出若缺漏、格式錯誤、重複、不相符、遭截斷或超出大小限制，皆屬於具型別的證據失敗。接續派送必須回傳指定的工作階段 UUID。
 
 二進位檔關卡會根據綁定至同一嘗試與受測變更的證據，評估 v2 三條件 PASS 規則。較舊的 `completed` 證據不能驗證較新的程式碼。缺少或含糊的 v2 證據不會消耗語意 TEST 或 AUDIT 重試次數，也不會觸發自動重新派送。這些新增機制不會改變 v1 收據、結束代碼、公開的 `Dispatch:` 標記、CLI 或變更順序合約。
+
+測試引擎也在 `run.json` 中記錄測試單元的證據。單元的證據身分由單元鍵與輸入算出。輸入包括：單元所屬套件及其依賴的 workspace 套件的 git tree、受測 tree 中 `crates/` 以外且不含 `.dev/plans` 等非編譯輸入的部分、這些套件以外的相依檔案與 build script 路徑、`CARGO_MANIFEST_DIR` 錨點解析到的路徑、toolchain 身分、`RUSTFLAGS` 等編譯環境變數，以及 `GAL_` 環境變數。身分不含執行檔雜湊。身分也不含 commit 雜湊，但 commit 綁定的單元例外。這類單元是檔案含有 `rev-parse` 與 `HEAD`，並指向真實儲存庫的整合測試，例如使用 `env!("CARGO_MANIFEST_DIR")`。證據保留建置 ID、執行檔雜湊與 toolchain 身分作為來源資訊。
+
+GAL 無法確立單元的輸入涵蓋時，該單元改為綁定整個受測 tree 來取代上述檔案輸入，因此任何 tree 變更都會產生新身分。證據會記錄原因與位置。例子包括：不透明命令、無法讀取的 dep-info、位於儲存庫外且不在 GAL 允許位置的相依檔案、同時位於受測 tree 與 git 目錄之外的 build script 路徑、解析到儲存庫根目錄、非編譯輸入或不存在路徑的錨點，以及在執行期探索儲存庫的整合測試。單元的建置紀錄缺少證據欄位，或單元為 commit 綁定而 GAL 從未提交變更的工作副本建置時，該單元沒有身分，原因為 `no-identity`。
+
+通過且有身分的單元會在 git common directory 下的共用證據索引 `gal/test-evidence/v1/<unit-key-digest>/<identity>.json` 取得一個索引項。儲存庫的所有 worktree 共用這份索引。失敗或逾時的結果不產生索引項，GAL 也不改寫既有索引項。引擎引用索引項的方式見 `docs/workflows.md` 的測試引擎章節。
 
 #### 持久化狀態與當機復原
 
@@ -223,6 +253,16 @@ Golem-Agents-Legion/
 ```
 
 `legacy_interactive` 保留原有由主機管理的復原與接續行為。它不需要 Codex 標記、canary、hook、授權或由協調器管理的接續流程。
+
+### 測試引擎、共用槽位與容量預算 (Test Engine, Shared Slots, and Capacity Budget)
+
+`gal test-run` 是選取、建置並執行測試的引擎。管道的 TEST 入口呼叫它，操作者也可以直接執行。一次執行在一份 `run.json` 紀錄中回報結果。面向使用者的契約在 `docs/workflows.md` 的 Test Engine 一節。
+
+帶 prompt 的執行使用計畫管道目錄下的兩個建置槽位，即 `cargo-target-base` 與 `cargo-target-head`。過長的槽位路徑會移到系統暫存目錄下。同一計畫的後續執行可以重用某個槽位以相同建置鍵保存的建置。本機執行器上的 routed 管道 TESTER 把 `CARGO_TARGET_DIR` 指向 `test-slot.current.json` 指出的槽位，該檔案不存在時指向槽位 0。遠端的管道 TEST 派送會得到指向遠端工作目錄下槽位 0 的 `CARGO_TARGET_DIR` 前綴。
+
+容量預算是名為 `regression-capacity-<digest>.lock` 的鎖檔。帶 prompt 的執行把該檔案放在計畫管道目錄中。執行依槽位編號順序取得槽位鎖，然後取得預算。
+
+把 finalize 與 quickfix 移到引擎上，屬於計畫 `feat-finalize-test-rounds`。該計畫落地之前，這兩個流程維持目前的測試執行方式。
 
 ## Build & Data Pipeline
 

@@ -13,6 +13,7 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
 mod common;
 use common::test_gal_exe;
 
@@ -56,6 +57,472 @@ fn run(root: &Path, prompt: &Path, extra: &[&str]) -> std::process::Output {
 
 fn tid(n: u32) -> String {
     format!("T-{n:02}")
+}
+
+fn documentation_fixture() -> (TempDir, PathBuf, String) {
+    documentation_fixture_with_bound_paths(&["docs/"])
+}
+
+fn documentation_fixture_with_bound_paths(paths: &[&str]) -> (TempDir, PathBuf, String) {
+    let repo = TempDir::new_in(gal_foundation::paths::user_home().unwrap()).unwrap();
+    init_git_repo(repo.path());
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["checkout", "-B", "main"]);
+    fs::create_dir_all(repo.path().join(".dev/plans")).unwrap();
+    fs::create_dir_all(repo.path().join("docs")).unwrap();
+    fs::write(
+        repo.path().join(".gitignore"),
+        ".dev/pipeline/\nhome/\ntarget/\n",
+    )
+    .unwrap();
+    let policy = serde_json::json!({"paths":paths,"command":[["node","--version"]]});
+    fs::write(repo.path().join(".dev/project.md"), "<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"cargo test\"],\"documentation\":{\"paths\":[\"docs/\"],\"command\":[\"node --version\"]}}\n```\n").unwrap();
+    fs::write(repo.path().join("docs/guide.rst"), "Original guide\n").unwrap();
+    let task = tid(1);
+    let probe = task.replacen('T', "TP", 1);
+    let text = format!(
+        "# Documentation fixture\n\n## Goal\nUpdate the guide.\n\n## Success Criteria\nThe guide describes the feature.\n\n## Tasks\n\n- [ ] {task} — Update the guide\n  - **Verification Impact**: {{\"contract_docs\":true,\"code_logic\":false,\"cli_surface\":false,\"cross_boundary\":false}}\n  - **Files**: `docs/guide.rst`\n  - **Change**: Update the guide.\n  - **Acceptance**: `node --version`\n\n## Verification Map\n\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {task} | contract-doc | `node --version` | pass | ORCHESTRATOR | command output |\n\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {probe} | documentation | Check the guide | {task} |\n\n## Status\n\nWorkflow: IMPLEMENT\nCurrent Task: {task}\nTask Base Commit: pending\nTask Final Commit: pending\nTest Retry Count: 0\nReview Retry Count: 0\n"
+    );
+    let prompt = repo.path().join(".dev/plans/documentation.prompt.md");
+    fs::write(&prompt, &text).unwrap();
+    fs::write(prompt.with_file_name("documentation.md"), &text).unwrap();
+    fs::write(
+        repo.path().join(".dev/state.md"),
+        "| documentation | .dev/plans/documentation.prompt.md |\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "fixture base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-b", "documentation"]);
+    fs::write(repo.path().join("docs/guide.rst"), "Updated guide\n").unwrap();
+    git(&["add", "docs/guide.rst"]);
+    git(&["commit", "-q", "-m", "update guide"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    fs::write(
+        &prompt,
+        text.replace(
+            "Task Base Commit: pending",
+            &format!("Task Base Commit: {base}"),
+        )
+        .replace(
+            "Task Final Commit: pending",
+            &format!("Task Final Commit: {head}"),
+        ),
+    )
+    .unwrap();
+    let root = repo.path().join(".dev/pipeline/documentation");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("preflight.receipt.md"),
+        "host: none\ndispatch_mode: routed\nrun_id: documentation-run\n",
+    )
+    .unwrap();
+    let content = serde_json::json!({"documentation_binding":{"candidate_head":base,"integration_head":base,"common_base":base,"policy_sha256":hash(&serde_json::to_vec(&policy).unwrap()),"prompt_snapshot":text,"source_snapshot":text}});
+    let store = pipeline::report::EvidenceStore::open(&repo.path().join(".git")).unwrap();
+    store
+        .publish(&pipeline::report::EvidenceRecord {
+            schema_version: 1,
+            event_id: "run".into(),
+            operation_id: "fixture".into(),
+            run_id: "documentation-run".into(),
+            plan_generation: None,
+            task_id: None,
+            attempt_id: None,
+            parent_attempt_id: None,
+            phase: "pipeline".into(),
+            source_kind: "run".into(),
+            source_version: "1".into(),
+            recorded_at_unix_ms: 0,
+            content_hash: hash(&serde_json::to_vec(&content).unwrap()),
+            content,
+        })
+        .unwrap();
+    (repo, prompt, task)
+}
+
+fn documentation_test_entry(repo: &Path, prompt: &Path, task: &str) -> std::process::Output {
+    Command::new(test_gal_exe())
+        .current_dir(repo)
+        .env("HOME", repo.join("home"))
+        .env("USERPROFILE", repo.join("home"))
+        .args([
+            "pipeline",
+            prompt.to_str().unwrap(),
+            "--phase",
+            "test",
+            "--task",
+            task,
+        ])
+        .output()
+        .unwrap()
+}
+
+fn documentation_receipt(repo: &Path, exit_code: i32) -> serde_json::Value {
+    let root = repo.join(".dev/pipeline/documentation");
+    let action: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("documentation-action.json")).unwrap()).unwrap();
+    let checkpoint = &action["checkpoint"];
+    let output = Command::new("node").arg("--version").output().unwrap();
+    assert!(output.status.success());
+    let output = String::from_utf8(output.stdout).unwrap();
+    serde_json::json!({"receipt_id":"documentation-receipt","checkpoint_id":checkpoint["checkpoint_id"],"revision":checkpoint["revision"],"prompt_sha256":checkpoint["prompt_sha256"],"execution_binding_sha256":checkpoint["execution_binding_sha256"],"commit":checkpoint["commit"],"accepted":true,
+        "documentation":{"selection":action["selection"],"checks":[{"check_id":action["selection"]["checks"][0],"command":["node","--version"],"exit_code":exit_code,"output":output,"output_sha256":hash(output.as_bytes())}]}})
+}
+
+#[test]
+fn documentation_direct_test_retains_failed_checks_and_advances_only_on_bound_evidence() {
+    let (repo, prompt, task) = documentation_fixture();
+    let root = repo.path().join(".dev/pipeline/documentation");
+    let output = documentation_test_entry(repo.path(), &prompt, &task);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("orchestrator-documentation-check"));
+    let before = fs::read(root.join("documentation-state.json")).unwrap();
+    let failed = documentation_receipt(repo.path(), 7);
+    fs::write(
+        root.join("orchestrator-receipt.json"),
+        serde_json::to_vec(&failed).unwrap(),
+    )
+    .unwrap();
+    let output = documentation_test_entry(repo.path(), &prompt, &task);
+    assert!(!output.status.success());
+    assert_refused_for(
+        &output,
+        "documentation check missing, failed, duplicated, or output hash mismatch",
+    );
+    assert_eq!(
+        before,
+        fs::read(root.join("documentation-state.json")).unwrap()
+    );
+    assert!(!root
+        .join(&task)
+        .join("documentation-accepted.json")
+        .exists());
+    let valid = documentation_receipt(repo.path(), 0);
+    fs::write(
+        root.join("orchestrator-receipt.json"),
+        serde_json::to_vec(&valid).unwrap(),
+    )
+    .unwrap();
+    let output = documentation_test_entry(repo.path(), &prompt, &task);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("next=audit"));
+    let state: CoordinatorState =
+        serde_json::from_slice(&fs::read(root.join("documentation-state.json")).unwrap()).unwrap();
+    assert_eq!(state.phase, "audit");
+    assert_eq!(state.retry.attempt, 0);
+    assert_eq!(
+        state.consumed_checkpoint_receipts,
+        ["documentation-receipt"]
+    );
+    assert!(
+        !walkdir(&root).iter().any(|(path, _)| path.ends_with(".log")
+            || path.contains("regression-")
+            || path.ends_with("test.receipt.md"))
+    );
+    let page = pipeline::report::EvidenceStore::open(&repo.path().join(".git"))
+        .unwrap()
+        .list_page("documentation-run", None, 100)
+        .unwrap();
+    assert!(
+        page.entries.len() >= 4,
+        "failed checks and accepted checks must remain immutable"
+    );
+}
+
+#[test]
+fn documentation_guarded_checkpoint_rejects_stale_foreign_and_replayed_receipts() {
+    let (repo, prompt, task) = documentation_fixture();
+    let root = repo.path().join(".dev/pipeline/documentation");
+    assert!(documentation_test_entry(repo.path(), &prompt, &task)
+        .status
+        .success());
+    let legacy = root.join("documentation-state.json");
+    let coordinator = root.join("coordinator.json");
+    fs::rename(&legacy, &coordinator).unwrap();
+    let valid = documentation_receipt(repo.path(), 0);
+    for field in ["revision", "commit", "run_id", "command", "output_sha256"] {
+        let mut invalid = valid.clone();
+        match field {
+            "revision" => invalid["revision"] = serde_json::json!(999),
+            "commit" => invalid["commit"] = serde_json::json!("foreign"),
+            "run_id" => {
+                invalid["documentation"]["selection"]["run_id"] = serde_json::json!("foreign")
+            }
+            "command" => {
+                invalid["documentation"]["checks"][0]["command"] =
+                    serde_json::json!(["node", "other"])
+            }
+            _ => {
+                invalid["documentation"]["checks"][0]["output_sha256"] = serde_json::json!("wrong")
+            }
+        }
+        fs::write(
+            root.join("orchestrator-receipt.json"),
+            serde_json::to_vec(&invalid).unwrap(),
+        )
+        .unwrap();
+        let before = fs::read(&coordinator).unwrap();
+        let output = run(repo.path(), &prompt, &["--submit-checkpoint-receipt"]);
+        assert!(!output.status.success(), "{field}");
+        let reason = match field {
+            "revision" => "CheckpointMismatch",
+            "commit" | "run_id" => "documentation evidence binding mismatch",
+            _ => "documentation check missing, failed, duplicated, or output hash mismatch",
+        };
+        assert_refused_for(&output, reason);
+        assert_eq!(before, fs::read(&coordinator).unwrap(), "{field}");
+    }
+    fs::write(
+        root.join("orchestrator-receipt.json"),
+        serde_json::to_vec(&valid).unwrap(),
+    )
+    .unwrap();
+    let output = run(repo.path(), &prompt, &["--submit-checkpoint-receipt"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state: CoordinatorState = serde_json::from_slice(&fs::read(&coordinator).unwrap()).unwrap();
+    assert_eq!(state.phase, "audit");
+    fs::write(
+        root.join("orchestrator-receipt.json"),
+        serde_json::to_vec(&valid).unwrap(),
+    )
+    .unwrap();
+    let before = fs::read(&coordinator).unwrap();
+    assert!(!run(repo.path(), &prompt, &["--submit-checkpoint-receipt"])
+        .status
+        .success());
+    assert_eq!(before, fs::read(&coordinator).unwrap());
+}
+
+#[test]
+fn documentation_policy_digest_mismatch_keeps_in_scope_changes_on_full_verification() {
+    let (repo, prompt, task) = documentation_fixture_with_bound_paths(&["docs/", "README.rst"]);
+    let output = documentation_test_entry(repo.path(), &prompt, &task);
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("DOCUMENTATION_ACTION"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!repo
+        .path()
+        .join(".dev/pipeline/documentation/documentation-action.json")
+        .exists());
+}
+
+#[test]
+fn documentation_project_history_mismatch_keeps_in_scope_changes_on_full_verification() {
+    let (repo, prompt, task) = documentation_fixture_with_bound_paths(&["docs/", "README.rst"]);
+    let project = repo.path().join(".dev/project.md");
+    fs::write(
+        &project,
+        fs::read_to_string(&project)
+            .unwrap()
+            .replace("[\"docs/\"]", "[\"docs/\",\"README.rst\"]"),
+    )
+    .unwrap();
+    let output = Command::new("git")
+        .current_dir(repo.path())
+        .args(["update-index", "--assume-unchanged", ".dev/project.md"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let output = Command::new("git")
+        .current_dir(repo.path())
+        .args(["diff", "HEAD", "--", ".dev/project.md"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+
+    let output = documentation_test_entry(repo.path(), &prompt, &task);
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("DOCUMENTATION_ACTION"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!repo
+        .path()
+        .join(".dev/pipeline/documentation/documentation-action.json")
+        .exists());
+}
+
+#[test]
+fn documentation_history_config_and_path_changes_keep_full_verification() {
+    for change in [
+        "transient-reader",
+        "integration-reader",
+        "rename",
+        "executable",
+        "config",
+        "contract",
+    ] {
+        let (repo, prompt, task) = documentation_fixture();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{change}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        match change {
+            "transient-reader" => {
+                fs::write(repo.path().join("reader.rs"), "fn read_guide() {}\n").unwrap();
+                git(&["add", "reader.rs"]);
+                git(&["commit", "-q", "-m", "add reader"]);
+                git(&["rm", "reader.rs"]);
+                git(&["commit", "-q", "-m", "remove reader"]);
+            }
+            "integration-reader" => {
+                git(&["checkout", "main"]);
+                fs::write(repo.path().join("reader.rs"), "fn read_guide() {}\n").unwrap();
+                git(&["add", "reader.rs"]);
+                git(&["commit", "-q", "-m", "add integration reader"]);
+                git(&["checkout", "documentation"]);
+            }
+            "rename" => {
+                git(&["mv", "docs/guide.rst", "reader.rs"]);
+                git(&["commit", "-q", "-m", "rename outside docs"]);
+            }
+            "executable" => {
+                git(&["update-index", "--chmod=+x", "docs/guide.rst"]);
+                git(&["commit", "-q", "-m", "change executable mode"]);
+            }
+            "config" => {
+                let project = repo.path().join(".dev/project.md");
+                fs::write(
+                    &project,
+                    fs::read_to_string(&project)
+                        .unwrap()
+                        .replace("docs/", "other/"),
+                )
+                .unwrap();
+                git(&["add", ".dev/project.md"]);
+                git(&["commit", "-q", "-m", "change policy"]);
+            }
+            _ => {
+                fs::write(
+                    &prompt,
+                    fs::read_to_string(&prompt)
+                        .unwrap()
+                        .replace("Update the guide.", "Change the acceptance contract."),
+                )
+                .unwrap();
+            }
+        }
+        let output = documentation_test_entry(repo.path(), &prompt, &task);
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("DOCUMENTATION_ACTION"),
+            "{change}"
+        );
+        assert!(
+            !repo
+                .path()
+                .join(".dev/pipeline/documentation/documentation-action.json")
+                .exists(),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn documentation_converge_rechecks_consumed_evidence_after_state_recording() {
+    let (repo, prompt, task) = documentation_fixture();
+    let root = repo.path().join(".dev/pipeline/documentation");
+    assert!(documentation_test_entry(repo.path(), &prompt, &task)
+        .status
+        .success());
+    let valid = documentation_receipt(repo.path(), 0);
+    fs::write(
+        root.join("orchestrator-receipt.json"),
+        serde_json::to_vec(&valid).unwrap(),
+    )
+    .unwrap();
+    assert!(documentation_test_entry(repo.path(), &prompt, &task)
+        .status
+        .success());
+    let head = valid["commit"].as_str().unwrap();
+    let checked = fs::read_to_string(&prompt)
+        .unwrap()
+        .replace(
+            &format!("- [ ] {task} — Update the guide"),
+            &format!("- [x] {task} — Update the guide *({head})*"),
+        )
+        .replace(&format!("Current Task: {task}"), "Current Task: —");
+    fs::write(&prompt, &checked).unwrap();
+    fs::write(prompt.with_file_name("documentation.md"), &checked).unwrap();
+    for phase in ["implement", "audit"] {
+        fs::write(root.join(&task).join(format!("20261114-000000-000000-{task}-{phase}.log")), format!("GAL-DISPATCH-LOG v1\nevidence_contract: v1\nexecutor: codex\ntask_id: {task}\nphase: {phase}\ntimestamp_start: 2026-11-14T00:00:00Z\nterminal_state: completed\n---STDOUT---\n")).unwrap();
+    }
+    let converge = || {
+        Command::new(test_gal_exe())
+            .current_dir(repo.path())
+            .args([
+                "pipeline-converge-check",
+                prompt.to_str().unwrap(),
+                "--task",
+                &task,
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = converge();
+    let receipt = fs::read_to_string(
+        root.join(&task)
+            .join(format!("{task}-converge-check.receipt.md")),
+    )
+    .unwrap();
+    assert!(output.status.success(), "{receipt}");
+    assert!(receipt.contains("documentation-verified"), "{receipt}");
+    let pointer = root.join(&task).join("documentation-accepted.json");
+    let original = fs::read(&pointer).unwrap();
+    fs::write(
+        &pointer,
+        b"{\"run_id\":\"foreign\",\"event_id\":\"foreign\"}",
+    )
+    .unwrap();
+    assert!(!converge().status.success());
+    assert_converge_row(&root.join(&task), &task, "foreign documentation run");
+    fs::write(&pointer, original).unwrap();
+    fs::write(
+        repo.path().join("docs/guide.rst"),
+        "Changed after verification\n",
+    )
+    .unwrap();
+    assert!(!converge().status.success());
+    assert_converge_row(
+        &root.join(&task),
+        &task,
+        "documentation evidence is stale or scope is no longer eligible",
+    );
 }
 
 #[test]
@@ -242,6 +709,7 @@ fn design_stop_restart_cannot_resume_or_create_a_dispatch_attempt() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_refused_for(&output, "resume entry latch did not pass");
 }
 
 #[test]
@@ -382,7 +850,9 @@ fn safe_rebind_barriers_and_worktree_bindings_preserve_prior_evidence() {
         "rebind-generation={old_revision}->{}; old-generation-bytes=unchanged",
         state.revision
     );
-    println!("source-worktrees=2; paused-downstream=unchanged; executable/coordinator/checkpoint/receipt/shared-sentinel=byte-identical");
+    println!(
+        "source-worktrees=2; paused-downstream=unchanged; executable/coordinator/checkpoint/receipt/shared-sentinel=byte-identical"
+    );
 }
 
 #[test]
@@ -481,6 +951,47 @@ fn init_git_repo(path: &Path) {
     }
 }
 
+fn write_empty_cargo_package(path: &Path) {
+    fs::write(
+        path.join("Cargo.toml"),
+        "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(path.join("src")).unwrap();
+    fs::write(path.join("src/lib.rs"), "").unwrap();
+    let lock = Command::new("cargo")
+        .current_dir(path)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(lock.status.success(), "{lock:?}");
+}
+
+fn commit_owned_package_change(path: &Path) -> String {
+    fs::write(
+        path.join("src/lib.rs"),
+        format!("#[test]\n{} fixture_case() {{}}\n", "fn"),
+    )
+    .unwrap();
+    for args in [
+        vec!["add", "."],
+        vec!["commit", "-q", "-m", "package change"],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let output = Command::new("git")
+        .current_dir(path)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
 #[test]
 fn checkpoint_receipt_submission_and_resume_through_entry_latch() {
     let repo = TempDir::new().unwrap();
@@ -507,6 +1018,7 @@ fn checkpoint_receipt_submission_and_resume_through_entry_latch() {
         ## Tasks\n\n\
         - [ ] {task_id} — Task goal description.\n  \
           - Targets: `crates/pipeline/src/task_spec.rs`\n  \
+          - **Files**: `crates/pipeline/src/task_spec.rs`\n  \
           - Change: Implement checkpoint receipt submission.\n  \
           - Acceptance: Verifies all checkpoints.\n\n\
         ## Test Plan\n\n\
@@ -591,6 +1103,7 @@ fn checkpoint_receipt_submission_and_resume_through_entry_latch() {
     fs::write(&receipt_path, b"not json at all {[[[").unwrap();
     let out = run(repo.path(), &prompt, &["--submit-checkpoint-receipt"]);
     assert_ne!(out.status.code(), Some(0));
+    assert_refused_for(&out, "checkpoint receipt missing or invalid");
     assert_eq!(
         get_authority_hashes(),
         base_hashes,
@@ -614,6 +1127,7 @@ fn checkpoint_receipt_submission_and_resume_through_entry_latch() {
     .unwrap();
     let out = run(repo.path(), &prompt, &["--submit-checkpoint-receipt"]);
     assert_ne!(out.status.code(), Some(0));
+    assert_refused_for(&out, "CheckpointMismatch");
     assert_eq!(
         get_authority_hashes(),
         base_hashes,
@@ -637,6 +1151,10 @@ fn checkpoint_receipt_submission_and_resume_through_entry_latch() {
     .unwrap();
     let out = run(repo.path(), &prompt, &["--submit-checkpoint-receipt"]);
     assert_ne!(out.status.code(), Some(0));
+    assert_refused_for(
+        &out,
+        "checkpoint receipt task-quality or commit binding mismatch",
+    );
     assert_eq!(
         get_authority_hashes(),
         base_hashes,
@@ -663,6 +1181,7 @@ fn checkpoint_receipt_submission_and_resume_through_entry_latch() {
     .unwrap();
     let out = run(repo.path(), &prompt, &["--submit-checkpoint-receipt"]);
     assert_ne!(out.status.code(), Some(0));
+    assert_refused_for(&out, "task-quality receipt validation failed");
     assert_eq!(
         get_authority_hashes(),
         base_hashes,
@@ -769,6 +1288,7 @@ fn checkpoint_receipt_submission_and_resume_through_entry_latch() {
     .unwrap();
     let out = run(repo.path(), &prompt, &["--submit-checkpoint-receipt"]);
     assert_ne!(out.status.code(), Some(0));
+    assert_refused_for(&out, "ReceiptReplay");
     assert_eq!(
         get_authority_hashes(),
         hashes_after_consumption,
@@ -1026,6 +1546,7 @@ fn open_fix_fixture_with_map(
             ## Tasks\n\n\
             - [ ] {task_id} — Task goal description.\n  \
               - Targets: `crates/pipeline/src/task_spec.rs`\n  \
+              - **Files**: `crates/pipeline/src/task_spec.rs`\n  \
               - Change: Repair the failing test.\n  \
               - Acceptance: Verifies the fix segment.\n\n\
             ## Test Plan\n\n\
@@ -1179,6 +1700,7 @@ fn guarded_fix_phase_refuses_at_ceiling_and_records_failed_dispatch() {
         phase: "fix".into(),
     };
     write_state(&state);
+    let logs_before_failure = count_logs();
     let out = run_with_env(
         repo.path(),
         &prompt,
@@ -1192,21 +1714,28 @@ fn guarded_fix_phase_refuses_at_ceiling_and_records_failed_dispatch() {
     );
     let failed = read_state();
     assert_eq!(
-        failed.retry.attempt, 1,
-        "failed fix dispatch increments retry"
+        failed.retry.attempt, 0,
+        "an executor failure consumes no retry attempt"
     );
-    assert_eq!(
+    assert_ne!(
         failed.retry.last_failure.as_deref(),
         Some("fix-dispatch-failed")
     );
     assert!(failed.active_attempt.is_none());
     assert_eq!(
         failed.next_action,
-        NextAction::RetryTask {
-            task_id: task_id.clone(),
-            phase: "fix".into(),
-            attempt: 1,
+        NextAction::Blocked {
+            reason: "executor-failure:fix".into(),
         }
+    );
+    assert_eq!(
+        count_logs(),
+        logs_before_failure + 3,
+        "one dispatch and two redispatches"
+    );
+    assert_eq!(
+        resend_records(&task_log_dir.join("executor-redispatch/fix/attempt-1")).len(),
+        2
     );
     assert!(
         failed.last_verified_evidence.as_ref().is_some_and(|e| e
@@ -1340,6 +1869,51 @@ fn guarded_fix_phase_boundary_failure_raises_widening_bound_to_head() {
         "last_verified_evidence must record boundary:fail: {:?}",
         widening_state.last_verified_evidence
     );
+    assert_boundary_refused(&root, "crates/pipeline/src/outside_target.txt");
+}
+
+fn assert_refused_for(output: &std::process::Output, reason: &str) {
+    assert!(!output.status.success(), "expected refusal {reason:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(reason),
+        "expected refusal {reason:?}: {stderr}"
+    );
+}
+
+/// The boundary check ran, judged the change, and refused exactly this path. A
+/// check that could not read an allowlist reports not-run and fails here.
+fn assert_boundary_refused(root: &Path, outside: &str) {
+    let receipts: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.contains("boundary") && name.ends_with(".receipt.md")
+        })
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect();
+    assert!(
+        receipts.iter().any(
+            |text| text.lines().any(|line| line.starts_with("| boundary-")
+                && line.contains("| fail |")
+                && line.contains("out-of-allowlist")
+                && line.contains(outside))
+        ),
+        "no boundary receipt refuses {outside}: {receipts:?}"
+    );
+}
+
+/// The converge receipt carries a failed row with this reason.
+fn assert_converge_row(task_dir: &Path, task: &str, reason: &str) {
+    let receipt =
+        fs::read_to_string(task_dir.join(format!("{task}-converge-check.receipt.md"))).unwrap();
+    assert!(
+        receipt
+            .lines()
+            .any(|line| line.contains("| fail |") && line.contains(reason)),
+        "{reason:?}: {receipt}"
+    );
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -1380,6 +1954,7 @@ fn reconcile_active_attempt_by_exact_process_identity_transitions() {
         ## Tasks\n\n\
         - [ ] {task_id} — Task goal description.\n  \
           - Targets: `crates/cli/src/commands/pipeline_driver.rs`\n  \
+          - **Files**: `crates/cli/src/commands/pipeline_driver.rs`\n  \
           - Change: Implement attempt reconciliation.\n  \
           - Acceptance: Deterministic transitions.\n\n\
         ## Test Plan\n\n\
@@ -1512,24 +2087,50 @@ fn reconcile_active_attempt_by_exact_process_identity_transitions() {
     )
     .unwrap();
 
+    // The owner of the recorded pid is gone and no terminal log exists. On
+    // Windows the held custody proves that the executor stopped, so Entry
+    // backfills the attempt. Elsewhere it records it and keeps the refusal.
     let files_before_unknown = walkdir(&root);
     let out = run(repo.path(), &prompt, &[]);
-    assert_ne!(
-        out.status.code(),
-        Some(0),
-        "unknown-owner path must fail closed without kill or reclaim"
-    );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("attempt-owner-unknown"),
-        "stderr must contain attempt-owner-unknown: {stderr}"
+    let backfill = resend_records(
+        &root
+            .join(&task_id)
+            .join("executor-redispatch/implement/attempt-1"),
     );
-
-    let files_after_unknown = walkdir(&root);
-    assert_eq!(
-        files_before_unknown, files_after_unknown,
-        "cursor, attempt, progress and coordinator files must be unchanged on unknown-owner path"
-    );
+    assert_eq!(backfill.len(), 1, "stderr: {stderr}");
+    assert_eq!(backfill[0].1["terminal_state"], "owner-dead");
+    if cfg!(target_os = "windows") {
+        assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("action=backfilled"));
+        let closed: CoordinatorState =
+            serde_json::from_slice(&fs::read(&coordinator_path).unwrap()).unwrap();
+        assert!(closed.active_attempt.is_none());
+    } else {
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "unknown-owner path must fail closed without kill or reclaim"
+        );
+        assert!(
+            stderr.contains("attempt-owner-unknown"),
+            "stderr must contain attempt-owner-unknown: {stderr}"
+        );
+        // `walkdir` reports file names only, so the redispatch record files are
+        // removed by listing their directory.
+        let mut files_after_unknown = walkdir(&root);
+        for redispatched in walkdir(&root.join(&task_id).join("executor-redispatch")) {
+            let position = files_after_unknown
+                .iter()
+                .position(|file| *file == redispatched)
+                .unwrap();
+            files_after_unknown.remove(position);
+        }
+        assert_eq!(
+            files_before_unknown, files_after_unknown,
+            "cursor, attempt, progress and coordinator files must be unchanged on unknown-owner path"
+        );
+    }
 
     let attempt_logs_unknown: Vec<_> = fs::read_dir(&root)
         .unwrap()
@@ -1702,6 +2303,46 @@ fn fixture_task_id(input: &str) -> String {
         .to_string()
 }
 fn main() {
+    // Script mode: MOCK_SCRIPT names a file whose lines give the action of each
+    // call. The call count lives in mock-calls.count next to the script, and the
+    // last line repeats once the script runs out.
+    let mut scripted_receipt: Option<String> = None;
+    let mut fail_after_receipt = false;
+    if let Ok(script) = std::env::var("MOCK_SCRIPT") {
+        let script = std::path::PathBuf::from(script);
+        let dir = script.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+        let counter = dir.join("mock-calls.count");
+        let calls = std::fs::read_to_string(&counter)
+            .ok()
+            .and_then(|text| text.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            + 1;
+        let _ = std::fs::write(&counter, calls.to_string());
+        let lines: Vec<String> = std::fs::read_to_string(&script)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let action = lines
+            .get(calls - 1)
+            .or(lines.last())
+            .cloned()
+            .unwrap_or_else(|| "pass".to_owned());
+        if action == "exit" {
+            std::process::exit(1);
+        }
+        fail_after_receipt = action.starts_with("fail-after:");
+        let file = action
+            .strip_prefix("receipt:")
+            .or_else(|| action.strip_prefix("fail-after:"));
+        if let Some(file) = file {
+            scripted_receipt = std::fs::read(dir.join(file))
+                .ok()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
     if std::env::var("MOCK_EXIT_FAILURE").is_ok() {
         std::process::exit(1);
     }
@@ -1720,7 +2361,12 @@ fn main() {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 review_phase |= path.contains("-test.receipt.md") || path.contains("-audit.receipt.md");
-                let mut content = if path.contains("-test.receipt.md") {
+                let scripted = scripted_receipt.clone().filter(|_| {
+                    path.contains("-test.receipt.md") || path.contains("-audit.receipt.md")
+                });
+                let mut content = if let Some(c) = scripted {
+                    c
+                } else if path.contains("-test.receipt.md") {
                     if let Ok(c) = std::env::var("MOCK_TEST_RECEIPT") {
                         c
                     } else {
@@ -1770,12 +2416,17 @@ fn main() {
         let _ = std::fs::write(&touch_path, b"unauthorized change");
     }
     // TEST and AUDIT must leave the assigned workdir unchanged.
-    if !review_phase {
+    if std::env::var("MOCK_UNRELATED_CHANGE").is_ok() {
+        let _ = std::fs::write("mock-unrelated.txt", b"unrelated change\n");
+    } else if !review_phase {
         let _ = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open("crates/pipeline/src/task_spec.rs")
             .and_then(|mut f| std::io::Write::write_all(&mut f, b"// implement writeback\n"));
+    }
+    if fail_after_receipt {
+        std::process::exit(1);
     }
     println!("{{\"conversation_id\":\"176f1141-b606-47aa-a47b-76f2a6147623\",\"status\":\"SUCCESS\"}}");
 }
@@ -1917,6 +2568,7 @@ fn guarded_implement_segment_drives_in_process_dispatch_and_boundary_check() {
         ## Tasks\n\n\
         - [ ] {task_id} — Task goal description.\n  \
           - Targets: `crates/pipeline/src/task_spec.rs`\n  \
+          - **Files**: `crates/pipeline/src/task_spec.rs`\n  \
           - Change: Implement guarded implement segment.\n  \
           - Acceptance: Verifies all transitions.\n\n\
         ## Test Plan\n\n\
@@ -2190,6 +2842,10 @@ fn guarded_implement_segment_drives_in_process_dispatch_and_boundary_check() {
         "last_verified_evidence must record boundary:fail: {:?}",
         failed_state.last_verified_evidence
     );
+    assert_boundary_refused(
+        coordinator_path.parent().unwrap(),
+        "crates/pipeline/src/outside_target.txt",
+    );
 
     // Verify driver never widened Targets itself
     let prompt_after = fs::read_to_string(&prompt).unwrap();
@@ -2204,8 +2860,9 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
     let task_id = task(1);
     let repo = TempDir::new().unwrap();
     init_git_repo(repo.path());
+    write_empty_cargo_package(repo.path());
 
-    fs::write(repo.path().join(".gitignore"), ".dev/pipeline/\n").unwrap();
+    fs::write(repo.path().join(".gitignore"), ".dev/pipeline/\ntarget/\n").unwrap();
 
     let conv_dir = repo.path().join("plugins/gal-core/conventions");
     fs::create_dir_all(&conv_dir).unwrap();
@@ -2265,7 +2922,8 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
         .output()
         .unwrap();
     assert!(head_out.status.success());
-    let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let base = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let head = commit_owned_package_change(repo.path());
 
     let prompt_dir = repo.path().join(".dev/plans");
     fs::create_dir_all(&prompt_dir).unwrap();
@@ -2278,10 +2936,12 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
         ## Tasks\n\n\
         - [ ] {task_id} — Task goal description.\n  \
           - Targets: `crates/pipeline/src/task_spec.rs`\n  \
+          - **Files**: `crates/pipeline/src/task_spec.rs`\n  \
           - Change: Implement test and audit segments.\n  \
           - Acceptance: Verifies all transitions.\n\n\
         ## Status\n\n\
         Workflow: IMPLEMENT\n\
+        Task Base Commit: {base}\n\
         Task Final Commit: {head}\n\n\
         ## Test Results\n\n\
         ## Review Results\n\n\
@@ -2487,7 +3147,9 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
     let test_pass_receipt =
         format!("### [{task_id}] 2026-09-29\n\nVerdict: PASS\nEvidence: test passed\n");
     let test_pass_str = std::ffi::OsStr::new(&test_pass_receipt);
-    let audit_block_receipt = format!("### [{task_id}] 2026-09-29\n\nVerdict: REJECT\n<!-- AUDIT_REVIEW: FINDINGS-OPEN -->\nEvidence: blocking audit finding\n");
+    let audit_block_receipt = format!(
+        "### [{task_id}] 2026-09-29\n\nVerdict: REJECT\n<!-- AUDIT_REVIEW: FINDINGS-OPEN -->\nEvidence: blocking audit finding\n"
+    );
     let audit_block_str = std::ffi::OsStr::new(&audit_block_receipt);
     let mut audit_block_envs = base_envs.to_vec();
     audit_block_envs.push(("MOCK_TEST_RECEIPT", test_pass_str));
@@ -2544,7 +3206,9 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
         "blocking audit returns implement fix action"
     );
 
-    let audit_prot_receipt = format!("### [{task_id}] 2026-09-29\n\nVerdict: REJECT\n<!-- AUDIT_REVIEW: FINDINGS-OPEN -->\nEvidence: Protected Path finding in plugins/gal-core/conventions/\n");
+    let audit_prot_receipt = format!(
+        "### [{task_id}] 2026-09-29\n\nVerdict: REJECT\n<!-- AUDIT_REVIEW: FINDINGS-OPEN -->\nEvidence: Protected Path finding in plugins/gal-core/conventions/\n"
+    );
     let audit_prot_str = std::ffi::OsStr::new(&audit_prot_receipt);
     let mut audit_prot_envs = base_envs.to_vec();
     audit_prot_envs.push(("MOCK_TEST_RECEIPT", test_pass_str));
@@ -2667,7 +3331,9 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
         serde_json::to_vec_pretty(&state).unwrap(),
     )
     .unwrap();
-    let old_receipt = format!("### [{task_id}] 2026-09-29\nVerdict: FAIL\nEvidence: old receipt\nPipeline Evidence: {{\"schema_version\":\"unparseable\"}}\n");
+    let old_receipt = format!(
+        "### [{task_id}] 2026-09-29\nVerdict: FAIL\nEvidence: old receipt\nPipeline Evidence: {{\"schema_version\":\"unparseable\"}}\n"
+    );
     let mut old_envs = base_envs.to_vec();
     old_envs.push(("MOCK_TEST_RECEIPT", std::ffi::OsStr::new(&old_receipt)));
     let old_output = run_with_env(
@@ -2727,7 +3393,9 @@ fn empty_criterion_binding_preserves_test_and_audit_spec_digests() {
     };
     let task = task(1);
     let probe = task.replacen('T', "TP", 1);
-    let prompt=format!("## Tasks\n\n- [ ] {task} verify behavior\n  - **Files**: `product.txt`\n\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {probe} | integration | Behavior | {task} |\n");
+    let prompt = format!(
+        "## Tasks\n\n- [ ] {task} verify behavior\n  - **Files**: `product.txt`\n\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {probe} | integration | Behavior | {task} |\n"
+    );
     for (phase, expected) in [
         (
             "test",
@@ -2830,6 +3498,7 @@ fn guarded_task_convergence_and_goal_backward_pause() {
         ## Tasks\n\n\
         - [ ] {task_id} — Task goal description.\n  \
           - Targets: `crates/pipeline/src/task_spec.rs`\n  \
+          - **Files**: `crates/pipeline/src/task_spec.rs`\n  \
           - Change: Implement convergence.\n  \
           - Acceptance: Verifies all transitions.\n\n\
         ## Status\n\n\
@@ -2837,6 +3506,8 @@ fn guarded_task_convergence_and_goal_backward_pause() {
         Current Task: {task_id}\n\
         Task Final Commit: —\n\n\
         ## Test Results\n\n\
+        ### [{task_id}]\n\n\
+        Verdict: PASS\n\n\
         ## Review Results\n\n\
         ## Test Plan\n\n\
         | ID | Type | Description | Covers |\n\
@@ -2845,6 +3516,7 @@ fn guarded_task_convergence_and_goal_backward_pause() {
     );
     let prompt_content = add_verification_contract(prompt_content, &task_id);
     fs::write(&prompt, &prompt_content).unwrap();
+    common::evidence_fixture_package(repo.path());
 
     assert!(Command::new("git")
         .current_dir(repo.path())
@@ -2872,6 +3544,9 @@ fn guarded_task_convergence_and_goal_backward_pause() {
         &format!("Task Final Commit: {head}"),
     );
     fs::write(&prompt, &prompt_content).unwrap();
+    let engine_task_dir = repo.path().join(".dev/pipeline/continuity").join(&task_id);
+    continuity_fixture_engine_record(&engine_task_dir, &prompt);
+    let prompt_content = fs::read_to_string(&prompt).unwrap();
 
     assert!(Command::new("git")
         .current_dir(repo.path())
@@ -2985,6 +3660,12 @@ fn guarded_task_convergence_and_goal_backward_pause() {
         converge_content.contains("overall: fail"),
         "converge_check receipt must show fail: {converge_content}"
     );
+    for row in [
+        "| three-surface-checkbox | fail |",
+        "| cursor-cleared | fail |",
+    ] {
+        assert!(converge_content.contains(row), "{row}: {converge_content}");
+    }
     assert!(
         !boundary_receipt.exists(),
         "boundary_check must not run when converge_check fails (gate order stop on first failure)"
@@ -3105,6 +3786,11 @@ fn guarded_task_convergence_and_goal_backward_pause() {
     assert!(
         boundary_fail_content.contains("overall: fail"),
         "boundary_check must fail due to outside file: {boundary_fail_content}"
+    );
+    assert!(
+        boundary_fail_content.contains("out-of-allowlist (state-recording)")
+            && boundary_fail_content.contains("crates/pipeline/src/outside.txt"),
+        "{boundary_fail_content}"
     );
 
     let surfaces_after_gate2_fail = get_surface_hashes();
@@ -3234,15 +3920,35 @@ impl HostDriverFixture {
     }
 
     fn open_phase(phase: &str) -> Self {
+        Self::open_phase_with_receipt(phase, None)
+    }
+
+    /// Open a host attempt for `phase` and write `receipt` as the host result. A TEST or
+    /// AUDIT phase without an explicit receipt gets a passing result with valid evidence.
+    fn open_phase_with_receipt(phase: &str, receipt: Option<String>) -> Self {
         let repo = TempDir::new().unwrap();
         let root = fs::canonicalize(repo.path()).unwrap();
         let prompt = root.join(".dev/plans/host-driver.prompt.md");
         fs::create_dir_all(prompt.parent().unwrap()).unwrap();
+        // The TEST entry of the open runs this command, so the judged result has
+        // engine evidence. The audit case records its evidence with the helper.
+        let acceptance = if phase == "test" {
+            "  - **Acceptance**: `cargo test -p evidence-fixture --lib tests::fixture_ok -- --exact`\n"
+        } else {
+            ""
+        };
         fs::write(&prompt, format!(
-            "# Host driver\n\n## Tasks\n\n- [ ] {} — Update implementation.\n  - Files: implementation.txt.\n\n## Test Results\n\n## Review Results\n",
+            "# Host driver\n\n## Tasks\n\n- [ ] {} — Update implementation.\n  - **Files**: `implementation.txt`\n{acceptance}\n## Test Results\n\n## Review Results\n",
             task(1))).unwrap();
         fs::write(root.join("implementation.txt"), "before\n").unwrap();
-        fs::write(root.join(".gitignore"), ".dev/pipeline/\nhome/\ncustom/\n").unwrap();
+        fs::write(
+            root.join(".gitignore"),
+            ".dev/pipeline/\nhome/\ncustom/\ntarget/\n",
+        )
+        .unwrap();
+        if matches!(phase, "test" | "audit") {
+            write_empty_cargo_package(&root);
+        }
         for args in [
             vec!["init", "-q"],
             vec!["config", "user.name", "test"],
@@ -3259,24 +3965,55 @@ impl HostDriverFixture {
                 .status
                 .success());
         }
-        if phase == "test" {
-            let head = Command::new("git")
+        if matches!(phase, "test" | "audit") {
+            // The task-level engine run needs the evidence fixture package.
+            common::evidence_fixture_package(&root);
+            assert!(Command::new("git")
+                .current_dir(&root)
+                .args(["commit", "-q", "-m", "evidence fixture"])
+                .status()
+                .unwrap()
+                .success());
+        }
+        if matches!(phase, "test" | "audit") {
+            let base = Command::new("git")
                 .current_dir(&root)
                 .args(["rev-parse", "HEAD"])
                 .output()
                 .unwrap();
+            // The owned change stays inside the evidence fixture package, so
+            // the engine can classify it.
+            let owned = root.join("crates/evidence-fixture/src/lib.rs");
+            let mut source = fs::read_to_string(&owned).unwrap();
+            source.push_str(
+                "// package change
+",
+            );
+            fs::write(&owned, source).unwrap();
+            assert!(Command::new("git")
+                .current_dir(&root)
+                .args(["commit", "-q", "-a", "-m", "package change"])
+                .status()
+                .unwrap()
+                .success());
+            let head = git_head(&root);
             let text = fs::read_to_string(&prompt).unwrap();
             fs::write(
                 &prompt,
                 format!(
-                    "{text}\n## Status\nTask Final Commit: {}\n",
-                    String::from_utf8_lossy(&head.stdout).trim()
+                    "{text}\n## Status\nTask Base Commit: {}\nTask Final Commit: {head}\n",
+                    String::from_utf8_lossy(&base.stdout).trim(),
                 ),
             )
             .unwrap();
         }
         let scope = root.join(".dev/pipeline/host-driver");
         fs::create_dir_all(&scope).unwrap();
+        if phase == "audit" {
+            // The engine record rewrites the task contract, so it runs before
+            // the coordinator binds the prompt digest.
+            continuity_fixture_engine_record(&scope.join(task(1)), &prompt);
+        }
         fs::write(scope.join("preflight.receipt.md"),
             "# pipeline-preflight receipt\nrun_id: run-host\nhost: codex\ndispatch_mode: host-subagent\n").unwrap();
         let mut state = CoordinatorState::new_legacy(
@@ -3293,11 +4030,15 @@ impl HostDriverFixture {
         state.bind_process(999999, None).unwrap();
         let coordinator = scope.join("coordinator.json");
         fs::write(&coordinator, serde_json::to_vec(&state).unwrap()).unwrap();
-        if phase == "test" {
+        if matches!(phase, "test" | "audit") {
             let task_scope = scope.join(task(1));
             fs::create_dir_all(&task_scope).unwrap();
             fs::write(task_scope.join("accepted-implement.log.md"), format!(
                 "GAL-DISPATCH-LOG v1\ntimestamp_start: 2026-01-01T00:00:00.000Z\nphase: implement\ntask_id: {}\nterminal_state: completed\nexecutor: host-subagent\ntier: standard\n", task(1))).unwrap();
+            if phase == "audit" {
+                fs::write(task_scope.join("accepted-test.log.md"), format!(
+                    "GAL-DISPATCH-LOG v1\ntimestamp_start: 2026-01-01T00:00:01.000Z\nphase: test\ntask_id: {}\nterminal_state: completed\nexecutor: host-subagent\ntier: standard\n", task(1))).unwrap();
+            }
         }
         let output = Command::new(test_gal_exe())
             .current_dir(&root)
@@ -3369,14 +4110,15 @@ impl HostDriverFixture {
         )
         .unwrap();
         fs::create_dir_all(manifest.receipt_path.as_ref().unwrap().parent().unwrap()).unwrap();
-        fs::write(
-            manifest.receipt_path.as_ref().unwrap(),
-            format!(
+        let receipt = receipt.unwrap_or_else(|| match phase {
+            "test" => host_phase_receipt("test", "verdict: pass", "pass"),
+            "audit" => host_phase_receipt("audit", "<!-- AUDIT_REVIEW: CLEAR -->", "pass"),
+            _ => format!(
                 "### [{}] 2026-10-15\nverdict: pass\nevidence: Host work delivered.\n",
                 task(1)
             ),
-        )
-        .unwrap();
+        });
+        fs::write(manifest.receipt_path.as_ref().unwrap(), receipt).unwrap();
         if phase == "implement" {
             fs::write(root.join("implementation.txt"), "after\n").unwrap();
         }
@@ -3414,6 +4156,21 @@ impl HostDriverFixture {
     }
 }
 
+/// A host TEST or AUDIT result whose `Pipeline Evidence` line passes the structured check.
+fn host_phase_receipt(phase: &str, judgment: &str, security_gate: &str) -> String {
+    let producer = if phase == "audit" {
+        "AUDITOR"
+    } else {
+        "TESTER"
+    };
+    format!(
+        "### [{task}] 2026-10-15\n{judgment}\nevidence: Host work delivered.\nPipeline Evidence: {{\"schema_version\":1,\"task_id\":\"{task}\",\"repair_round\":0,\"attempt_id\":\"driver-attempt\",\"implement_fix_attempt_id\":null,\"prompt_sha256\":\"{}\",\"head_sha\":\"{}\",\"producer\":\"{producer}\",\"executor_terminal_state\":\"completed\",\"security_gate\":\"{security_gate}\",\"requires_out_of_allowlist_fix\":false,\"gates\":[{{\"gate_id\":\"host-gate\",\"premise_id\":\"host-premise\",\"premise_text\":\"host premise\",\"outcome\":\"{security_gate}\",\"findings\":[]}}]}}\n",
+        "a".repeat(64),
+        "b".repeat(40),
+        task = task(1),
+    )
+}
+
 #[test]
 fn driver_host_subagent_cli_round_trip_uses_manifest_paths_and_rejects_replay() {
     let f = HostDriverFixture::open();
@@ -3441,7 +4198,7 @@ fn driver_host_subagent_cli_round_trip_uses_manifest_paths_and_rejects_replay() 
         "after\n"
     );
     let before = fs::read(&f.coordinator).unwrap();
-    assert!(!f.resume().status.success());
+    assert_refused_for(&f.resume(), "ReceiptReplay");
     assert_eq!(before, fs::read(&f.coordinator).unwrap());
 }
 
@@ -3463,11 +4220,16 @@ fn driver_host_subagent_rejects_wrong_custody_before_placement() {
     ] {
         let mut action = f.action.clone();
         action["binding"][key] = serde_json::json!("wrong");
-        assert!(!f.resume_action(&action).status.success(), "{key}");
+        let reason = if key == "checkpoint_id" {
+            "CheckpointMismatch"
+        } else {
+            "ReceiptBindingMismatch"
+        };
+        assert_refused_for(&f.resume_action(&action), reason);
     }
     let mut action = f.action.clone();
     action["binding"]["expected_revision"] = serde_json::json!(0);
-    assert!(!f.resume_action(&action).status.success());
+    assert_refused_for(&f.resume_action(&action), "CheckpointMismatch");
     action["binding"]["extra"] = serde_json::json!(true);
     assert_eq!(f.resume_action(&action).status.code(), Some(64));
     assert_eq!(before, fs::read(&f.coordinator).unwrap());
@@ -3526,10 +4288,10 @@ fn driver_host_subagent_wrong_terminal_digest_cannot_advance() {
         "0".repeat(64),
     )
     .unwrap();
-    assert!(!f.resume().status.success());
+    assert_refused_for(&f.resume(), "host terminal binding or digest mismatch");
     assert_eq!(checkpoint, fs::read(&f.coordinator).unwrap());
     fs::remove_file(f.manifest.log_path.with_extension("terminal.sha256")).unwrap();
-    assert!(!f.resume().status.success());
+    assert_refused_for(&f.resume(), "host terminal digest unavailable");
     assert_eq!(checkpoint, fs::read(&f.coordinator).unwrap());
     fs::write(
         f.manifest.log_path.with_extension("terminal.sha256"),
@@ -3539,7 +4301,7 @@ fn driver_host_subagent_wrong_terminal_digest_cannot_advance() {
     let mut attached: CoordinatorState = serde_json::from_slice(&checkpoint).unwrap();
     attached.host_subagent.as_mut().unwrap().terminal_digest = Some("f".repeat(64));
     fs::write(&f.coordinator, serde_json::to_vec(&attached).unwrap()).unwrap();
-    assert!(!f.resume().status.success());
+    assert_refused_for(&f.resume(), "attached host terminal digest mismatch");
     fs::write(&f.coordinator, &checkpoint).unwrap();
     let ordinary = run(f.repo.path(), &f.prompt, &[]);
     assert!(ordinary.status.success());
@@ -3599,12 +4361,98 @@ fn driver_host_subagent_test_receipt_writeback_and_retained_lease_recovery() {
     assert!(!manifest_path.with_extension("close-claim").exists());
 }
 
+fn host_verdict_resume_ok(f: &HostDriverFixture) -> std::process::Output {
+    let output = f.resume();
+    assert!(
+        output.status.success(),
+        "resume status {:?}: {}\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[test]
+fn host_verdict_pass_advances_to_audit() {
+    let f = HostDriverFixture::open_phase("test");
+    host_verdict_resume_ok(&f);
+    let state = f.state();
+    assert!(
+        state
+            .last_verified_evidence
+            .as_deref()
+            .is_some_and(|evidence| evidence.starts_with("test-verdict:pass")),
+        "{:?}",
+        state.last_verified_evidence
+    );
+    assert!(
+        matches!(&state.next_action, NextAction::ResumeTask { phase, .. } if phase == "audit"),
+        "{:?}",
+        state.next_action
+    );
+}
+
+#[test]
+fn host_verdict_fail_drops_host_terminal_evidence() {
+    let f = HostDriverFixture::open_phase_with_receipt(
+        "test",
+        Some(host_phase_receipt("test", "Verdict: FAIL", "pass")),
+    );
+    let before = f.state().retry.attempt;
+    let output = host_verdict_resume_ok(&f);
+    assert!(!String::from_utf8_lossy(&output.stdout).trim().is_empty());
+    let state = f.state();
+    assert!(
+        !state
+            .last_verified_evidence
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("host-terminal:"),
+        "{:?}",
+        state.last_verified_evidence
+    );
+    assert_eq!(state.retry.attempt, before + 1);
+    assert!(fs::read_to_string(&f.prompt)
+        .unwrap()
+        .contains(&format!("Retry Handoff — {} / TEST", task(1))));
+}
+
+#[test]
+fn host_verdict_audit_security_failure_does_not_advance() {
+    let f = HostDriverFixture::open_phase_with_receipt(
+        "audit",
+        Some(host_phase_receipt(
+            "audit",
+            "<!-- AUDIT_REVIEW: CLEAR -->",
+            "fail",
+        )),
+    );
+    host_verdict_resume_ok(&f);
+    assert_eq!(
+        f.state().next_action,
+        NextAction::Blocked {
+            reason: "security-or-protected-path-finding".into()
+        }
+    );
+}
+
+#[test]
+fn host_verdict_second_resume_is_refused() {
+    let f = HostDriverFixture::open_phase("test");
+    host_verdict_resume_ok(&f);
+    let judged = fs::read(&f.coordinator).unwrap();
+    assert_refused_for(&f.resume(), "ReceiptReplay");
+    assert_eq!(judged, fs::read(&f.coordinator).unwrap());
+}
+
 #[test]
 fn guarded_retry_handoff_opens_on_failed_test_and_resolves_on_pass() {
     let task_id = task(1);
     let repo = TempDir::new().unwrap();
     init_git_repo(repo.path());
-    fs::write(repo.path().join(".gitignore"), ".dev/pipeline/\n").unwrap();
+    write_empty_cargo_package(repo.path());
+    fs::write(repo.path().join(".gitignore"), ".dev/pipeline/\ntarget/\n").unwrap();
 
     let conv_dir = repo.path().join("plugins/gal-core/conventions");
     fs::create_dir_all(&conv_dir).unwrap();
@@ -3651,7 +4499,8 @@ fn guarded_retry_handoff_opens_on_failed_test_and_resolves_on_pass() {
         .args(["rev-parse", "HEAD"])
         .output()
         .unwrap();
-    let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let base = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let head = commit_owned_package_change(repo.path());
 
     // No `### Handoff Notes` yet, so the first failure must create the section.
     let prompt_dir = repo.path().join(".dev/plans");
@@ -3665,10 +4514,12 @@ fn guarded_retry_handoff_opens_on_failed_test_and_resolves_on_pass() {
         ## Tasks\n\n\
         - [ ] {task_id} — Task goal description.\n  \
           - Targets: `crates/pipeline/src/task_spec.rs`\n  \
+          - **Files**: `crates/pipeline/src/task_spec.rs`\n  \
           - Change: Implement retry handoff.\n  \
           - Acceptance: Verifies handoff transitions.\n\n\
         ## Status\n\n\
         Workflow: IMPLEMENT\n\
+        Task Base Commit: {base}\n\
         Task Final Commit: {head}\n\n\
         ## Test Results\n\n\
         ## Review Results\n\n\
@@ -3735,8 +4586,12 @@ fn guarded_retry_handoff_opens_on_failed_test_and_resolves_on_pass() {
         format!("### [{task_id}] 2026-09-29\n\nVerdict: FAIL\nEvidence: test assertion failed\n");
     let pass_receipt =
         format!("### [{task_id}] 2026-09-29\n\nVerdict: PASS\nEvidence: test passed\n");
-    let approve_receipt = format!("### [{task_id}] 2026-09-29\n\nVerdict: APPROVE\n<!-- AUDIT_REVIEW: CLEAR -->\nEvidence: audit passed\n");
-    let protected_receipt = format!("### [{task_id}] 2026-09-29\n\nVerdict: REJECT\n<!-- AUDIT_REVIEW: FINDINGS-OPEN -->\nEvidence: Protected Path finding in plugins/gal-core/conventions/\n");
+    let approve_receipt = format!(
+        "### [{task_id}] 2026-09-29\n\nVerdict: APPROVE\n<!-- AUDIT_REVIEW: CLEAR -->\nEvidence: audit passed\n"
+    );
+    let protected_receipt = format!(
+        "### [{task_id}] 2026-09-29\n\nVerdict: REJECT\n<!-- AUDIT_REVIEW: FINDINGS-OPEN -->\nEvidence: Protected Path finding in plugins/gal-core/conventions/\n"
+    );
 
     let envs_with = |test: &str, audit: &str| -> Vec<(&str, std::ffi::OsString)> {
         base_envs
@@ -3791,6 +4646,10 @@ fn guarded_retry_handoff_opens_on_failed_test_and_resolves_on_pass() {
             attempt: 1,
         },
         "failing test returns implement fix action"
+    );
+    assert!(
+        failed_state.active_attempt.is_none(),
+        "the normal closed path retires the driver envelope"
     );
 
     state.phase = "test".into();
@@ -3961,6 +4820,7 @@ fn boundary_widening_receipt_recheck_failure_blocks_and_consumes() {
             reason: "boundary-widening-recheck-failed".into()
         }
     );
+    assert_boundary_refused(&root, "crates/pipeline/src/outside_target.txt");
     assert!(state
         .checkpoint
         .as_ref()
@@ -4093,6 +4953,7 @@ fn boundary_widening_unbound_or_stale_receipt_fails_and_stays_unconsumed() {
 
     let out = run(repo.path(), &prompt, &["--submit-checkpoint-receipt"]);
     assert_ne!(out.status.code(), Some(0));
+    assert_refused_for(&out, "boundary-widening checkpoint commit binding mismatch");
     let state_after: CoordinatorState =
         serde_json::from_slice(&fs::read(&coordinator_path).unwrap()).unwrap();
     assert!(state_after
@@ -4123,6 +4984,10 @@ fn boundary_widening_unbound_or_stale_receipt_fails_and_stays_unconsumed() {
 
     let out2 = run(repo2.path(), &prompt2, &["--submit-checkpoint-receipt"]);
     assert_ne!(out2.status.code(), Some(0));
+    assert_refused_for(
+        &out2,
+        "boundary-widening checkpoint commit binding mismatch",
+    );
     let state_after2: CoordinatorState =
         serde_json::from_slice(&fs::read(&coordinator_path2).unwrap()).unwrap();
     assert!(state_after2
@@ -4130,4 +4995,2084 @@ fn boundary_widening_unbound_or_stale_receipt_fails_and_stays_unconsumed() {
         .as_ref()
         .is_some_and(|c| c.consumed_receipt_id.is_none()));
     assert!(receipt_path2.exists(), "stale receipt must stay on disk");
+}
+
+struct FixRecoveryRun {
+    repo: TempDir,
+    prompt: PathBuf,
+    root: PathBuf,
+    coordinator_path: PathBuf,
+    task_id: String,
+    home: TempDir,
+    path_value: std::ffi::OsString,
+    /// The mock variable that makes a failing run fail.
+    failure_variable: &'static str,
+}
+
+impl FixRecoveryRun {
+    fn new() -> Self {
+        Self::build(false)
+    }
+
+    /// Make a failing run end in a failure that is not redispatched: the mock
+    /// completes but leaves every allowlisted file unchanged.
+    fn without_redispatch(mut self) -> Self {
+        self.failure_variable = "MOCK_UNRELATED_CHANGE";
+        self
+    }
+
+    fn new_host() -> Self {
+        Self::build(true)
+    }
+
+    fn build(host: bool) -> Self {
+        let task_id = task(1);
+        let (repo, prompt, coordinator_path) = open_fix_fixture_with_map(&task_id, true);
+        let root = repo.path().join(".dev/pipeline/continuity");
+        let home = TempDir::new().unwrap();
+        let cfg_dir = home.path().join(".gal/config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("config.json"),
+            r#"{"executorRouting":{"executors":{"agy":"gemini-2.5-pro"},"pipeline":{"CODER":{"executor":"agy"}}}}"#,
+        )
+        .unwrap();
+        let mut paths = vec![ensure_fixture_executor().to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let run = Self {
+            repo,
+            prompt,
+            root,
+            coordinator_path,
+            task_id,
+            home,
+            path_value: std::env::join_paths(paths).unwrap(),
+            failure_variable: "MOCK_EXIT_FAILURE",
+        };
+        let mut state = run.state();
+        state.activate_codex_stop_v1("token".into()).unwrap();
+        state.accounting_run = Some(pipeline::usage::binding::RunIdentity {
+            version: 1,
+            run_id: "run-fix-recovery".into(),
+            canonical_worktree: "worktree".into(),
+            plan_scope: "continuity".into(),
+            host_session: None,
+            host_window: None,
+        });
+        fs::write(
+            run.root.join("preflight.receipt.md"),
+            format!(
+                "host: {}\ndispatch_mode: {}\nrun_id: run-fix-recovery\nexecution_binding_sha256: {}\noverall: pass\n",
+                if host { "codex" } else { "none" },
+                if host { "host-subagent" } else { "routed" },
+                state.execution_binding.as_ref().unwrap().digest().unwrap()
+            ),
+        )
+        .unwrap();
+        run.write_state(&state);
+        run
+    }
+
+    fn state(&self) -> CoordinatorState {
+        serde_json::from_slice(&fs::read(&self.coordinator_path).unwrap()).unwrap()
+    }
+
+    fn write_state(&self, state: &CoordinatorState) {
+        fs::write(
+            &self.coordinator_path,
+            serde_json::to_vec_pretty(state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn run(&self, args: &[&str], failing: bool) -> std::process::Output {
+        let home = self.home.path().as_os_str();
+        let mut envs: Vec<(&str, &std::ffi::OsStr)> = vec![
+            ("USERPROFILE", home),
+            ("HOME", home),
+            ("PATH", &self.path_value),
+            ("GEMINI_API_KEY", std::ffi::OsStr::new("mock-gemini-key")),
+        ];
+        if failing {
+            envs.push((self.failure_variable, std::ffi::OsStr::new("1")));
+        }
+        run_with_env(self.repo.path(), &self.prompt, args, &envs)
+    }
+
+    fn resume_fix(&self, failing: bool) -> std::process::Output {
+        self.run(
+            &["--resume", "--task", &self.task_id, "--phase", "fix"],
+            failing,
+        )
+    }
+
+    fn logs(&self) -> usize {
+        fs::read_dir(self.root.join(&self.task_id))
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".log"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// The only operation key directory of the task.
+    fn operation(&self) -> PathBuf {
+        let operations = self.root.join(&self.task_id).join("operations");
+        let mut found: Vec<_> = fs::read_dir(operations)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(found.len(), 1, "one operation key: {found:?}");
+        found.remove(0)
+    }
+
+    fn attempts(&self) -> Vec<PathBuf> {
+        let mut found: Vec<_> = fs::read_dir(self.operation())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().is_some_and(|n| n != "lineages"))
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn json(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn snapshot(directory: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Put the coordinator back to the open envelope the predecessor claim names.
+    fn reopen_envelope(
+        &self,
+        before: &CoordinatorState,
+        claim: &serde_json::Value,
+    ) -> CoordinatorState {
+        let mut state = before.clone();
+        state.active_attempt =
+            Some(serde_json::from_value(claim["driver_attempt"].clone()).unwrap());
+        state.revision = claim["coordinator_revision"].as_u64().unwrap();
+        state.next_action = NextAction::ResumeTask {
+            task_id: self.task_id.clone(),
+            phase: "fix".into(),
+        };
+        self.write_state(&state);
+        state
+    }
+
+    /// Rewrite the result and terminal records of a completed predecessor as the
+    /// original runtime writes them for a fix that never reached the provider.
+    fn rewrite_as_not_started(&self, attempt: &Path) {
+        let mut result = Self::json(&attempt.join("result.json"));
+        result["outcome"] = serde_json::json!({"kind":"not_started","stage":"pre_provider","error":"the fix stopped before the provider boundary","provider_not_launched":true});
+        let result_bytes = serde_json::to_vec(&result).unwrap();
+        fs::write(attempt.join("result.json"), &result_bytes).unwrap();
+        let mut terminal = Self::json(&attempt.join("terminal.json"));
+        terminal["result_sha256"] = hash(&result_bytes).into();
+        terminal["driver_closure"]["provider_not_launched"] = true.into();
+        fs::write(
+            attempt.join("terminal.json"),
+            serde_json::to_vec(&terminal).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn evidence(&self, attempt: &Path, revision: u64) -> String {
+        let key = self
+            .operation()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let id = attempt.file_name().unwrap().to_string_lossy().into_owned();
+        let runtime = format!(
+            ".dev/pipeline/continuity/{}/operations/{key}/{id}",
+            self.task_id
+        );
+        let refs: Vec<_> = ["claim", "result", "terminal"]
+            .iter()
+            .filter(|kind| attempt.join(format!("{kind}.json")).exists())
+            .map(|kind| {
+                let bytes = fs::read(attempt.join(format!("{kind}.json"))).unwrap();
+                serde_json::json!({"kind":kind,"path":format!("{runtime}/{kind}.json"),"sha256":hash(&bytes)})
+            })
+            .collect();
+        let value = serde_json::json!({"schema_version":1,"record_kind":"investigation_v1","predecessor_attempt_id":id,"expected_revision":revision,"operation_key":key,"binding_digest":key,"reason":"the fix did not reach the provider","refs":refs});
+        let relative = format!(
+            ".dev/pipeline/continuity/{}/recovery/{id}.json",
+            self.task_id
+        );
+        let path = self.repo.path().join(&relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, value.to_string()).unwrap();
+        relative
+    }
+
+    fn recover(&self, attempt: &Path, evidence: &str) -> std::process::Output {
+        let id = attempt.file_name().unwrap().to_string_lossy().into_owned();
+        self.run(
+            &[
+                "--phase",
+                "implement",
+                "--fix",
+                "--recover-attempt",
+                &id,
+                "--recovery-evidence",
+                evidence,
+            ],
+            false,
+        )
+    }
+}
+
+fn stderr_text(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn guarded_fix_recovery_consumes_one_successor_only_for_a_never_started_fix() {
+    let run = FixRecoveryRun::new().without_redispatch();
+    let before = run.state();
+
+    // A fix that reached the provider keeps today's refusal on a normal retry.
+    let out = run.resume_fix(true);
+    assert_ne!(out.status.code(), Some(0));
+    let attempts = run.attempts();
+    assert_eq!(attempts.len(), 1);
+    let predecessor = attempts[0].clone();
+    let claim = FixRecoveryRun::json(&predecessor.join("claim.json"));
+    assert_eq!(claim["binding"]["authority"]["kind"], "fix");
+    assert!(claim["predecessor_attempt_id"].is_null());
+    let result = FixRecoveryRun::json(&predecessor.join("result.json"));
+    assert_eq!(result["outcome"]["kind"], "unknown");
+    let terminal = FixRecoveryRun::json(&predecessor.join("terminal.json"));
+    assert_eq!(terminal["driver_closure"]["provider_not_launched"], false);
+    let logs = run.logs();
+    let out = run.resume_fix(false);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        stderr_text(&out).contains("fix-mode replay refused"),
+        "stderr: {}",
+        stderr_text(&out)
+    );
+    assert_eq!(
+        run.attempts().len(),
+        1,
+        "a refused replay writes no operation records"
+    );
+    assert_eq!(run.logs(), logs, "a refused replay starts no provider");
+
+    // A fix that crossed the provider boundary is never replayed here.
+    let open = run.reopen_envelope(&before, &claim);
+    let evidence = run.evidence(&predecessor, open.revision);
+    let old_bytes = FixRecoveryRun::snapshot(&predecessor);
+    let out = run.recover(&predecessor, &evidence);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        stderr_text(&out).contains("recovery terminal outcome is not trusted"),
+        "stderr: {}",
+        stderr_text(&out)
+    );
+    assert_eq!(FixRecoveryRun::snapshot(&predecessor), old_bytes);
+    assert_eq!(run.state(), open);
+    assert_eq!(run.logs(), logs);
+
+    // A bare death leaves no result or terminal, and the refusal names the missing fact.
+    fs::remove_file(predecessor.join("terminal.json")).unwrap();
+    fs::remove_file(predecessor.join("result.json")).unwrap();
+    let bare = run.evidence(&predecessor, open.revision);
+    let out = run.recover(&predecessor, &bare);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        stderr_text(&out).contains("recovery result.json unavailable"),
+        "stderr: {}",
+        stderr_text(&out)
+    );
+    assert_eq!(run.state(), open);
+    assert_eq!(run.attempts().len(), 1);
+    for (name, bytes) in &old_bytes {
+        fs::write(predecessor.join(name), bytes).unwrap();
+    }
+
+    // Runtime records of a fix that never launched allow one explicit successor.
+    run.rewrite_as_not_started(&predecessor);
+    let evidence = run.evidence(&predecessor, open.revision);
+    let predecessor_bytes = FixRecoveryRun::snapshot(&predecessor);
+    let out = run.recover(&predecessor, &evidence);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}\nstdout: {}",
+        stderr_text(&out),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(FixRecoveryRun::snapshot(&predecessor), predecessor_bytes);
+    assert_eq!(
+        run.logs(),
+        logs + 1,
+        "the successor starts the provider once"
+    );
+    let attempts = run.attempts();
+    assert_eq!(attempts.len(), 2);
+    let successor = attempts.iter().find(|p| **p != predecessor).unwrap();
+    let successor_claim = FixRecoveryRun::json(&successor.join("claim.json"));
+    let predecessor_id = predecessor
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        successor_claim["original_lineage_id"],
+        predecessor_id.as_str()
+    );
+    assert_eq!(
+        successor_claim["predecessor_attempt_id"],
+        predecessor_id.as_str()
+    );
+    assert_eq!(successor_claim["operation_key"], claim["operation_key"]);
+    assert!(run
+        .operation()
+        .join("lineages")
+        .join(&predecessor_id)
+        .join("successor.json")
+        .is_file());
+    assert!(run.state().active_attempt.is_none());
+
+    // A second recovery of the same predecessor is refused.
+    let reopened = run.reopen_envelope(&before, &claim);
+    let after = FixRecoveryRun::snapshot(&predecessor);
+    let second = run.evidence(&predecessor, reopened.revision);
+    let out = run.recover(&predecessor, &second);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        stderr_text(&out).contains("recovery successor already exists"),
+        "stderr: {}",
+        stderr_text(&out)
+    );
+    assert_eq!(FixRecoveryRun::snapshot(&predecessor), after);
+    assert_eq!(run.attempts().len(), 2);
+    assert_eq!(run.state(), reopened);
+}
+
+#[test]
+fn guarded_fix_recovery_refuses_baseline_binding_ceiling_and_manual_stop() {
+    let run = FixRecoveryRun::new().without_redispatch();
+    let before = run.state();
+    assert_ne!(run.resume_fix(true).status.code(), Some(0));
+    let predecessor = run.attempts().remove(0);
+    let claim = FixRecoveryRun::json(&predecessor.join("claim.json"));
+    run.rewrite_as_not_started(&predecessor);
+    let open = run.reopen_envelope(&before, &claim);
+    let evidence = run.evidence(&predecessor, open.revision);
+    let logs = run.logs();
+    let old_bytes = FixRecoveryRun::snapshot(&predecessor);
+    let target = run.repo.path().join("crates/pipeline/src/task_spec.rs");
+    let committed = fs::read(&target).unwrap();
+    let prompt_bytes = fs::read(&run.prompt).unwrap();
+    let check_refused = |expected: &str| {
+        let out = run.recover(&predecessor, &evidence);
+        assert_ne!(out.status.code(), Some(0));
+        assert!(
+            stderr_text(&out).contains(expected),
+            "expected {expected}: {}",
+            stderr_text(&out)
+        );
+        assert_eq!(run.attempts().len(), 1, "no successor attempt");
+        assert!(!run.operation().join("lineages").exists());
+        assert_eq!(FixRecoveryRun::snapshot(&predecessor), old_bytes);
+        assert_eq!(run.logs(), logs, "no provider start");
+    };
+
+    // The same HEAD with different allowlisted file bytes is another baseline.
+    fs::write(&target, b"// edited without a commit\n").unwrap();
+    let before_refusal = run.state();
+    check_refused("recovery fix baseline differs from the predecessor operation");
+    assert_eq!(run.state(), before_refusal);
+    fs::write(&target, &committed).unwrap();
+
+    // A changed prompt is not the predecessor binding.
+    fs::write(
+        &run.prompt,
+        [prompt_bytes.as_slice(), b"\nextra\n"].concat(),
+    )
+    .unwrap();
+    check_refused("recovery fix authority differs from the predecessor operation");
+    fs::write(&run.prompt, &prompt_bytes).unwrap();
+    assert_eq!(run.state(), open);
+
+    // The retry ceiling and a manual stop still refuse every successor.
+    let mut ceiling = open.clone();
+    ceiling.retry.attempt = 3;
+    ceiling.retry.max_attempts = 3;
+    run.write_state(&ceiling);
+    check_refused("recovery transition refused");
+    assert_eq!(run.state(), ceiling);
+    let mut stopped = open.clone();
+    stopped.next_action = NextAction::Blocked {
+        reason: "manual-stop".into(),
+    };
+    run.write_state(&stopped);
+    check_refused("recovery transition refused");
+    assert_eq!(run.state(), stopped);
+
+    // Without a stop the successor is consumed exactly once.
+    run.write_state(&open);
+    let out = run.recover(&predecessor, &evidence);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_text(&out));
+    assert_eq!(run.attempts().len(), 2);
+}
+
+#[test]
+fn guarded_fix_host_open_never_proves_non_launch() {
+    let run = FixRecoveryRun::new_host();
+    // The guarded host open of a fix stops at the OPEN boundary and keeps its refusal.
+    let out = run.resume_fix(false);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        stderr_text(&out).contains("guarded host open custody mismatch"),
+        "stderr: {}",
+        stderr_text(&out)
+    );
+    let attempts = run.attempts();
+    assert_eq!(attempts.len(), 1);
+    let predecessor = attempts[0].clone();
+    let result = FixRecoveryRun::json(&predecessor.join("result.json"));
+    assert_eq!(result["outcome"]["kind"], "unknown");
+    let terminal = FixRecoveryRun::json(&predecessor.join("terminal.json"));
+    assert_eq!(terminal["driver_closure"]["provider_not_launched"], false);
+
+    // The envelope stays open, and the OPEN boundary never proves non-launch.
+    let open = run.state();
+    assert!(open.active_attempt.is_some());
+    let evidence = run.evidence(&predecessor, open.revision);
+    let old_bytes = FixRecoveryRun::snapshot(&predecessor);
+    let logs = run.logs();
+    let out = run.recover(&predecessor, &evidence);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        stderr_text(&out).contains("recovery terminal outcome is not trusted"),
+        "stderr: {}",
+        stderr_text(&out)
+    );
+    assert_eq!(run.state(), open);
+    assert_eq!(run.attempts().len(), 1);
+    assert_eq!(FixRecoveryRun::snapshot(&predecessor), old_bytes);
+    assert_eq!(run.logs(), logs);
+}
+
+#[test]
+fn legacy_host_close_with_fix_does_not_consume_the_fingerprint() {
+    let run = FixRecoveryRun::new();
+    let fingerprint = run
+        .root
+        .join(&run.task_id)
+        .join(format!("{}-implement.sha256", run.task_id));
+    assert!(!fingerprint.exists());
+    let output = Command::new(test_gal_exe())
+        .current_dir(run.repo.path())
+        .args([
+            "pipeline",
+            run.prompt.to_str().unwrap(),
+            "--phase",
+            "implement",
+            "--task",
+            &run.task_id,
+            "--fix",
+            "--close",
+            "missing-attempt",
+            "--session",
+            "codex:session-close",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(0), "a wrong custody is refused");
+    assert_refused_for(&output, "preflight receipt does not pin a host");
+    assert!(
+        !fingerprint.exists(),
+        "a close does not consume the fingerprint"
+    );
+    assert!(
+        !run.root.join(&run.task_id).join("operations").exists(),
+        "a close creates no operation lineage"
+    );
+}
+
+fn continuity_fixture_engine_record(task_dir: &Path, prompt: &Path) {
+    common::evidence_fixture_engine_pointer(task_dir, prompt);
+}
+
+/// One routed TEST or AUDIT run of the format resend cases. The mock executor
+/// runs in script mode, and the fixture test unit appends one line to the
+/// launch log each time the engine starts it.
+struct ResendRun {
+    repo: TempDir,
+    _home: TempDir,
+    script: TempDir,
+    prompt: PathBuf,
+    coordinator: PathBuf,
+    task: String,
+    envs: Vec<(String, std::ffi::OsString)>,
+}
+
+impl ResendRun {
+    fn new() -> Self {
+        let task_id = task(1);
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        write_empty_cargo_package(repo.path());
+        fs::write(repo.path().join(".gitignore"), ".dev/pipeline/\ntarget/\n").unwrap();
+        let conv_dir = repo.path().join("plugins/gal-core/conventions");
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::write(
+            conv_dir.join("task-quality.md"),
+            "# Task Quality\n\nCanonical questions for checking whether a task is sufficiently specified\n",
+        )
+        .unwrap();
+        let agents_dir = repo.path().join("plugins/gal-core/agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        for name in ["golem-implementer", "golem-tester", "golem-auditor"] {
+            fs::write(
+                agents_dir.join(format!("{name}.agent.md")),
+                format!("---\nname: {name}\n---\n"),
+            )
+            .unwrap();
+        }
+        let target_dir = repo.path().join("crates/pipeline/src");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("task_spec.rs"), b"// original content\n").unwrap();
+        let state_md = repo.path().join(".dev/state.md");
+        fs::create_dir_all(state_md.parent().unwrap()).unwrap();
+        fs::write(
+            &state_md,
+            "# State\n\n| continuity | .dev/plans/continuity.prompt.md |\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        // The fixture case appends one line per launch to the file that the
+        // RESEND_LAUNCH_LOG variable names, and fails when RESEND_FAIL_UNIT is set.
+        fs::write(
+            repo.path().join("src/lib.rs"),
+            format!(
+                "#[test]\n{} fixture_case() {{\n    if let Ok(path) = std::env::var(\"RESEND_LAUNCH_LOG\") {{\n        use std::io::Write as _;\n        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();\n        writeln!(file, \"launch\").unwrap();\n    }}\n    assert!(std::env::var_os(\"RESEND_FAIL_UNIT\").is_none(), \"fixture unit failure\");\n}}\n",
+                "fn"
+            ),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "package change"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let prompt_dir = repo.path().join(".dev/plans");
+        fs::create_dir_all(&prompt_dir).unwrap();
+        let prompt = prompt_dir.join("continuity.prompt.md");
+        let probe_id = task_id.replacen('T', "TP", 1);
+        let prompt_content = format!(
+            "# Plan Prompt: Continuity\n\n\
+            ## Files to Create or Modify\n\n\
+            - `crates/pipeline/src/task_spec.rs`\n\n\
+            ## Tasks\n\n\
+            - [ ] {task_id} — Task goal description.\n  \
+              - Targets: `crates/pipeline/src/task_spec.rs`\n  \
+              - **Files**: `crates/pipeline/src/task_spec.rs`\n  \
+              - Change: Implement test and audit segments.\n  \
+              - Acceptance: Verifies all transitions.\n\n\
+            ## Status\n\n\
+            Workflow: IMPLEMENT\n\
+            Task Base Commit: {base}\n\
+            Task Final Commit: {head}\n\n\
+            ## Test Results\n\n\
+            ## Review Results\n\n\
+            ## Test Plan\n\n\
+            | ID | Type | Description | Covers |\n\
+            | --- | --- | --- | --- |\n\
+            | {probe_id} | integration | Continuity probe | {task_id} |\n"
+        );
+        fs::write(&prompt, add_verification_contract(prompt_content, &task_id)).unwrap();
+        let home = TempDir::new().unwrap();
+        let cfg_dir = home.path().join(".gal/config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("config.json"),
+            r#"{"executorRouting":{"executors":{"agy":"gemini-2.5-pro"},"pipeline":{"TESTER":{"executor":"agy"},"AUDITOR":{"executor":"agy"},"CODER":{"executor":"agy"}}}}"#,
+        )
+        .unwrap();
+        let mut paths = vec![ensure_fixture_executor().to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let script = TempDir::new().unwrap();
+        let envs = vec![
+            ("USERPROFILE".into(), home.path().as_os_str().to_owned()),
+            ("HOME".into(), home.path().as_os_str().to_owned()),
+            ("PATH".into(), std::env::join_paths(paths).unwrap()),
+            ("GEMINI_API_KEY".into(), "mock-gemini-key".into()),
+            (
+                "MOCK_SCRIPT".into(),
+                script.path().join("script.txt").into_os_string(),
+            ),
+            (
+                "RESEND_LAUNCH_LOG".into(),
+                script.path().join("launch.log").into_os_string(),
+            ),
+        ];
+        let scope = repo.path().join(".dev/pipeline/continuity");
+        fs::create_dir_all(&scope).unwrap();
+        Self {
+            coordinator: scope.join("coordinator.json"),
+            repo,
+            _home: home,
+            script,
+            prompt,
+            task: task_id,
+            envs,
+        }
+    }
+
+    /// Write the script lines and the receipt files they name.
+    fn script(&self, lines: &[&str], receipts: &[(&str, String)]) {
+        fs::write(self.script.path().join("script.txt"), lines.join("\n")).unwrap();
+        for (name, body) in receipts {
+            fs::write(self.script.path().join(name), body).unwrap();
+        }
+    }
+
+    /// Persist a coordinator that resumes `phase`, with `next_action` replaced
+    /// when one is given.
+    fn persist_resume_state(&self, phase: &str, next_action: Option<NextAction>) {
+        let prompt_hash = hash(&fs::read(&self.prompt).unwrap());
+        let mut state = CoordinatorState::new_legacy("continuity", &prompt_hash, &self.task, phase);
+        state.profile = ContinuationProfile::CodexStopV1;
+        bind_fixture(&mut state, self.coordinator.parent().unwrap());
+        state.revision = 1;
+        state.retry.attempt = 0;
+        state.retry.max_attempts = 3;
+        state.next_action = next_action.unwrap_or(NextAction::ResumeTask {
+            task_id: self.task.clone(),
+            phase: phase.into(),
+        });
+        fs::write(
+            &self.coordinator,
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn resume_phase(&self, phase: &str, extra: &[&str]) -> std::process::Output {
+        self.resume_phase_with(phase, extra, &[])
+    }
+
+    fn resume_phase_with(
+        &self,
+        phase: &str,
+        extra: &[&str],
+        more: &[(&str, &std::ffi::OsStr)],
+    ) -> std::process::Output {
+        let mut args = vec!["--resume", "--task", &self.task, "--phase", phase];
+        args.extend_from_slice(extra);
+        let envs: Vec<(&str, &std::ffi::OsStr)> = self
+            .envs
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_os_str()))
+            .chain(more.iter().copied())
+            .collect();
+        run_with_env(self.repo.path(), &self.prompt, &args, &envs)
+    }
+
+    fn coordinator_state(&self) -> CoordinatorState {
+        serde_json::from_slice(&fs::read(&self.coordinator).unwrap()).unwrap()
+    }
+
+    fn calls(&self) -> Option<usize> {
+        fs::read_to_string(self.script.path().join("mock-calls.count"))
+            .ok()
+            .map(|text| text.trim().parse().unwrap())
+    }
+
+    fn launch_lines(&self) -> usize {
+        fs::read_to_string(self.script.path().join("launch.log"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn task_dir(&self) -> PathBuf {
+        self.coordinator.parent().unwrap().join(&self.task)
+    }
+
+    fn attempt_logs(&self) -> usize {
+        fs::read_dir(self.task_dir())
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".log"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn resend_archive_path(&self, kind: &str, phase: &str) -> PathBuf {
+        self.task_dir().join(kind).join(phase).join("attempt-1")
+    }
+
+    fn resend_prompt_text(&self) -> String {
+        fs::read_to_string(&self.prompt).unwrap()
+    }
+}
+
+/// The records of one archive directory, ordered by `<seq>`.
+fn resend_records(dir: &Path) -> Vec<(usize, serde_json::Value)> {
+    let mut records: Vec<_> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let seq = name.strip_suffix(".record.json")?.parse().ok()?;
+                    let value = serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
+                    Some((seq, value))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    records.sort_by_key(|(seq, _)| *seq);
+    records
+}
+
+fn output_text(output: &std::process::Output) -> String {
+    format!(
+        "status {:?}\nstdout {}\nstderr {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// A test result whose Verdict value is misspelled.
+fn misspelled_verdict(task_id: &str) -> String {
+    format!("### [{task_id}] 2026-09-29\nVerdict: MAYBE\nEvidence: the verdict is misspelled\n")
+}
+
+/// Three format failures in one driver call: two resends, then the stop.
+fn format_resend_three_failures() -> (ResendRun, std::process::Output) {
+    let run = ResendRun::new();
+    run.script(
+        &["receipt:bad.md"],
+        &[("bad.md", misspelled_verdict(&run.task))],
+    );
+    run.persist_resume_state("test", None);
+    let output = run.resume_phase("test", &[]);
+    (run, output)
+}
+
+#[test]
+fn format_resend_twice_then_stops_at_format_repair() {
+    let (run, output) = format_resend_three_failures();
+    let dir = run.resend_archive_path("format-resend", "test");
+    let records = resend_records(&dir);
+    assert_eq!(
+        records.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        [1, 2],
+        "{}",
+        output_text(&output)
+    );
+    assert!(dir.join("1.payload").is_file());
+    assert!(dir.join("2.payload").is_file());
+    assert_eq!(run.calls(), Some(3));
+    assert_eq!(
+        run.coordinator_state().next_action,
+        NextAction::Blocked {
+            reason: "format-repair:test".into()
+        }
+    );
+}
+
+#[test]
+fn format_resend_record_path_and_content() {
+    let (run, output) = format_resend_three_failures();
+    let dir = run.resend_archive_path("format-resend", "test");
+    let records = resend_records(&dir);
+    assert_eq!(records.len(), 2, "{}", output_text(&output));
+    // The attempt log of each record names its dispatch, and the phase evidence
+    // of that dispatch holds the bytes that the executor returned.
+    let store = pipeline::report::EvidenceStore::open(&run.repo.path().join(".git")).unwrap();
+    let mut phases = Vec::new();
+    for entry in fs::read_dir(run.repo.path().join(".git/gal/evidence/v1")).unwrap() {
+        let entry = entry.unwrap();
+        if !entry.file_type().unwrap().is_dir() {
+            continue;
+        }
+        let run_id = entry.file_name().to_string_lossy().into_owned();
+        for listed in store.list_page(&run_id, None, 256).unwrap().entries {
+            let evidence = store.read(&run_id, &listed.record_id).unwrap();
+            if evidence.source_kind == "phase" {
+                phases.push(evidence);
+            }
+        }
+    }
+    let mut attempts = std::collections::BTreeSet::new();
+    for (seq, record) in &records {
+        assert_eq!(record["kind"], "format-resend");
+        assert_eq!(record["task"], run.task.as_str());
+        assert_eq!(record["phase"], "test");
+        let payload = fs::read(dir.join(format!("{seq}.payload"))).unwrap();
+        assert_eq!(record["payload_bytes"], payload.len());
+        // Each resend claims a new coordinator attempt, a SHA-256 digest.
+        let attempt = record["attempt_id"].as_str().unwrap();
+        assert!(
+            attempt.len() == 64 && attempt.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{record}"
+        );
+        assert!(attempts.insert(attempt.to_owned()), "{record}");
+        let log = fs::read_to_string(
+            record["attempt_log"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("//?/"),
+        )
+        .unwrap();
+        let dispatch_attempt = log
+            .lines()
+            .find_map(|line| line.strip_prefix("attempt_id:"))
+            .map(str::trim)
+            .unwrap();
+        let phase = phases
+            .iter()
+            .find(|evidence| evidence.attempt_id.as_deref() == Some(dispatch_attempt))
+            .unwrap_or_else(|| panic!("no phase evidence for {record}"));
+        assert_eq!(
+            phase.content["raw_content"].as_str().map(str::as_bytes),
+            Some(payload.as_slice())
+        );
+    }
+}
+
+#[test]
+fn format_resend_keeps_retry_and_redispatch_counts() {
+    let (run, output) = format_resend_three_failures();
+    let state = run.coordinator_state();
+    assert_eq!(state.retry.attempt, 0, "{}", output_text(&output));
+    assert!(!run.task_dir().join("executor-redispatch").exists());
+    let prompt = run.resend_prompt_text();
+    assert!(!prompt.contains("Retry Handoff"), "{prompt}");
+    // The two resent sections are gone. Only the result that stopped remains.
+    assert_eq!(
+        prompt.matches(&format!("### [{}]", run.task)).count(),
+        1,
+        "{prompt}"
+    );
+}
+
+#[test]
+fn format_resend_starts_no_test_unit() {
+    let run = ResendRun::new();
+    run.script(
+        &["receipt:bad.md", "pass"],
+        &[("bad.md", misspelled_verdict(&run.task))],
+    );
+    run.persist_resume_state("test", None);
+    let output = run.resume_phase("test", &[]);
+    assert_eq!(
+        resend_records(&run.resend_archive_path("format-resend", "test")).len(),
+        1,
+        "{}",
+        output_text(&output)
+    );
+    // The first entry launches the one fixture case. The resend enters TEST
+    // again and reuses that run, so the launch log keeps one line.
+    assert_eq!(run.launch_lines(), 1, "{}", output_text(&output));
+}
+
+#[test]
+fn format_resend_exhausted_rounds_stop_as_gal_defect() {
+    let run = ResendRun::new();
+    // A leading BOM needs one repair round on every call.
+    run.script(
+        &["receipt:bom.md"],
+        &[(
+            "bom.md",
+            format!("\u{feff}{}", misspelled_verdict(&run.task)),
+        )],
+    );
+    run.persist_resume_state(
+        "test",
+        Some(NextAction::Blocked {
+            reason: "format-repair:test".into(),
+        }),
+    );
+    let output = run.resume_phase(
+        "test",
+        &[
+            "--format-repair-context",
+            r#"{"invocation_id":"resend-fixture","round":2}"#,
+        ],
+    );
+    assert_eq!(
+        run.coordinator_state().next_action,
+        NextAction::Blocked {
+            reason: "format-repair-exhausted:test".into()
+        },
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(run.coordinator_state().retry.attempt, 0);
+}
+
+#[test]
+fn format_resend_dispatch_refusal_consumes_an_attempt() {
+    let run = ResendRun::new();
+    run.script(&["pass"], &[]);
+    run.persist_resume_state("test", None);
+    // The failing fixture unit makes the TEST entry refuse before any executor
+    // starts.
+    let output = run.resume_phase_with(
+        "test",
+        &[],
+        &[("RESEND_FAIL_UNIT", std::ffi::OsStr::new("1"))],
+    );
+    assert!(
+        resend_records(&run.resend_archive_path("format-resend", "test")).is_empty(),
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(run.attempt_logs(), 0, "{}", output_text(&output));
+    assert_eq!(run.calls(), None);
+    assert_eq!(
+        run.coordinator_state().retry.attempt,
+        1,
+        "{}",
+        output_text(&output)
+    );
+}
+
+#[test]
+fn format_resend_audit_phase_is_resent() {
+    let run = ResendRun::new();
+    let unmarked = format!(
+        "### [{}] 2026-09-29\nVerdict: APPROVE\nEvidence: the review marker is missing\n",
+        run.task
+    );
+    run.script(
+        &["pass", "receipt:unmarked.md", "pass"],
+        &[("unmarked.md", unmarked)],
+    );
+    run.persist_resume_state("test", None);
+    let output = run.resume_phase("test", &[]);
+    assert_eq!(
+        resend_records(&run.resend_archive_path("format-resend", "audit")).len(),
+        1,
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(run.calls(), Some(3));
+    assert_eq!(run.coordinator_state().retry.attempt, 0);
+}
+
+#[test]
+fn format_resend_audit_security_failure_without_marker_stops() {
+    let run = ResendRun::new();
+    let unmarked = format!(
+        "### [{}] 2026-09-29\nVerdict: REJECT\nEvidence: Protected Path finding in plugins/gal-core/conventions/\n",
+        run.task
+    );
+    run.script(
+        &["pass", "receipt:unmarked.md"],
+        &[("unmarked.md", unmarked)],
+    );
+    run.persist_resume_state("test", None);
+    let output = run.resume_phase("test", &[]);
+    assert_eq!(
+        run.coordinator_state().next_action,
+        NextAction::Blocked {
+            reason: "security-or-protected-path-finding".into()
+        },
+        "{}",
+        output_text(&output)
+    );
+    assert!(!run.task_dir().join("format-resend").exists());
+    // One TEST call and one AUDIT call. The AUDIT result is not resent.
+    assert_eq!(run.calls(), Some(2));
+}
+
+#[test]
+fn format_resend_unknown_verdict_token_is_resent() {
+    let run = ResendRun::new();
+    run.script(
+        &["receipt:bad.md", "pass"],
+        &[("bad.md", misspelled_verdict(&run.task))],
+    );
+    run.persist_resume_state("test", None);
+    let output = run.resume_phase("test", &[]);
+    assert_eq!(
+        resend_records(&run.resend_archive_path("format-resend", "test")).len(),
+        1,
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(
+        run.coordinator_state().retry.attempt,
+        0,
+        "{}",
+        output_text(&output)
+    );
+}
+
+#[test]
+fn format_resend_fail_with_bad_evidence_stays_semantic() {
+    let run = ResendRun::new();
+    let failed = format!(
+        "### [{}] 2026-09-29\nVerdict: FAIL\nEvidence: old receipt\nPipeline Evidence: {{\"schema_version\":\"unparseable\"}}\n",
+        run.task
+    );
+    run.script(&["receipt:failed.md"], &[("failed.md", failed)]);
+    run.persist_resume_state("test", None);
+    let output = run.resume_phase("test", &[]);
+    assert_eq!(
+        run.coordinator_state().retry.attempt,
+        1,
+        "{}",
+        output_text(&output)
+    );
+    assert!(!run.task_dir().join("format-resend").exists());
+}
+
+/// A host TEST result that every check accepts except the prompt writeback,
+/// which rejects the unfenced heading.
+fn host_unrenderable_receipt() -> String {
+    format!(
+        "{}## Stray heading\n",
+        host_phase_receipt("test", "verdict: pass", "pass")
+    )
+}
+
+fn host_resend_archive(f: &HostDriverFixture) -> PathBuf {
+    f.coordinator
+        .parent()
+        .unwrap()
+        .join(task(1))
+        .join("format-resend/test/attempt-1")
+}
+
+#[test]
+fn format_resend_host_placement_rejected_keeps_attempt_open() {
+    let f = HostDriverFixture::open_phase_with_receipt("test", Some(host_unrenderable_receipt()));
+    let before = fs::read(&f.coordinator).unwrap();
+    let output = f.resume();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert_eq!(
+        resend_records(&host_resend_archive(&f)).len(),
+        1,
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(before, fs::read(&f.coordinator).unwrap());
+    let log = fs::read_to_string(&f.manifest.log_path).unwrap();
+    assert!(
+        log.lines().any(|line| line == "terminal_state:  started"),
+        "{log}"
+    );
+    fs::write(
+        f.manifest.receipt_path.as_ref().unwrap(),
+        host_phase_receipt("test", "verdict: pass", "pass"),
+    )
+    .unwrap();
+    let output = f.resume();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(
+        matches!(&f.state().next_action, NextAction::ResumeTask { phase, .. } if phase == "audit"),
+        "{:?}",
+        f.state().next_action
+    );
+}
+
+#[test]
+fn format_resend_host_third_rejection_stops_at_format_repair() {
+    let f = HostDriverFixture::open_phase_with_receipt("test", Some(host_unrenderable_receipt()));
+    for _ in 0..3 {
+        let output = f.resume();
+        assert!(!output.status.success(), "{}", output_text(&output));
+        assert_refused_for(&output, "receipt payload contains an unfenced heading");
+    }
+    assert_eq!(resend_records(&host_resend_archive(&f)).len(), 2);
+    let state = f.state();
+    assert_eq!(
+        state.next_action,
+        NextAction::Blocked {
+            reason: "format-repair:test".into()
+        }
+    );
+    assert!(state.active_attempt.is_some());
+    assert!(state.host_subagent.is_some());
+}
+
+#[test]
+fn format_resend_host_unclassified_rejection_writes_no_record() {
+    let f = HostDriverFixture::open_phase("test");
+    // The host open already refuses a differential contract as a scope gap, so
+    // the close sees no scope gap. A missing host session record is the
+    // reachable unclassified rejection, and it is not a format failure.
+    fs::remove_file(
+        f.repo
+            .path()
+            .join("home/.codex/sessions/rollout-session-driver.jsonl"),
+    )
+    .unwrap();
+    let before = fs::read(&f.coordinator).unwrap();
+    let output = f.resume();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert_refused_for(&output, "host session verification failed");
+    assert!(!host_resend_archive(&f).exists());
+    assert_eq!(before, fs::read(&f.coordinator).unwrap());
+}
+
+#[test]
+fn format_resend_host_judged_format_failure_resumes_same_phase() {
+    let f = HostDriverFixture::open_phase_with_receipt(
+        "test",
+        Some(format!(
+            "### [{}] 2026-10-15\nverdict: pass\nevidence: Host work delivered.\nPipeline Evidence: {{\"schema_version\":\"unparseable\"}}\n",
+            task(1)
+        )),
+    );
+    let output = f.resume();
+    assert_eq!(
+        resend_records(&host_resend_archive(&f)).len(),
+        1,
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(
+        f.state().next_action,
+        NextAction::ResumeTask {
+            task_id: task(1),
+            phase: "test".into()
+        }
+    );
+}
+
+/// Script an executor that exits before it writes any byte, then run TEST.
+fn executor_redispatch_three_failures() -> (ResendRun, std::process::Output) {
+    let run = ResendRun::new();
+    run.script(&["exit"], &[]);
+    run.persist_resume_state("test", None);
+    let output = run.resume_phase("test", &[]);
+    (run, output)
+}
+
+#[test]
+fn executor_redispatch_twice_then_stops() {
+    let (run, output) = executor_redispatch_three_failures();
+    let records = resend_records(&run.resend_archive_path("executor-redispatch", "test"));
+    assert_eq!(
+        records.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        [1, 2],
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(run.calls(), Some(3));
+    assert_eq!(run.coordinator_state().retry.attempt, 0);
+    assert!(!run.task_dir().join("format-resend").exists());
+    assert_eq!(
+        run.coordinator_state().next_action,
+        NextAction::Blocked {
+            reason: "executor-failure:test".into()
+        }
+    );
+}
+
+#[test]
+fn executor_redispatch_no_output_crash_counts_once() {
+    let run = ResendRun::new();
+    run.script(&["exit", "pass"], &[]);
+    run.persist_resume_state("test", None);
+    let output = run.resume_phase("test", &[]);
+    let dir = run.resend_archive_path("executor-redispatch", "test");
+    let records = resend_records(&dir);
+    assert_eq!(records.len(), 1, "{}", output_text(&output));
+    assert_eq!(records[0].1["payload_bytes"], 0);
+    assert!(!dir.join("1.payload").exists());
+}
+
+/// A routed TEST coordinator whose attempt owner is gone.
+fn dead_owner_run(bind: bool) -> ResendRun {
+    let run = ResendRun::new();
+    run.script(&["pass"], &[]);
+    run.persist_resume_state("test", None);
+    let mut state = run.coordinator_state();
+    state.claim_attempt("dead-attempt".into()).unwrap();
+    if bind {
+        state.bind_process(999_999, None).unwrap();
+    }
+    fs::write(&run.coordinator, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    run
+}
+
+fn enter_dead_owner(run: &ResendRun) -> std::process::Output {
+    let envs: Vec<(&str, &std::ffi::OsStr)> = run
+        .envs
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_os_str()))
+        .collect();
+    run_with_env(run.repo.path(), &run.prompt, &[], &envs)
+}
+
+/// A terminal attempt log beside the coordinator.
+fn write_terminal_log(run: &ResendRun, terminal_state: &str) {
+    fs::write(
+        run.coordinator.parent().unwrap().join("dead-attempt.log"),
+        format!("attempt_id:       dead-attempt\nterminal_state:  {terminal_state}\n"),
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn executor_redispatch_entry_backfills_dead_owner_once() {
+    let run = dead_owner_run(true);
+    let before = fs::read(&run.coordinator).unwrap();
+    let output = enter_dead_owner(&run);
+    assert_eq!(output.status.code(), Some(0), "{}", output_text(&output));
+    let dir = run.resend_archive_path("executor-redispatch", "test");
+    let records = resend_records(&dir);
+    assert_eq!(records.len(), 1, "{}", output_text(&output));
+    assert_eq!(records[0].1["terminal_state"], "owner-dead");
+    let state = run.coordinator_state();
+    assert!(state.active_attempt.is_none());
+    assert_eq!(
+        state.last_verified_evidence.as_deref(),
+        Some("executor-redispatch:owner-dead")
+    );
+    assert_eq!(run.calls(), None);
+    fs::write(&run.coordinator, before).unwrap();
+    enter_dead_owner(&run);
+    assert_eq!(resend_records(&dir).len(), 1);
+}
+
+#[test]
+fn executor_redispatch_entry_backfill_with_terminal_log() {
+    let run = dead_owner_run(true);
+    write_terminal_log(&run, "timeout");
+    let output = enter_dead_owner(&run);
+    assert_eq!(output.status.code(), Some(0), "{}", output_text(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("action=backfilled"));
+    let records = resend_records(&run.resend_archive_path("executor-redispatch", "test"));
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].1["terminal_state"], "timeout");
+    assert!(run
+        .coordinator_state()
+        .last_verified_evidence
+        .unwrap()
+        .starts_with("attempt-log:"));
+
+    let completed = dead_owner_run(true);
+    write_terminal_log(&completed, "completed");
+    let output = enter_dead_owner(&completed);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("action=attached"),
+        "{}",
+        output_text(&output)
+    );
+    assert!(
+        resend_records(&completed.resend_archive_path("executor-redispatch", "test")).is_empty()
+    );
+}
+
+#[test]
+fn executor_redispatch_entry_is_refused_while_custody_is_held() {
+    let run = dead_owner_run(true);
+    fs::create_dir(run.coordinator.parent().unwrap().join(".operation-custody")).unwrap();
+    let before = fs::read(&run.coordinator).unwrap();
+    let output = enter_dead_owner(&run);
+    assert_ne!(output.status.code(), Some(0));
+    assert!(
+        stderr_text(&output).contains("operation custody unavailable"),
+        "{}",
+        output_text(&output)
+    );
+    assert!(!run.task_dir().join("executor-redispatch").exists());
+    assert_eq!(before, fs::read(&run.coordinator).unwrap());
+}
+
+#[test]
+fn executor_redispatch_backfill_at_budget_persists_the_stop() {
+    let run = dead_owner_run(true);
+    write_terminal_log(&run, "timeout");
+    let dir = run.resend_archive_path("executor-redispatch", "test");
+    fs::create_dir_all(&dir).unwrap();
+    for seq in 1..=2 {
+        fs::write(
+            dir.join(format!("{seq}.record.json")),
+            format!("{{\"attempt_id\":\"earlier-{seq}\"}}"),
+        )
+        .unwrap();
+    }
+    let before = run.coordinator_state();
+    let output = enter_dead_owner(&run);
+    assert_ne!(output.status.code(), Some(0), "{}", output_text(&output));
+    let state = run.coordinator_state();
+    assert_eq!(
+        state.next_action,
+        NextAction::Blocked {
+            reason: "executor-failure:test".into()
+        },
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(state.task_id, before.task_id);
+    assert_eq!(state.retry.attempt, before.retry.attempt);
+    assert!(state.revision > before.revision);
+}
+
+#[test]
+fn executor_redispatch_unknown_owner_is_never_backfilled() {
+    let run = dead_owner_run(false);
+    let output = enter_dead_owner(&run);
+    assert_ne!(output.status.code(), Some(0));
+    assert!(
+        stderr_text(&output).contains("attempt-owner-unknown"),
+        "{}",
+        output_text(&output)
+    );
+    assert!(!run.task_dir().join("executor-redispatch").exists());
+}
+
+#[test]
+fn executor_redispatch_format_record_blocks_backfill() {
+    let run = dead_owner_run(true);
+    write_terminal_log(&run, "timeout");
+    let dir = run.resend_archive_path("format-resend", "test");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("1.record.json"),
+        "{\"attempt_id\":\"dead-attempt\"}",
+    )
+    .unwrap();
+    let output = enter_dead_owner(&run);
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("attempt=dead-attempt ownership=dead action=attached"),
+        "{}",
+        output_text(&output)
+    );
+    assert!(!run.task_dir().join("executor-redispatch").exists());
+}
+
+#[test]
+fn executor_redispatch_route_unresolvable_stops_at_once() {
+    let run = ResendRun::new();
+    run.script(&["pass"], &[]);
+    fs::write(
+        run._home.path().join(".gal/config/config.json"),
+        r#"{"executorRouting":{"executors":{"agy":"gemini-2.5-pro"},"pipeline":{"CODER":{"executor":"agy"}}}}"#,
+    )
+    .unwrap();
+    run.persist_resume_state("test", None);
+    let output = run.resume_phase("test", &[]);
+    assert_eq!(run.calls(), None, "{}", output_text(&output));
+    assert_eq!(run.attempt_logs(), 0);
+    let state = run.coordinator_state();
+    assert_eq!(
+        state.next_action,
+        NextAction::Blocked {
+            reason: "executor-failure:test".into()
+        },
+        "{}",
+        output_text(&output)
+    );
+    let failure = state.retry.last_failure.unwrap_or_default();
+    assert!(
+        failure.starts_with("route-unresolvable:TESTER:no-routing"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn executor_redispatch_unfinished_result_never_writes_verdict_pass() {
+    let run = ResendRun::new();
+    run.script(
+        &["fail-after:pass.md"],
+        &[(
+            "pass.md",
+            format!(
+                "### [{}] 2026-09-29\nVerdict: PASS\nEvidence: test passed\n",
+                run.task
+            ),
+        )],
+    );
+    run.persist_resume_state("test", None);
+    let output = run.resume_phase("test", &[]);
+    let evidence = run
+        .coordinator_state()
+        .last_verified_evidence
+        .unwrap_or_default();
+    assert!(
+        !evidence.contains("verdict:pass"),
+        "{evidence}\n{}",
+        output_text(&output)
+    );
+    assert_eq!(evidence, "test-dispatch:Error;verdict:fail");
+    assert_eq!(
+        run.coordinator_state().next_action,
+        NextAction::Blocked {
+            reason: "executor-failure:test".into()
+        }
+    );
+}
+
+#[test]
+fn executor_redispatch_workdir_states_keep_the_boundary_route() {
+    let run = ResendRun::new();
+    run.script(&["pass"], &[]);
+    run.persist_resume_state("test", None);
+    let touched = run.repo.path().join("unauthorized.txt");
+    let output = run.resume_phase_with("test", &[], &[("MOCK_TOUCH_FILE", touched.as_os_str())]);
+    assert!(touched.exists(), "{}", output_text(&output));
+    assert!(!run.task_dir().join("executor-redispatch").exists());
+    // The TEST phase runs no boundary check. A changed workdir goes to the
+    // failed-verdict route, not to the executor redispatch.
+    assert!(
+        output_text(&output).contains("state=workdir-changed"),
+        "{}",
+        output_text(&output)
+    );
+    let state: CoordinatorState = serde_json::from_slice(
+        &fs::read(run.task_dir().parent().unwrap().join("coordinator.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        state.retry.last_failure.as_deref(),
+        Some("test-verdict-failed")
+    );
+}
+
+#[test]
+fn executor_redispatch_fix_reuses_authority() {
+    let task_id = task(1);
+    let (repo, prompt, coordinator_path) = open_fix_fixture_with_map(&task_id, true);
+    let home = TempDir::new().unwrap();
+    let cfg_dir = home.path().join(".gal/config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.json"),
+        r#"{"executorRouting":{"executors":{"agy":"gemini-2.5-pro"},"pipeline":{"CODER":{"executor":"agy"}}}}"#,
+    )
+    .unwrap();
+    let script = TempDir::new().unwrap();
+    let script_file = script.path().join("script.txt");
+    fs::write(&script_file, "exit\npass").unwrap();
+    let mut paths = vec![ensure_fixture_executor().to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let new_path = std::env::join_paths(paths).unwrap();
+    let envs: [(&str, &std::ffi::OsStr); 5] = [
+        ("USERPROFILE", home.path().as_os_str()),
+        ("HOME", home.path().as_os_str()),
+        ("PATH", &new_path),
+        ("GEMINI_API_KEY", std::ffi::OsStr::new("mock-gemini-key")),
+        ("MOCK_SCRIPT", script_file.as_os_str()),
+    ];
+    let args = ["--resume", "--task", task_id.as_str(), "--phase", "fix"];
+    let output = run_with_env(repo.path(), &prompt, &args, &envs);
+    assert!(
+        !stderr_text(&output).contains("fix-mode replay refused"),
+        "{}",
+        output_text(&output)
+    );
+    let dir = coordinator_path
+        .parent()
+        .unwrap()
+        .join(&task_id)
+        .join("executor-redispatch/fix/attempt-1");
+    let records = resend_records(&dir);
+    assert_eq!(records.len(), 1, "{}", output_text(&output));
+    assert_eq!(
+        records[0].1["fix_fingerprint"].as_str().map(str::len),
+        Some(64),
+        "{}",
+        records[0].1
+    );
+    assert!(dir.join("1.released").is_file());
+    assert_eq!(
+        fs::read_to_string(script.path().join("mock-calls.count")).unwrap(),
+        "2"
+    );
+}
+
+/// A fix fixture whose first dispatch passes, so its authority is recorded.
+struct SpentFix {
+    repo: TempDir,
+    prompt: PathBuf,
+    coordinator: PathBuf,
+    home: TempDir,
+    path_value: std::ffi::OsString,
+    task: String,
+}
+
+impl SpentFix {
+    fn run_once() -> Self {
+        let task_id = task(1);
+        let (repo, prompt, coordinator) = open_fix_fixture_with_map(&task_id, true);
+        let home = TempDir::new().unwrap();
+        let cfg_dir = home.path().join(".gal/config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("config.json"),
+            r#"{"executorRouting":{"executors":{"agy":"gemini-2.5-pro"},"pipeline":{"CODER":{"executor":"agy"}}}}"#,
+        )
+        .unwrap();
+        let mut paths = vec![ensure_fixture_executor().to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let fix = Self {
+            repo,
+            prompt,
+            coordinator,
+            home,
+            path_value: std::env::join_paths(paths).unwrap(),
+            task: task_id,
+        };
+        let output = fix.run_spent_fix(&["--resume", "--task", &fix.task, "--phase", "fix"]);
+        assert_eq!(output.status.code(), Some(0), "{}", output_text(&output));
+        fix
+    }
+
+    fn run_spent_fix(&self, args: &[&str]) -> std::process::Output {
+        let envs: [(&str, &std::ffi::OsStr); 4] = [
+            ("USERPROFILE", self.home.path().as_os_str()),
+            ("HOME", self.home.path().as_os_str()),
+            ("PATH", &self.path_value),
+            ("GEMINI_API_KEY", std::ffi::OsStr::new("mock-gemini-key")),
+        ];
+        run_with_env(self.repo.path(), &self.prompt, args, &envs)
+    }
+
+    fn spent_fix_state(&self) -> CoordinatorState {
+        serde_json::from_slice(&fs::read(&self.coordinator).unwrap()).unwrap()
+    }
+
+    fn resume_again(&self) -> std::process::Output {
+        let mut state = self.spent_fix_state();
+        state.phase = "fix".into();
+        state.active_attempt = None;
+        state.next_action = NextAction::ResumeTask {
+            task_id: self.task.clone(),
+            phase: "fix".into(),
+        };
+        fs::write(
+            &self.coordinator,
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        self.run_spent_fix(&["--resume", "--task", &self.task, "--phase", "fix"])
+    }
+}
+
+#[test]
+fn executor_redispatch_fix_replay_is_still_refused() {
+    let fix = SpentFix::run_once();
+    let replay = fix.resume_again();
+    assert!(
+        stderr_text(&replay).contains("fix-mode replay refused"),
+        "{}",
+        output_text(&replay)
+    );
+    // A record file in the archive releases nothing on a direct command.
+    let dir = fix
+        .coordinator
+        .parent()
+        .unwrap()
+        .join(&fix.task)
+        .join("executor-redispatch/fix/attempt-1");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("1.record.json"), "{\"attempt_id\":\"planted\"}").unwrap();
+    let direct = Command::new(test_gal_exe())
+        .current_dir(fix.repo.path())
+        .env("HOME", fix.home.path())
+        .env("USERPROFILE", fix.home.path())
+        .env("PATH", &fix.path_value)
+        .env("GEMINI_API_KEY", "mock-gemini-key")
+        .arg("pipeline")
+        .arg(&fix.prompt)
+        .args(["--phase", "implement", "--fix", "--task", fix.task.as_str()])
+        .output()
+        .unwrap();
+    assert_ne!(direct.status.code(), Some(0));
+    assert!(
+        stderr_text(&direct).contains("fix-mode replay refused"),
+        "{}",
+        output_text(&direct)
+    );
+}
+
+#[test]
+fn executor_redispatch_dispatch_refusal_still_increments() {
+    let fix = SpentFix::run_once();
+    let before = fix.spent_fix_state().retry.attempt;
+    let replay = fix.resume_again();
+    assert_ne!(replay.status.code(), Some(0));
+    assert_refused_for(&replay, "fix-mode replay refused");
+    assert_eq!(
+        fix.spent_fix_state().retry.attempt,
+        before + 1,
+        "{}",
+        output_text(&replay)
+    );
+}
+
+#[test]
+fn executor_redispatch_host_placement_binding_mismatch_keeps_attempt_open() {
+    // Version 2 evidence binds a criterion receipt to its dispatch. The prompt
+    // digest of this receipt names another dispatch.
+    let receipt = host_phase_receipt("test", "verdict: pass", "pass")
+        .replace("\"schema_version\":1", "\"schema_version\":2")
+        .replace(
+            "\"findings\":[]}]",
+            "\"findings\":[],\"criterion_results\":[]}]",
+        );
+    let f = HostDriverFixture::open_phase_with_receipt("test", Some(receipt));
+    // The phase binding of the open attempt, which the placement check reads.
+    let content = serde_json::json!({"run_id": f.manifest.run_id, "task": task(1),
+        "phase": "test", "attempt": f.manifest.attempt_id,
+        "prompt_sha256": hash(&fs::read(&f.prompt).unwrap()),
+        "head_sha": git_head(f.repo.path()), "membership": null, "snapshots": {}});
+    pipeline::report::EvidenceStore::open(&f.repo.path().join(".git"))
+        .unwrap()
+        .publish(&pipeline::report::EvidenceRecord {
+            schema_version: 1,
+            event_id: format!("phase-binding-{}", f.manifest.attempt_id),
+            operation_id: f.manifest.attempt_id.clone(),
+            run_id: f.manifest.run_id.clone(),
+            plan_generation: None,
+            task_id: Some(task(1)),
+            attempt_id: Some(f.manifest.attempt_id.clone()),
+            parent_attempt_id: None,
+            phase: "test".into(),
+            source_kind: "phase-binding".into(),
+            source_version: "1".into(),
+            recorded_at_unix_ms: 0,
+            content_hash: hash(&serde_json::to_vec(&content).unwrap()),
+            content,
+        })
+        .unwrap();
+    let before = fs::read(&f.coordinator).unwrap();
+    let task_dir = f.coordinator.parent().unwrap().join(task(1));
+    let dir = task_dir.join("executor-redispatch/test/attempt-1");
+    let output = f.resume();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert_refused_for(&output, "criterion receipt dispatch binding mismatch");
+    assert_eq!(resend_records(&dir).len(), 1, "{}", output_text(&output));
+    assert!(!task_dir.join("format-resend").exists());
+    assert_eq!(before, fs::read(&f.coordinator).unwrap());
+    for _ in 0..2 {
+        let output = f.resume();
+        assert!(!output.status.success(), "{}", output_text(&output));
+        assert_refused_for(&output, "criterion receipt dispatch binding mismatch");
+    }
+    assert_eq!(resend_records(&dir).len(), 2);
+    assert_eq!(
+        f.state().next_action,
+        NextAction::Blocked {
+            reason: "executor-failure:test".into()
+        }
+    );
+}
+
+#[test]
+fn executor_redispatch_host_invalid_route_stops_at_once() {
+    let run = ResendRun::new();
+    run.script(&["pass"], &[]);
+    fs::write(
+        run._home.path().join(".gal/config/config.json"),
+        r#"{"executorRouting":{"executors":{"agy":"gemini-2.5-pro"},"pipeline":{"TESTER":{"executor":"unknown-executor"},"CODER":{"executor":"agy"}}}}"#,
+    )
+    .unwrap();
+    run.persist_resume_state("test", None);
+    fs::create_dir_all(run.task_dir()).unwrap();
+    fs::write(
+        run.task_dir().join("accepted-implement.log.md"),
+        format!("GAL-DISPATCH-LOG v1\ntimestamp_start: 2026-01-01T00:00:00.000Z\nphase: implement\ntask_id: {}\nterminal_state: completed\nexecutor: host-subagent\ntier: standard\n", run.task),
+    )
+    .unwrap();
+    let mut state = run.coordinator_state();
+    state.pinned_host = Some("codex".into());
+    state.pinned_mode = Some("host-subagent".into());
+    state.accounting_run = Some(pipeline::usage::binding::RunIdentity {
+        version: 1,
+        run_id: "run-invalid-route".into(),
+        canonical_worktree: "worktree".into(),
+        plan_scope: "continuity".into(),
+        host_session: None,
+        host_window: None,
+    });
+    fs::write(
+        run.coordinator.parent().unwrap().join("preflight.receipt.md"),
+        format!(
+            "host: codex\ndispatch_mode: host-subagent\nrun_id: run-invalid-route\nexecution_binding_sha256: {}\noverall: pass\n",
+            state.execution_binding.as_ref().unwrap().digest().unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(&run.coordinator, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    let output = run.resume_phase("test", &[]);
+    let state = run.coordinator_state();
+    assert_eq!(
+        state.next_action,
+        NextAction::Blocked {
+            reason: "executor-failure:test".into()
+        },
+        "{}",
+        output_text(&output)
+    );
+    assert!(state.active_attempt.is_none());
+    assert!(state.checkpoint.is_none());
+    assert!(
+        !run.task_dir().join("host-attempts").exists() || {
+            fs::read_dir(run.task_dir().join("host-attempts"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().ends_with(".json"))
+        }
+    );
+    let failure = state.retry.last_failure.unwrap_or_default();
+    assert!(failure.contains("routing-invalid"), "{failure}");
+}
+
+/// Opens a pipeline operation for the guarded fixture run, as preflight records it.
+fn seed_guarded_operation(repo: &Path, operation: &str) {
+    let store = pipeline::report::EvidenceStore::open(&repo.join(".git")).unwrap();
+    let entry = format!("entry-{}", operation.strip_prefix("op-").unwrap());
+    for (run_id, event_id) in [
+        (entry, operation.to_owned()),
+        ("guarded-run".to_owned(), format!("pipeline-{operation}")),
+    ] {
+        let content = serde_json::json!({"run_id":"guarded-run"});
+        store
+            .publish(&pipeline::report::EvidenceRecord {
+                schema_version: 1,
+                event_id,
+                operation_id: operation.into(),
+                run_id,
+                plan_generation: None,
+                task_id: None,
+                attempt_id: None,
+                parent_attempt_id: None,
+                phase: "pipeline".into(),
+                source_kind: "operation-begin".into(),
+                source_version: "1".into(),
+                recorded_at_unix_ms: 1,
+                content_hash: hash(&serde_json::to_vec(&content).unwrap()),
+                content,
+            })
+            .unwrap();
+    }
+}
+
+fn guarded_operation_end(repo: &Path, operation: &str) -> Option<(String, Option<String>)> {
+    let entry = format!("entry-{}", operation.strip_prefix("op-").unwrap());
+    let record = pipeline::report::EvidenceStore::open(&repo.join(".git"))
+        .unwrap()
+        .read(&entry, &format!("{operation}-end"))
+        .ok()?;
+    Some((
+        record.content["status"].as_str().unwrap().to_owned(),
+        record.content["reason"].as_str().map(str::to_owned),
+    ))
+}
+
+#[test]
+fn pipeline_terminal_guarded() {
+    let task_id = task(1);
+    let (repo, prompt, coordinator_path) = open_fix_fixture_with_map(&task_id, true);
+    let root = repo.path().join(".dev/pipeline/continuity");
+    fs::write(
+        root.join("preflight.receipt.md"),
+        "host: none\ndispatch_mode: routed\nrun_id: guarded-run\n",
+    )
+    .unwrap();
+    let mut bound: serde_json::Value =
+        serde_json::from_slice(&fs::read(&coordinator_path).unwrap()).unwrap();
+    bound["accounting_run"] = serde_json::json!({
+        "version":1, "run_id":"guarded-run",
+        "canonical_worktree":fs::canonicalize(repo.path()).unwrap(),
+        "plan_scope":"continuity", "host_session":null, "host_window":null
+    });
+    fs::write(
+        &coordinator_path,
+        serde_json::to_vec_pretty(&bound).unwrap(),
+    )
+    .unwrap();
+    let first = "op-00000000000000b1";
+    seed_guarded_operation(repo.path(), first);
+
+    let user_home = TempDir::new().unwrap();
+    let cfg_dir = user_home.path().join(".gal/config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.json"),
+        r#"{"executorRouting":{"executors":{"agy":"gemini-2.5-pro"},"pipeline":{"CODER":{"executor":"agy"}}}}"#,
+    )
+    .unwrap();
+    let mut paths = vec![ensure_fixture_executor().to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let new_path = std::env::join_paths(paths).unwrap();
+    let home = user_home.path().as_os_str();
+    let envs: [(&str, &std::ffi::OsStr); 5] = [
+        ("USERPROFILE", home),
+        ("HOME", home),
+        ("PATH", &new_path),
+        ("GEMINI_API_KEY", std::ffi::OsStr::new("mock-gemini-key")),
+        ("MOCK_EXIT_FAILURE", std::ffi::OsStr::new("1")),
+    ];
+    let resume = |phase: &str| {
+        run_with_env(
+            repo.path(),
+            &prompt,
+            &["--resume", "--task", &task_id, "--phase", phase],
+            &envs,
+        )
+    };
+    let read_state = || -> CoordinatorState {
+        serde_json::from_slice(&fs::read(&coordinator_path).unwrap()).unwrap()
+    };
+    let set_action = |action: NextAction, attempt: u32| {
+        let mut state = read_state();
+        state.next_action = action;
+        state.retry.attempt = attempt;
+        state.retry.max_attempts = 3;
+        fs::write(
+            &coordinator_path,
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    };
+    let resume_fix = || NextAction::ResumeTask {
+        task_id: task_id.clone(),
+        phase: "fix".into(),
+    };
+
+    // Await, Retry, checkpoints, unlisted reasons, and a bare nonzero exit keep it open.
+    for action in [
+        NextAction::AwaitOrchestrator {
+            checkpoint_id: "checkpoint".into(),
+        },
+        NextAction::RetryTask {
+            task_id: task_id.clone(),
+            phase: "test".into(),
+            attempt: 2,
+        },
+        NextAction::Blocked {
+            reason: "entry-latch-pending".into(),
+        },
+        NextAction::Blocked {
+            reason: "format-repair:test".into(),
+        },
+        NextAction::Blocked {
+            reason: "unlisted".into(),
+        },
+        resume_fix(),
+    ] {
+        set_action(action.clone(), 0);
+        assert_refused_for(&resume("test"), "Task Final Commit is missing");
+        assert_eq!(
+            guarded_operation_end(repo.path(), first),
+            None,
+            "{action:?}"
+        );
+    }
+
+    // The retry ceiling is a terminal stop.
+    set_action(resume_fix(), 3);
+    let output = resume("fix");
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("terminal_operation_id: {first}")),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ceiling = Some(("stopped".to_owned(), Some("retry-ceiling".to_owned())));
+    assert_eq!(guarded_operation_end(repo.path(), first), ceiling);
+
+    // A refused invocation after the stop opens no operation.
+    set_action(resume_fix(), 0);
+    let output = resume("unhandled");
+    assert!(!output.status.success());
+    assert_refused_for(&output, "unsupported guarded phase 'unhandled'");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("operation_id: "));
+
+    // Resuming opens a new operation, which the executor failure stops.
+    let output = resume("fix");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let second = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("operation_id: "))
+        .unwrap_or_else(|| panic!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr)));
+    assert_ne!(second, first);
+    assert_eq!(
+        guarded_operation_end(repo.path(), second),
+        Some(("stopped".to_owned(), Some("gal-defect".to_owned())))
+    );
+    assert_eq!(guarded_operation_end(repo.path(), first), ceiling);
+
+    // Completion ends the open operation, and a completed run opens no other.
+    let third = "op-00000000000000b3";
+    seed_guarded_operation(repo.path(), third);
+    set_action(NextAction::Complete, 0);
+    let enter = || run_with_env(repo.path(), &prompt, &[], &envs);
+    enter();
+    assert_eq!(
+        guarded_operation_end(repo.path(), third),
+        Some(("completed".to_owned(), None))
+    );
+    let output = enter();
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("operation_id: "));
+
+    guarded_goal_ends_operation_once();
+}
+
+/// A guarded run ends on the verified goal decision, and archive then finds no open writer.
+fn guarded_goal_ends_operation_once() {
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    fs::write(repo.path().join(".gitignore"), ".dev/pipeline/\n").unwrap();
+    git(&["add", ".gitignore"]);
+    git(&["commit", "-q", "-m", "base"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let task_id = task(1);
+    let plans = repo.path().join(".dev/plans");
+    fs::create_dir_all(&plans).unwrap();
+    let prompt = plans.join("goal.prompt.md");
+    fs::write(
+        &prompt,
+        format!("# fixture\n\n## Tasks\n- [x] {task_id} work *({head})*\n\n## Status\nCurrent Task: —\n"),
+    )
+    .unwrap();
+    fs::write(plans.join("goal.md"), "# goal\n").unwrap();
+    fs::write(repo.path().join(".dev/mistake-register.md"), "# Mistakes\n").unwrap();
+    let root = repo.path().join(".dev/pipeline/goal");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("goal-verification.receipt.md"),
+        format!(
+            "prompt_path: {}\nprompt_sha256: {}\nhead: {head}\nverdict: VERIFIED\nchecked_tasks: {task_id}\nmust_have_1: cargo test passed\ncommand: cargo test\n",
+            fs::canonicalize(&prompt).unwrap().display(),
+            hash(&fs::read(&prompt).unwrap()),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("preflight.receipt.md"),
+        "host: codex\ndispatch_mode: routed\nrun_id: guarded-run\n",
+    )
+    .unwrap();
+    let mut state = CoordinatorState::new_legacy("goal", "prompt", &task_id, "audit");
+    bind_fixture(&mut state, repo.path());
+    state
+        .activate_codex_stop_v1("activation-digest".into())
+        .unwrap();
+    let mut coordinator = serde_json::to_value(&state).unwrap();
+    coordinator["accounting_run"] = serde_json::json!({
+        "version":1, "run_id":"guarded-run",
+        "canonical_worktree":fs::canonicalize(repo.path()).unwrap(),
+        "plan_scope":"goal", "host_session":null, "host_window":null
+    });
+    fs::write(root.join("coordinator.json"), coordinator.to_string()).unwrap();
+    let operation = "op-00000000000000b4";
+    seed_guarded_operation(repo.path(), operation);
+
+    let gal = |args: &[&str]| {
+        Command::new(test_gal_exe())
+            .current_dir(repo.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let worktree = repo.path().to_str().unwrap();
+    let archive = || {
+        gal(&[
+            "finalize-check",
+            ".dev/plans/goal.prompt.md",
+            "--archive",
+            "--run",
+            "guarded-run",
+            "--source-worktree",
+            worktree,
+            "--boundary",
+            "pipeline-clean",
+        ])
+    };
+    let refusal = archive();
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("active writer"));
+
+    let receipt = root.join("pipeline-handback-check.receipt.md");
+    let handback = || {
+        gal(&[
+            "pipeline-handback-check",
+            prompt.to_str().unwrap(),
+            "--receipt",
+            receipt.to_str().unwrap(),
+        ])
+    };
+    let output = handback();
+    let text = fs::read_to_string(&receipt).unwrap_or_default();
+    assert!(
+        text.contains("decision: goal-verified"),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains(&format!("terminal_operation_id: {operation}")));
+    let ended = guarded_operation_end(repo.path(), operation);
+    assert_eq!(ended, Some(("completed".to_owned(), None)));
+    let output = handback();
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("terminal_operation_id: "));
+    assert_eq!(guarded_operation_end(repo.path(), operation), ended);
+
+    // The writer check runs before the source collection, so a later refusal proves it passed.
+    let output = archive();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("active writer"), "{stderr}");
+    assert!(
+        output.status.success() || stderr.contains("orchestrator-receipt.json"),
+        "{stderr}"
+    );
 }

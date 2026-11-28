@@ -198,6 +198,24 @@ fn claude_payload_with_a_failing_check_blocks_naming_the_spec() {
 }
 
 #[test]
+fn protected_change_opens_once_and_pending_review_blocks_reopening() {
+    let fixture = failing_fixture();
+    fixture.hook_on();
+    fixture.write("plugins/gal-core/conventions/rule.md", "change\n");
+    let output = fixture.stop("claude", &claude_payload(&fixture, "protected-one"));
+    assert_block_names_spec(&fixture, &output);
+    let dirs = fixture.attempt_dirs();
+    let manifest_path = dirs[0].join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["terminalStatus"] = json!("arch-review-required");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fixture.write("plugins/gal-core/conventions/rule.md", "another change\n");
+    let output = fixture.stop("claude", &claude_payload(&fixture, "protected-two"));
+    assert_allow(&output);
+    assert_eq!(fixture.attempt_dirs().len(), 1);
+}
+
+#[test]
 fn codex_payload_with_a_failing_check_blocks_naming_the_spec() {
     let fixture = failing_fixture();
     fixture.hook_on();

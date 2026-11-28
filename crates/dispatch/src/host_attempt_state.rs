@@ -648,7 +648,7 @@ mod tests {
                 reader.read_line(&mut line).unwrap() > 0,
                 "child exited before locking"
             );
-            if line.trim() == "LOCK_HELD" {
+            if line.trim().ends_with("LOCK_HELD") {
                 break;
             }
         }

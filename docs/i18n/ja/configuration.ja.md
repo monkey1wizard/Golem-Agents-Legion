@@ -18,6 +18,12 @@ status: stable
 
 [English](../../configuration.md) · **日本語** · [繁體中文](../zh-Hant/configuration.zh-Hant.md)
 
+## リポジトリの検証
+
+`.dev/project.md` の `gal:authoritative-check` JSON ブロックには、空でない `paths` と `command` の配列を持つ任意の `documentation` オブジェクトを指定できる。パスはリポジトリからの相対パスである。末尾にスラッシュがあるパスはディレクトリの構成要素で照合し、それ以外は単一ファイルに完全一致する。コマンドは実行ファイルと引数を空白で区切り、シェル構文を使わない。範囲には読み取り専用と確認された文書だけを指定する。プログラムのソース、設定、ワークフローの契約、その他のプログラムが読み取る文書は対象外である。
+
+例えば GAL リポジトリでは `"paths": ["README.md"]` と `"command": ["node tools/writing/check.mjs --required"]` を指定する。他のリポジトリでは、条件を満たす文書を形式にかかわらず指定できる。設定自体の変更には完全な検証が必要である。同じ設定が信頼されたベース、統合ブランチのリビジョン、現在のリビジョンに存在して初めて、文書向けのルーティングが適用される。証拠の不足、混在または範囲外の変更、未コミットの変更など、適格性を証明できない場合は完全な検証を維持する。クイックフィックスは引き続き完全な `command` リストを使う。
+
 ## マシンローカル設定（`config.json`）
 
 GAL はマシンローカルな設定を `~/.gal/config/config.json` に保存します。このファイル内の設定値は現在のマシン環境にのみ適用されます。バージョン管理対象のファイルやコマンドテンプレート、ソースコード内にマシンローカルな設定値を誤ってコミットしてはいけません。認識される主要キーには `galSkills`、`memoryHarvest`、`executorRouting`、`hostSubagentModels` があります。勤務時間の動作は `config.json` のオブジェクトではありません。エージェントは、ローカル設定で有効化されている場合に [working-hours.md](../../../plugins/gal-core/conventions/working-hours.md) で説明された値を適用します。`crates/` 配下のどの crate もこれらの値を読み取りません。GAL は各ランタイム自身の設定からプラグイン登録を検出します。既存の `pluginMode` プロパティは廃止済みとして無視され、`gal doctor` は古いキーとして報告します。`schemaVersion` は `config.json` ではなく `plugins.lock.json` に属します。`enabledPlugins` は GitHub Copilot 自身の `settings.json` にある設定で、GAL は登録の証拠として読み取ります。
@@ -310,7 +316,7 @@ run が紐付いた worktree を削除する前に、finalize は `gal finalize-
 
 アーカイブ内容は認証情報、認証ヘッダー、既知の秘密値をマスクする。マスク規則のバージョン、範囲、元の長さ、元のハッシュを保持する。未知の環境変数やアカウントデータは自動収集しない。保存先はリポジトリのローカル Git common directory である。リモートへの自動転送や Git による自動追跡は行わない。
 
-preflight レシートに `run_id:` 行がない場合、finalize はアーカイブコマンドを省略し、2 引数で `gal pipeline-clean <plan-or-prompt>` を呼び出す。クリーンアップが `refused` を返した場合は結果をレポートに記録する。これらのスコープは所有者が手動で処理する。
+preflight レシートに `run_id:` 行がなく、worktree proof もない場合、finalize はアーカイブコマンドを省略し、2 引数で `gal pipeline-clean <plan-or-prompt>` を呼び出す。worktree のアーカイブ後は、main に `run_id:` 行がなくても、その worktree proof を使って main をアーカイブする。2 引数の形式は、run に紐付いたスコープや run の関連付けが不明なスコープを拒否する。Git common directory に同じスコープの worktree アーカイブまたは closure がある場合や、その保存先を読み取れない場合も拒否する。クリーンアップが `refused` を返した場合は結果をレポートに記録する。これらのスコープは所有者が手動で処理する。
 
 `gal usage collect` を実行するとき、使用量記録は実行ごとに 2 つの任意の入力ファイルを読み取ります。どちらのファイルも `~/.gal/config/config.json` には属さず、トークンやコストのカウンターも含みません。契約は [`usage-accounting.md`](../../../plugins/gal-core/conventions/usage-accounting.md) です。
 

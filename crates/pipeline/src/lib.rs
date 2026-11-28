@@ -12,6 +12,7 @@
 //! removed rather than adopted.
 
 pub mod coordinator;
+pub mod failure_triage;
 pub mod loop_log;
 pub mod projection_journal;
 pub mod report;

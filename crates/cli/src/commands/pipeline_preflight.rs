@@ -25,6 +25,7 @@ struct Args {
     host: Option<String>,
     dispatch_mode: DispatchMode,
     host_session: Option<String>,
+    prior_pin: Option<(PathBuf, u64)>,
 }
 
 /// Orchestrator binding that a preflight receipt records. A bound record names the host
@@ -104,6 +105,10 @@ pub(crate) fn read_pin(prompt: &Path) -> Result<PreflightPin, PinError> {
             PinError::Unparseable
         }
     })?;
+    parse_pin_text(&text)
+}
+
+fn parse_pin_text(text: &str) -> Result<PreflightPin, PinError> {
     let field = |name: &str| {
         text.lines()
             .find_map(|line| line.strip_prefix(&format!("{name}: ")))
@@ -383,7 +388,7 @@ pub(crate) fn read_criterion_manifest(
     let contract = super::test_plan_table::parse_criterion_contract(prompt_text)?
         .ok_or("prompt is missing frozen Criteria declarations")?;
     if contract.digest()? != manifest.membership_sha256
-        || contract.files(prompt_text) != manifest.files
+        || contract.files(prompt_text)? != manifest.files
     {
         return Err(format!(
             "{}: frozen criterion spec, mapping, or **Files** drift",
@@ -391,6 +396,20 @@ pub(crate) fn read_criterion_manifest(
         ));
     }
     Ok(Some(manifest))
+}
+
+/// The rows to add when criterion source parity failed. A Files error that the
+/// parity summary already reports gets no second freeze row.
+fn files_failure_rows<T>(parity: &CheckOutcome, files: &Result<T, String>) -> Vec<CheckOutcome> {
+    match files {
+        Err(error) if !parity.summary.contains(error.as_str()) => vec![CheckOutcome {
+            name: "criterion-membership-freeze".into(),
+            command: None,
+            state: CheckState::Fail,
+            summary: error.clone(),
+        }],
+        _ => Vec::new(),
+    }
 }
 
 fn freeze_criterion_manifest(
@@ -402,16 +421,10 @@ fn freeze_criterion_manifest(
     let Some(contract) = super::test_plan_table::parse_criterion_contract(text)? else {
         return Ok(None);
     };
-    let files = contract.files(text);
+    let files = contract.files(text)?;
     for (task, paths) in &files {
         if paths.is_empty() {
             return Err(format!("{}: {task} has empty **Files**", prompt.display()));
-        }
-        let extracted = pipeline::task_spec::extract_plan_affected_file_paths(text, task)
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        if &extracted != paths {
-            return Err(format!("{}: {task} artifact extractor differs from **Files**. Criterion freeze requires equal path sets", prompt.display()));
         }
         if paths.iter().any(|path| {
             path.ends_with('/')
@@ -434,18 +447,18 @@ fn freeze_criterion_manifest(
             .to_owned()
             + ".md",
     );
+    let source_bytes = std::fs::read(&source_path)
+        .map_err(|error| format!("{}: {error}", source_path.display()))?;
     let manifest = CriterionManifest {
         membership_sha256: contract.digest()?,
         contract,
         files,
         source_path: source_path.to_string_lossy().into_owned(),
-        source_sha256: pipeline::usage::digest_bytes(
-            &std::fs::read(&source_path)
-                .map_err(|error| format!("{}: {error}", source_path.display()))?,
-        ),
+        source_sha256: pipeline::usage::digest_bytes(&source_bytes),
     };
     let content = serde_json::json!({"schema_version":1,"contract":manifest.contract.value(),"membership_sha256":manifest.membership_sha256,
-        "files":manifest.files,"source_path":manifest.source_path,"source_sha256":manifest.source_sha256});
+        "files":manifest.files,"source_path":manifest.source_path,"source_sha256":manifest.source_sha256,
+        "source_snapshot":std::str::from_utf8(&source_bytes).ok()});
     let digest = pipeline::usage::digest_bytes(
         &serde_json::to_vec(&content).map_err(|error| error.to_string())?,
     );
@@ -547,6 +560,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut host = None;
     let mut dispatch_mode = DispatchMode::Routed;
     let mut host_session: Option<String> = None;
+    let mut prior_receipt = None;
+    let mut effective_until = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -583,6 +598,29 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     .ok_or("--host-session requires a host session reference")?;
                 host_session = Some(v.clone());
             }
+            "--record-prior-pin" => {
+                if prior_receipt.is_some() {
+                    return Err("duplicate --record-prior-pin".into());
+                }
+                let value = it
+                    .next()
+                    .filter(|v| !v.starts_with("--"))
+                    .ok_or("--record-prior-pin requires a receipt path")?;
+                prior_receipt = Some(PathBuf::from(value));
+            }
+            "--effective-until" => {
+                if effective_until.is_some() {
+                    return Err("duplicate --effective-until".into());
+                }
+                let value = it
+                    .next()
+                    .ok_or("--effective-until requires epoch seconds")?;
+                effective_until = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--effective-until requires epoch seconds")?,
+                );
+            }
             s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
             s => {
                 if prompt.is_none() {
@@ -603,6 +641,20 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         return Err("pipeline-preflight requires a non-empty <prompt> path".to_string());
     }
     let prompt = PathBuf::from(prompt_text);
+    let prior_pin = match (prior_receipt, effective_until) {
+        (Some(path), Some(until)) => Some((path, until)),
+        (None, None) => None,
+        _ => return Err("--record-prior-pin and --effective-until are required together".into()),
+    };
+    if prior_pin.is_some()
+        && (terminal_reverify
+            || receipt.is_some()
+            || host.is_some()
+            || host_session.is_some()
+            || dispatch_mode != DispatchMode::Routed)
+    {
+        return Err("--record-prior-pin cannot be combined with preflight options".into());
+    }
     if terminal_reverify && receipt.is_some() {
         return Err("--terminal-reverify is prompt-only and does not accept --receipt".to_string());
     }
@@ -627,6 +679,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         host,
         dispatch_mode,
         host_session,
+        prior_pin,
     })
 }
 
@@ -634,7 +687,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 /// terminal reverify invocations keep their existing executable binding.
 pub(crate) fn fresh_prompt_entry(args: &[String]) -> Option<PathBuf> {
     let parsed = parse_args(args.get(1..)?).ok()?;
-    if parsed.terminal_reverify
+    if parsed.prior_pin.is_some()
+        || parsed.terminal_reverify
         || parsed.host.is_some()
         || parsed.host_session.is_some()
         || preflight_pin_exists(&parsed.prompt)
@@ -649,6 +703,47 @@ pub(crate) fn preflight_pin_exists(prompt: &Path) -> bool {
         || resolve_receipt_path(Some(prompt), None, "preflight.receipt.md")
             .map(|path| path.exists())
             .unwrap_or(true)
+}
+
+fn pin_switch_refusal(
+    repo_root: &Path,
+    prompt: &Path,
+    _host: Option<&str>,
+    _mode: DispatchMode,
+    run_id: &str,
+) -> Option<String> {
+    let existing = read_pin(prompt).ok()?;
+    if existing.run_id == run_id {
+        return None;
+    }
+    use super::usage_capture as capture;
+    let common = super::usage::git_common_dir_in(repo_root).ok()?;
+    let store = pipeline::report::EvidenceStore::open(&common).ok()?;
+    let canonical_prompt = std::fs::canonicalize(repo_root.join(prompt)).ok()?;
+    let canonical_worktree = std::fs::canonicalize(repo_root).ok()?;
+    let plan_scope = super::dispatch::resolve_scope(&canonical_prompt).ok()?;
+    let worktree_text = capture::evidence_path_text(&canonical_worktree);
+    let prompt_text = capture::evidence_path_text(&canonical_prompt);
+    let fixed = capture::plan_evidence_run_id(&common, &canonical_worktree, &canonical_prompt);
+    let refuse = |what: &str| {
+        Some(format!(
+            "pin-switch-refused: {what} (existing run {})",
+            existing.run_id
+        ))
+    };
+    match capture::read_pin_bindings(&store, &fixed, &worktree_text, &prompt_text, &plan_scope) {
+        Ok(bound) if !bound.is_empty() => return refuse("a bound run chain exists"),
+        Ok(_) => {}
+        Err(_) => return refuse("the run binding is unreadable"),
+    }
+    for run in [&fixed, &existing.run_id] {
+        match capture::read_plan_chains(&store, run, &worktree_text, &prompt_text, &plan_scope) {
+            Ok(chains) if !chains.is_empty() => return refuse("required evidence exists"),
+            Ok(_) => {}
+            Err(_) => return refuse("the required evidence is unreadable"),
+        }
+    }
+    None
 }
 
 fn post_recovery_checks(repo_root: &Path, prompt: &Path) -> Vec<CheckOutcome> {
@@ -1034,6 +1129,37 @@ fn check_workflow_not_done(prompt_text: &str) -> CheckOutcome {
     }
 }
 
+/// check: the declared `Integration Branch:` names an existing local branch.
+/// A plan without the field lands on `main`. When that legacy default branch
+/// is missing the check is advisory, and the documentation route stays off.
+fn check_integration_branch(repo: &Path, prompt_text: &str) -> CheckOutcome {
+    use super::integration_branch::{branch_tip, declared, DEFAULT_BRANCH, FIELD};
+    let outcome = |state, summary| CheckOutcome {
+        name: "integration-branch".to_string(),
+        command: None,
+        state,
+        summary,
+    };
+    let branch = match declared(prompt_text) {
+        Ok(branch) => branch,
+        Err(error) => return outcome(CheckState::Fail, error),
+    };
+    let explicit = prompt_text
+        .lines()
+        .any(|line| line.trim().starts_with(FIELD));
+    match branch_tip(repo, &branch) {
+        Ok(tip) => outcome(
+            CheckState::Pass,
+            format!("integration branch {branch} at {tip}"),
+        ),
+        Err(error) if explicit || branch != DEFAULT_BRANCH => outcome(CheckState::Fail, error),
+        Err(error) => outcome(
+            CheckState::Advisory,
+            format!("{error}; the documentation route is unavailable"),
+        ),
+    }
+}
+
 /// check: terminal recovery requires `Workflow: DONE`.
 fn check_workflow_done(prompt_text: &str) -> CheckOutcome {
     let name = "workflow-done".to_string();
@@ -1329,6 +1455,54 @@ fn get_head_sha(repo_root: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn documentation_run_binding(repo: &Path, prompt: &str) -> Option<serde_json::Value> {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let value = String::from_utf8(output.stdout).ok()?;
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    let candidate = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let target = super::integration_branch::resolve(repo, prompt).ok()?;
+    let integration = target.tip.clone();
+    let base = super::integration_branch::common_base(repo, &target.branch, &candidate)?;
+    for end in [&candidate, &integration] {
+        if !std::process::Command::new("git")
+            .current_dir(repo)
+            .args(["merge-base", "--is-ancestor", &base, end])
+            .status()
+            .ok()?
+            .success()
+        {
+            return None;
+        }
+    }
+    let config = super::documentation_verification::trusted_documentation_config(
+        repo,
+        &target.branch,
+        true,
+    )?;
+    if git(&["rev-parse", "--verify", "HEAD^{commit}"])? != candidate
+        || super::integration_branch::branch_tip(repo, &target.branch).ok()? != integration
+    {
+        return None;
+    }
+    let policy = serde_json::json!({"paths": config.paths, "command": config.commands});
+    let policy_digest = pipeline::usage::digest_bytes(&serde_json::to_vec(&policy).ok()?);
+    Some(
+        serde_json::json!({"candidate_head":candidate, "integration_branch":target.branch,
+        "integration_head":integration, "common_base":base, "policy_sha256":policy_digest,
+        "prompt_snapshot":prompt}),
+    )
+}
+
 fn standalone_runtime_identity(prompt: &Path, _repo_root: &Path) -> Result<String, String> {
     let prompt_bytes = std::fs::read(prompt).map_err(|e| format!("prompt unreadable: {e}"))?;
     let prompt_sha256 = format!("{:x}", Sha256::digest(&prompt_bytes));
@@ -1476,10 +1650,13 @@ fn record_pipeline_run(
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_suffix(".prompt.md"))
         .map(|stem| prompt.with_file_name(format!("{stem}.md")));
-    let source_sha256 = source
+    let source_bytes = source.as_ref().and_then(|path| std::fs::read(path).ok());
+    let source_sha256 = source_bytes
         .as_ref()
-        .and_then(|path| std::fs::read(path).ok())
-        .map(|bytes| pipeline::usage::digest_bytes(&bytes));
+        .map(|bytes| pipeline::usage::digest_bytes(bytes));
+    let source_snapshot = source_bytes
+        .as_ref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok());
     let text = String::from_utf8_lossy(raw);
     let tasks = super::finalize_check::task_checkbox_projection(&text);
     let tasks: Vec<_> = tasks.checked.into_iter().chain(tasks.unchecked).collect();
@@ -1494,6 +1671,11 @@ fn record_pipeline_run(
         .map(|bytes| pipeline::usage::digest_bytes(&bytes));
     let content = serde_json::json!({"workload":"pipeline", "source_path":source,"source_sha256":source_sha256,
         "prompt_path":prompt,"prompt_sha256":pipeline::usage::digest_bytes(raw),"git_base":get_head_sha(repo),"git_head":get_head_sha(repo),
+        "source_snapshot":source_snapshot,"prompt_snapshot":std::str::from_utf8(raw).ok(),
+        "documentation_binding":documentation_run_binding(repo, &text).map(|mut binding| {
+            binding["source_snapshot"] = serde_json::json!(source_snapshot);
+            binding
+        }),
         "gal_version":env!("CARGO_PKG_VERSION"),"executable_path":executable,"executable_sha256":executable_sha256,"worktree":repo,
         "design_roster_version":roster.design_roster_version,"design_roster_reason":roster.reason,"expected_tasks":tasks,"expected_criteria":criteria});
     store
@@ -1519,6 +1701,62 @@ fn record_pipeline_run(
     Ok(())
 }
 
+/// Records the pin of a retained preflight receipt as one immutable history record of the
+/// current run, ending at the given epoch second.
+fn record_prior_pin(prompt: &Path, retained: &Path, until: u64) -> Result<(), String> {
+    use super::usage_capture as capture;
+
+    if until == 0 || until > unix_seconds_now() {
+        return Err("--effective-until must be a past or current positive epoch second".into());
+    }
+    let current = read_pin(prompt)
+        .map_err(|e| format!("current receipt is unavailable or invalid: {e:?}"))?;
+    let bytes =
+        std::fs::read(retained).map_err(|e| format!("cannot read retained receipt: {e}"))?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| format!("invalid retained receipt: {e}"))?;
+    let prior = parse_pin_text(text).map_err(|e| format!("invalid retained receipt: {e:?}"))?;
+    if prior.run_id != current.run_id {
+        return Err("retained receipt run_id does not match current receipt".into());
+    }
+    let repo = std::env::current_dir().map_err(|e| e.to_string())?;
+    let common = super::usage::git_common_dir_in(&repo)?;
+    let worktree = std::fs::canonicalize(&repo).map_err(|e| e.to_string())?;
+    let prompt = std::fs::canonicalize(repo.join(prompt)).map_err(|e| e.to_string())?;
+    let scope = super::dispatch::resolve_scope(&prompt)?;
+    let worktree_text = capture::evidence_path_text(&worktree);
+    let prompt_text = capture::evidence_path_text(&prompt);
+    let fixed = capture::plan_evidence_run_id(&common, &worktree, &prompt);
+    let store = pipeline::report::EvidenceStore::open(&common).map_err(|e| e.to_string())?;
+    let history = capture::read_pin_history(
+        &store,
+        &fixed,
+        &worktree_text,
+        &prompt_text,
+        &scope,
+        &current.run_id,
+    )?;
+    let start = history.last().map_or(0, |entry| entry.effective_until_unix);
+    if until <= start {
+        return Err("--effective-until must follow the previous record".into());
+    }
+    capture::publish_pin_history(
+        &common,
+        &worktree,
+        capture::PinHistory {
+            canonical_worktree: worktree_text,
+            canonical_prompt_path: prompt_text,
+            plan_scope: scope,
+            run_id: prior.run_id,
+            host: prior.host.unwrap_or_else(|| "none".into()),
+            dispatch_mode: prior.dispatch_mode.as_str().into(),
+            effective_from_unix: start,
+            effective_until_unix: until,
+            source_receipt_sha256: Some(pipeline::usage::digest_bytes(&bytes)),
+        },
+    )?;
+    Ok(())
+}
+
 /// Run `gal pipeline-preflight`. Parse args, classify input, run checks, write receipt.
 pub(crate) fn cmd_pipeline_preflight(args: &[String]) -> ExitCode {
     cmd_pipeline_preflight_observed(args, None)
@@ -1529,7 +1767,7 @@ pub(crate) fn cmd_pipeline_preflight_observed(
     entry_association: Option<super::report_capture::RunAssociation>,
 ) -> ExitCode {
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
-    let mut parsed = match parse_args(&rest) {
+    let parsed = match parse_args(&rest) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("gal pipeline-preflight: {e}");
@@ -1540,6 +1778,16 @@ pub(crate) fn cmd_pipeline_preflight_observed(
             };
         }
     };
+
+    if let Some((retained, until)) = &parsed.prior_pin {
+        return match record_prior_pin(&parsed.prompt, retained, *until) {
+            Ok(()) => ExitCode::Success,
+            Err(error) => {
+                eprintln!("gal pipeline-preflight: cannot record prior pin: {error}");
+                ExitCode::Error
+            }
+        };
+    }
 
     // Classify via the shared classifier (not reimplemented).
     let kind = resolve_pipeline_input(&parsed.prompt);
@@ -1571,15 +1819,7 @@ pub(crate) fn cmd_pipeline_preflight_observed(
         return ExitCode::Usage;
     }
 
-    let resume_pin = if parsed.host.is_some() {
-        matching_resume_pin(&parsed.prompt)
-    } else {
-        None
-    };
-    if let Some(pin) = &resume_pin {
-        parsed.host = pin.host.clone();
-        parsed.dispatch_mode = pin.dispatch_mode;
-    }
+    let resume_pin = matching_resume_pin(&parsed.prompt);
 
     let table = dispatch::routing::load_routing_default();
     println!(
@@ -1591,6 +1831,18 @@ pub(crate) fn cmd_pipeline_preflight_observed(
     }
 
     let repo_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // An archived source stays unwritable, so a closed scope refuses before any write.
+    if let (Ok(common), Ok(scope)) = (
+        super::usage::git_common_dir_in(&repo_root),
+        super::dispatch::resolve_scope(&parsed.prompt),
+    ) {
+        if let Err(error) =
+            super::report_capture::refuse_closed_worktree(&common, &repo_root, Some(&scope))
+        {
+            eprintln!("gal pipeline-preflight: {error}");
+            return ExitCode::Error;
+        }
+    }
     let mut observation = (!parsed.terminal_reverify).then(|| {
         super::report_capture::PipelineObservation::start(&repo_root, &parsed.prompt,
             serde_json::json!({"command":"pipeline-preflight", "prompt":parsed.prompt, "receipt":parsed.receipt}))
@@ -1622,6 +1874,7 @@ pub(crate) fn cmd_pipeline_preflight_observed(
             check_no_root_blocking(&prompt_text),
             check_workflow_not_done(&prompt_text),
             check_wrong_plan(&parsed.prompt, &repo_root),
+            check_integration_branch(&repo_root, &prompt_text),
         ]
     };
 
@@ -1634,6 +1887,11 @@ pub(crate) fn cmd_pipeline_preflight_observed(
             checks.push(check);
         }
     } else {
+        checks.extend(super::documentation_verification::terminal_checks(
+            &repo_root,
+            &parsed.prompt,
+            &prompt_text,
+        ));
         match read_criterion_manifest(&repo_root, &parsed.prompt, &prompt_text) {
             Ok(None) => {}
             result => checks.push(CheckOutcome {
@@ -1708,7 +1966,32 @@ pub(crate) fn cmd_pipeline_preflight_observed(
         Some(super::report_capture::RunAssociation::Unknown) => String::new(),
         _ => resume_pin.map(|pin| pin.run_id).unwrap_or_else(new_run_id),
     };
-    if parsed.host.is_some() {
+    let prior_pin = (!parsed.terminal_reverify)
+        .then(|| read_pin(&parsed.prompt).ok())
+        .flatten();
+    let pin_changed = prior_pin.as_ref().is_some_and(|pin| {
+        pin.run_id == run_id
+            && (pin.host != parsed.host || pin.dispatch_mode != parsed.dispatch_mode)
+    });
+    if !parsed.terminal_reverify && !run_id.is_empty() && kind == PipelineInput::Prompt {
+        if let Some(reason) = pin_switch_refusal(
+            &repo_root,
+            &parsed.prompt,
+            parsed.host.as_deref(),
+            parsed.dispatch_mode,
+            &run_id,
+        ) {
+            eprintln!("gal pipeline-preflight: {reason}");
+            if let Some(observation) = observation.take() {
+                observation.finish(
+                    ExitCode::Usage,
+                    serde_json::json!({"outcome":"refused", "reason":"pin-switch-refused"}),
+                );
+            }
+            return ExitCode::Usage;
+        }
+    }
+    if !parsed.terminal_reverify && (parsed.host.is_some() || pin_changed) {
         match unresolved_host_attempt(&parsed.prompt) {
             Ok(Some(attempt_id)) => {
                 eprintln!(
@@ -1743,6 +2026,15 @@ pub(crate) fn cmd_pipeline_preflight_observed(
         }
     }
     let mut manifest_digest = None;
+    let failed_parity = checks.iter().find(|check| {
+        check.name == "criterion-source-parity" && matches!(check.state, CheckState::Fail)
+    });
+    if let Some(parity) = failed_parity.filter(|_| !parsed.terminal_reverify) {
+        if let Ok(Some(contract)) = super::test_plan_table::parse_criterion_contract(&prompt_text) {
+            let rows = files_failure_rows(parity, &contract.files(&prompt_text));
+            checks.extend(rows);
+        }
+    }
     if !parsed.terminal_reverify
         && checks
             .iter()
@@ -1833,6 +2125,65 @@ pub(crate) fn cmd_pipeline_preflight_observed(
         );
         content.push_str(&orchestrator.render());
     }
+    if pin_changed
+        && !run_id.is_empty()
+        && (receipt.passed() || bound)
+        && content.lines().any(|line| line.starts_with("host: "))
+    {
+        let result = (|| -> Result<(), String> {
+            use super::usage_capture as capture;
+            let common = super::usage::git_common_dir_in(&repo_root)?;
+            let worktree = std::fs::canonicalize(&repo_root).map_err(|e| e.to_string())?;
+            let prompt =
+                std::fs::canonicalize(repo_root.join(&parsed.prompt)).map_err(|e| e.to_string())?;
+            let scope = super::dispatch::resolve_scope(&prompt)?;
+            let worktree_text = capture::evidence_path_text(&worktree);
+            let prompt_text = capture::evidence_path_text(&prompt);
+            let fixed = capture::plan_evidence_run_id(&common, &worktree, &prompt);
+            let store =
+                pipeline::report::EvidenceStore::open(&common).map_err(|e| e.to_string())?;
+            #[cfg(test)]
+            tests::run_pin_history_test_hook();
+            let history = capture::read_pin_history(
+                &store,
+                &fixed,
+                &worktree_text,
+                &prompt_text,
+                &scope,
+                &run_id,
+            )?;
+            let pin = prior_pin.as_ref().expect("changed pin exists");
+            let host = pin.host.as_deref().unwrap_or("none");
+            let mode = pin.dispatch_mode.as_str();
+            let start = match history.last() {
+                Some(last) if last.host == host && last.dispatch_mode == mode => {
+                    last.effective_from_unix
+                }
+                Some(last) => last.effective_until_unix,
+                None => 0,
+            };
+            capture::publish_pin_history(
+                &common,
+                &worktree,
+                capture::PinHistory {
+                    canonical_worktree: worktree_text,
+                    canonical_prompt_path: prompt_text,
+                    plan_scope: scope,
+                    run_id: run_id.clone(),
+                    host: host.into(),
+                    dispatch_mode: mode.into(),
+                    effective_from_unix: start,
+                    effective_until_unix: unix_seconds_now(),
+                    source_receipt_sha256: None,
+                },
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("gal pipeline-preflight: cannot publish pin history: {error}");
+            return ExitCode::Error;
+        }
+    }
     if let Some(observation) = observation {
         observation.finish(receipt.exit_code(), serde_json::json!({"outcome":if receipt.passed() { "pass" } else { "refused" }, "receipt_text":content, "receipt_sha256":pipeline::usage::digest_bytes(content.as_bytes())}));
     }
@@ -1859,8 +2210,193 @@ pub(crate) fn cmd_pipeline_preflight_observed(
 
 #[cfg(test)]
 mod tests {
+    /// Writes a source plan and its prompt, then returns the failed parity row
+    /// and the freeze rows added for it, both from the production functions.
+    fn dedup_rows(
+        source_pass: &str,
+        source_files: [&str; 2],
+        prompt_files: [&str; 2],
+    ) -> (super::CheckOutcome, Vec<super::CheckOutcome>) {
+        let (first, second) = (format!("T-{:02}", 1), format!("T-{:02}", 2));
+        let probe = format!("TP-{:02}", 1);
+        let plan = |pass: &str, files: [&str; 2]| {
+            let [one, two] = files;
+            format!(
+                "# Contract\n\n## Requirements\n\n- [ ] R1 behavior\n\n## Tasks\n\n- [ ] {first} behavior\n{one}- [ ] {second} behavior\n{two}\n## Test Plan\n\n| ID | Type | Description | Covers | Criteria |\n| --- | --- | --- | --- | --- |\n| {probe} | unit | Behavior | {first}, {second} | [{{\"criterion_id\":\"behavior\",\"requirements\":[\"R1\"],\"gate_id\":\"verification\",\"pass_condition\":\"{pass}\",\"source_kind\":\"test\",\"target\":null,\"security\":null}}] |\n"
+            )
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let prompt_path = dir.path().join("contract.prompt.md");
+        let prompt = plan("works", prompt_files);
+        std::fs::write(
+            dir.path().join("contract.md"),
+            plan(source_pass, source_files),
+        )
+        .unwrap();
+        std::fs::write(&prompt_path, &prompt).unwrap();
+        let parity = crate::commands::prompt_check::criterion_source_parity(&prompt, &prompt_path)
+            .expect("the plan has a Criteria column");
+        assert_eq!(parity.state, super::CheckState::Fail, "{}", parity.summary);
+        let contract = crate::commands::test_plan_table::parse_criterion_contract(&prompt)
+            .unwrap()
+            .unwrap();
+        let rows = super::files_failure_rows(&parity, &contract.files(&prompt));
+        (parity, rows)
+    }
+
+    const DEDUP_VALID: &str = "  - **Files**: `product.txt`\n";
+    const DEDUP_BROKEN: &str = "  - **Files**: product.txt\n";
+
+    #[test]
+    fn canonical_preflight_dedup_same_files_error_adds_no_row() {
+        let (parity, rows) = dedup_rows(
+            "works",
+            [DEDUP_BROKEN, DEDUP_VALID],
+            [DEDUP_BROKEN, DEDUP_VALID],
+        );
+        assert!(
+            parity.summary.contains("invalid Files field"),
+            "{}",
+            parity.summary
+        );
+        assert!(rows.is_empty(), "{rows:?}");
+    }
+
+    #[test]
+    fn canonical_preflight_dedup_distinct_causes_keep_both_rows() {
+        let (parity, rows) = dedup_rows("differs", [DEDUP_VALID; 2], [DEDUP_BROKEN, DEDUP_VALID]);
+        assert!(
+            !parity.summary.contains("invalid Files field"),
+            "{}",
+            parity.summary
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].name, "criterion-membership-freeze");
+        assert_eq!(rows[0].state, super::CheckState::Fail);
+        assert!(
+            rows[0].summary.contains("invalid Files field"),
+            "{}",
+            rows[0].summary
+        );
+
+        // Files errors in two different tasks are two causes.
+        let (parity, rows) = dedup_rows(
+            "works",
+            [DEDUP_VALID, DEDUP_BROKEN],
+            [DEDUP_BROKEN, DEDUP_VALID],
+        );
+        assert!(
+            parity.summary.contains(&format!("T-{:02}", 2)),
+            "{}",
+            parity.summary
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].summary.contains(&format!("T-{:02}", 1)),
+            "{}",
+            rows[0].summary
+        );
+    }
+
+    #[test]
+    fn canonical_preflight_dedup_valid_files_adds_no_row() {
+        let (_, rows) = dedup_rows("differs", [DEDUP_VALID; 2], [DEDUP_VALID; 2]);
+        assert!(rows.is_empty(), "{rows:?}");
+    }
+
+    #[test]
+    fn pin_history_rejects_incomplete_and_invalid_arguments() {
+        for args in [
+            vec!["p.prompt.md", "--record-prior-pin", "old"],
+            vec!["p.prompt.md", "--effective-until", "10"],
+            vec!["p.prompt.md", "--record-prior-pin"],
+            vec![
+                "p.prompt.md",
+                "--record-prior-pin",
+                "old",
+                "--effective-until",
+            ],
+            vec![
+                "p.prompt.md",
+                "--record-prior-pin",
+                "old",
+                "--effective-until",
+                "bad",
+            ],
+            vec![
+                "p.prompt.md",
+                "--record-prior-pin",
+                "old",
+                "--effective-until",
+                "10",
+                "--terminal-reverify",
+            ],
+        ] {
+            assert!(
+                super::parse_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_err(),
+                "{args:?}"
+            );
+        }
+    }
     use super::*;
 
+    #[test]
+    fn historical_source_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        assert!(std::process::Command::new("git")
+            .current_dir(repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::create_dir_all(repo.join(".dev/plans")).unwrap();
+        let source = repo.join(".dev/plans/versions.md");
+        let prompt = repo.join(".dev/plans/versions.prompt.md");
+        let source_text = "# Versions\nfirst source\n";
+        let prompt_text = "# Versions\nfirst prompt\n";
+        std::fs::write(&source, source_text).unwrap();
+        std::fs::write(&prompt, prompt_text).unwrap();
+        let common = repo.join(".git");
+        let store = pipeline::report::EvidenceStore::open(&common).unwrap();
+        record_pipeline_run(
+            repo,
+            &prompt,
+            prompt_text.as_bytes(),
+            "versions-run",
+            "op-0123456789abcdef",
+        )
+        .unwrap();
+        let record = store.read("versions-run", "run").unwrap().content;
+        assert!(record["documentation_binding"].is_null());
+        for (kind, text) in [("source", source_text), ("prompt", prompt_text)] {
+            assert_eq!(record[format!("{kind}_snapshot")], text);
+            assert_eq!(
+                record[format!("{kind}_sha256")],
+                pipeline::usage::digest_bytes(text.as_bytes())
+            );
+        }
+
+        let task = format!("T-{:02}", 1usize);
+        let probe = format!("TP-{:02}", 1usize);
+        let criteria = r#"[{"criterion_id":"probe","requirements":["R1"],"gate_id":"gate","pass_condition":"works","source_kind":"test","target":null,"security":null}]"#;
+        let contract = format!(
+            "## Requirements\n- [ ] R1 behavior\n## Tasks\n- [ ] {task} behavior\n  - **Files**: `product.txt`\n## Test Plan\n| ID | Type | Description | Covers | Criteria |\n| --- | --- | --- | --- | --- |\n| {probe} | unit | probe | {task} | {criteria} |\n"
+        );
+        std::fs::write(repo.join("product.txt"), "product\n").unwrap();
+        let digest = freeze_criterion_manifest(repo, &prompt, &contract, "versions-run")
+            .unwrap()
+            .unwrap();
+        let manifest = store
+            .read("versions-run", &format!("criterion-manifest-{digest}"))
+            .unwrap()
+            .content;
+        assert_eq!(manifest["source_snapshot"], source_text);
+        assert_eq!(
+            manifest["source_sha256"],
+            pipeline::usage::digest_bytes(source_text.as_bytes())
+        );
+    }
     #[test]
     fn shared_verification_map_evaluator_accepts_complete_map_and_rejects_missing_layer() {
         let valid = minimal_prompt();
@@ -2083,6 +2619,317 @@ mod tests {
                 run_id: "99-7".into()
             }
         );
+    }
+
+    fn switch_fixture(dir: &Path, publish: bool) -> PathBuf {
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "fixture@example.invalid"],
+            vec!["config", "user.name", "Fixture"],
+        ] {
+            assert!(std::process::Command::new("git")
+                .current_dir(dir)
+                .args(&args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let prompt = PathBuf::from(".dev/plans/switch.prompt.md");
+        std::fs::create_dir_all(dir.join(".dev/plans")).unwrap();
+        let task = format!("T-{:02}", 1);
+        std::fs::write(
+            dir.join(&prompt),
+            format!("## Tasks\n- [ ] {task} — first\n"),
+        )
+        .unwrap();
+        let receipt = dir.join(".dev/pipeline/switch/preflight.receipt.md");
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(
+            &receipt,
+            "host: none\ndispatch_mode: routed\nrun_id: pin-run-1\n",
+        )
+        .unwrap();
+        if publish {
+            use super::super::usage_capture as capture;
+            let custody =
+                super::super::pipeline_driver::OperationCustody::acquire(dir, "switch").unwrap();
+            let scope = super::super::dispatch::required_scope(
+                &custody,
+                dir,
+                &dir.join(&prompt),
+                "task",
+                &task,
+                "implement",
+            )
+            .unwrap();
+            capture::publish_provider_attempt(
+                &custody,
+                &scope.key,
+                &scope.facts,
+                &scope.workdir,
+                "attempt-a",
+                &capture::ProviderRoute {
+                    resolved_mode: "routed".into(),
+                    host_identity: None,
+                    effective_route: None,
+                    route_sha256: None,
+                    reason: "configured-route".into(),
+                },
+            )
+            .unwrap();
+        }
+        prompt
+    }
+
+    #[test]
+    fn a_pin_switch_beside_a_bound_run_chain_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _cwd = TestCwd::enter(dir.path());
+        let prompt = switch_fixture(dir.path(), true);
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        let refused = pin_switch_refusal(&repo, &prompt, None, DispatchMode::Routed, "pin-run-2")
+            .expect("a new run beside a bound chain is refused");
+        assert!(refused.contains("pin-switch-refused"), "{refused}");
+        let host_switch = pin_switch_refusal(
+            &repo,
+            &prompt,
+            Some("codex"),
+            DispatchMode::HostSubagent,
+            "pin-run-1",
+        );
+        assert!(
+            host_switch.is_none(),
+            "a host and mode switch within the run is accepted"
+        );
+        assert!(pin_switch_refusal(
+            &repo,
+            &prompt,
+            Some("codex"),
+            DispatchMode::Routed,
+            "pin-run-1"
+        )
+        .is_none());
+        assert!(
+            pin_switch_refusal(&repo, &prompt, None, DispatchMode::Routed, "pin-run-1").is_none(),
+            "an unchanged pin is not a switch"
+        );
+    }
+
+    #[test]
+    fn a_pin_switch_without_any_bound_chain_is_allowed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _cwd = TestCwd::enter(dir.path());
+        let prompt = switch_fixture(dir.path(), false);
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        assert!(
+            pin_switch_refusal(&repo, &prompt, None, DispatchMode::Routed, "pin-run-2").is_none()
+        );
+    }
+
+    fn history_for_switch(
+        repo: &Path,
+        prompt: &Path,
+    ) -> Vec<super::super::usage_capture::PinHistory> {
+        use super::super::usage_capture as capture;
+        let common = super::super::usage::git_common_dir_in(repo).unwrap();
+        let tree = std::fs::canonicalize(repo).unwrap();
+        let path = std::fs::canonicalize(repo.join(prompt)).unwrap();
+        let fixed = capture::plan_evidence_run_id(&common, &tree, &path);
+        let store = pipeline::report::EvidenceStore::open(&common).unwrap();
+        capture::read_pin_history(
+            &store,
+            &fixed,
+            &capture::evidence_path_text(&tree),
+            &capture::evidence_path_text(&path),
+            &super::super::dispatch::resolve_scope(&path).unwrap(),
+            "pin-run-1",
+        )
+        .unwrap()
+    }
+
+    static PIN_HISTORY_TEST_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn run_pin_history_test_hook() {
+        let hook = PIN_HISTORY_TEST_HOOK.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[test]
+    fn pin_history_same_second_switch_is_refused_without_publishing() {
+        use super::super::usage_capture as capture;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let _cwd = TestCwd::enter(dir.path());
+        let prompt = switch_fixture(dir.path(), false);
+        std::fs::write(dir.path().join(&prompt), minimal_prompt()).unwrap();
+        let receipt = dir.path().join(".dev/pipeline/switch/preflight.receipt.md");
+        let original_receipt = std::fs::read(&receipt).unwrap();
+        let common = super::super::usage::git_common_dir_in(dir.path()).unwrap();
+        let tree = std::fs::canonicalize(dir.path()).unwrap();
+        let path = std::fs::canonicalize(dir.path().join(&prompt)).unwrap();
+        let record = capture::PinHistory {
+            canonical_worktree: capture::evidence_path_text(&tree),
+            canonical_prompt_path: capture::evidence_path_text(&path),
+            plan_scope: super::super::dispatch::resolve_scope(&path).unwrap(),
+            run_id: "pin-run-1".into(),
+            host: "claude".into(),
+            dispatch_mode: "routed".into(),
+            effective_from_unix: 0,
+            effective_until_unix: 0,
+            source_receipt_sha256: None,
+        };
+        *PIN_HISTORY_TEST_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let mut record = record;
+            loop {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                if now.subsec_millis() < 50 {
+                    record.effective_until_unix = now.as_secs();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            capture::publish_pin_history(&common, &tree, record).unwrap();
+        }));
+        let args = vec![
+            "pipeline-preflight".into(),
+            prompt.to_string_lossy().into_owned(),
+            "--host".into(),
+            "codex".into(),
+        ];
+        let result = cmd_pipeline_preflight_observed(
+            &args,
+            Some(super::super::report_capture::RunAssociation::Bound(
+                "pin-run-1".into(),
+            )),
+        );
+        assert!(matches!(result, ExitCode::Error));
+        let history = history_for_switch(dir.path(), &prompt);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].host, "claude");
+        assert_eq!(history[0].effective_until_unix, unix_seconds_now());
+        assert_eq!(std::fs::read(receipt).unwrap(), original_receipt);
+    }
+
+    #[test]
+    fn pin_history_host_switch_publishes_one_record() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _cwd = TestCwd::enter(dir.path());
+        let prompt = switch_fixture(dir.path(), false);
+        std::fs::write(dir.path().join(&prompt), minimal_prompt()).unwrap();
+        let args = vec![
+            "pipeline-preflight".into(),
+            prompt.to_string_lossy().into_owned(),
+            "--host".into(),
+            "codex".into(),
+        ];
+        cmd_pipeline_preflight_observed(
+            &args,
+            Some(super::super::report_capture::RunAssociation::Bound(
+                "pin-run-1".into(),
+            )),
+        );
+        let history = history_for_switch(dir.path(), &prompt);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].host, "none");
+        assert_eq!(read_pin(&prompt).unwrap().host.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn pin_history_none_switch_with_unresolved_attempt_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _cwd = TestCwd::enter(dir.path());
+        let prompt = switch_fixture(dir.path(), false);
+        let receipt = dir.path().join(".dev/pipeline/switch/preflight.receipt.md");
+        std::fs::write(
+            &receipt,
+            "host: codex\ndispatch_mode: routed\nrun_id: pin-run-1\n",
+        )
+        .unwrap();
+        let attempts = receipt.parent().unwrap().join("host-attempts");
+        std::fs::create_dir_all(&attempts).unwrap();
+        std::fs::write(attempts.join("a.json"), "{}").unwrap();
+        std::fs::write(attempts.join("a.log"), "terminal_state:  started\n").unwrap();
+        let args = vec![
+            "pipeline-preflight".into(),
+            prompt.to_string_lossy().into_owned(),
+        ];
+        assert!(matches!(
+            cmd_pipeline_preflight_observed(
+                &args,
+                Some(super::super::report_capture::RunAssociation::Bound(
+                    "pin-run-1".into()
+                ))
+            ),
+            ExitCode::Usage
+        ));
+        assert!(history_for_switch(dir.path(), &prompt).is_empty());
+    }
+
+    #[test]
+    fn pin_history_run_switch_with_evidence_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _cwd = TestCwd::enter(dir.path());
+        let prompt = switch_fixture(dir.path(), true);
+        assert!(pin_switch_refusal(
+            dir.path(),
+            &prompt,
+            Some("codex"),
+            DispatchMode::Routed,
+            "pin-run-2"
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn pin_history_terminal_reverify_publishes_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _cwd = TestCwd::enter(dir.path());
+        let prompt = switch_fixture(dir.path(), false);
+        let args = vec![
+            "pipeline-preflight".into(),
+            prompt.to_string_lossy().into_owned(),
+            "--terminal-reverify".into(),
+            "--host".into(),
+            "codex".into(),
+        ];
+        cmd_pipeline_preflight_observed(&args, None);
+        assert!(history_for_switch(dir.path(), &prompt).is_empty());
+    }
+
+    #[test]
+    fn pin_history_retry_after_receipt_write_failure_reuses_record() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _cwd = TestCwd::enter(dir.path());
+        let prompt = switch_fixture(dir.path(), false);
+        std::fs::write(dir.path().join(&prompt), minimal_prompt()).unwrap();
+        let receipt = dir.path().join(".dev/pipeline/switch/preflight.receipt.md");
+        let mut permissions = std::fs::metadata(&receipt).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&receipt, permissions.clone()).unwrap();
+        let args = vec![
+            "pipeline-preflight".into(),
+            prompt.to_string_lossy().into_owned(),
+            "--host".into(),
+            "codex".into(),
+        ];
+        let association = || {
+            Some(super::super::report_capture::RunAssociation::Bound(
+                "pin-run-1".into(),
+            ))
+        };
+        let first = cmd_pipeline_preflight_observed(&args, association());
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&receipt, permissions).unwrap();
+        assert!(matches!(first, ExitCode::Error));
+        let original = history_for_switch(dir.path(), &prompt);
+        assert_eq!(original.len(), 1);
+        cmd_pipeline_preflight_observed(&args, association());
+        assert_eq!(history_for_switch(dir.path(), &prompt), original);
+        assert_eq!(read_pin(&prompt).unwrap().host.as_deref(), Some("codex"));
     }
 
     struct TestCwd {
@@ -2611,5 +3458,79 @@ mod tests {
         );
         assert!(terminal.lines().any(|line| line == format!("gate: {gate}")));
         assert!(terminal.contains("- tasks-well-formed: owner (repair_id: none)"));
+    }
+}
+
+#[cfg(test)]
+mod trusted_proof_command_tests {
+    use super::super::documentation_verification::{
+        self,
+        trusted_proof_fixture::{plan, task_id, write_policy, write_repo, TRUSTED_ARGV},
+    };
+    use super::*;
+
+    const FOUR_FILES: [&str; 4] = [
+        "docs/structure/structure-map.ndjson",
+        "docs/workflows.md",
+        "docs/configuration.md",
+        "docs/setup.md",
+    ];
+
+    #[test]
+    fn trusted_proof_command_four_file_fixture_passes_criterion_freeze() {
+        let acceptance = format!("`{TRUSTED_ARGV}`");
+        let text = plan(&[(2, &FOUR_FILES, &acceptance)]);
+        let temp = tempfile::tempdir().unwrap();
+        let prompt = write_repo(temp.path(), &text, &FOUR_FILES);
+        write_policy(temp.path(), &[TRUSTED_ARGV]);
+        assert!(freeze_criterion_manifest(temp.path(), &prompt, &text, "")
+            .unwrap()
+            .is_none());
+        // The Acceptance proof command does not reach the parsed set.
+        let parsed: std::collections::BTreeSet<String> =
+            pipeline::task_spec::parse_plan_task_files(&text, &task_id(2))
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(
+            parsed,
+            FOUR_FILES.iter().map(|file| file.to_string()).collect()
+        );
+        assert!(!documentation_verification::documentation_path_matches(
+            "docs/",
+            "docs/structure/structure-map.ndjson"
+        ));
+    }
+
+    #[test]
+    fn trusted_proof_command_mixed_fixture_sets_agree_across_consumers() {
+        let files = ["crates/a/b.rs", "docs/my guide.md"];
+        let acceptance = format!("`{TRUSTED_ARGV}`");
+        let text = plan(&[(3, &files, &acceptance)]);
+        let temp = tempfile::tempdir().unwrap();
+        let prompt = write_repo(temp.path(), &text, &files);
+        write_policy(temp.path(), &[TRUSTED_ARGV]);
+        let task = task_id(3);
+        let expected: std::collections::BTreeSet<String> =
+            files.iter().map(|file| file.to_string()).collect();
+        let stripped = documentation_verification::without_trusted_proof_spans(temp.path(), &text);
+
+        assert!(freeze_criterion_manifest(temp.path(), &prompt, &text, "")
+            .unwrap()
+            .is_none());
+        // Plan consumers read the raw text. The proof command changes nothing.
+        let parsed: std::collections::BTreeSet<String> =
+            pipeline::task_spec::parse_plan_task_files(&text, &task)
+                .unwrap()
+                .into_iter()
+                .collect();
+        // A raw spec keeps the generic extraction over the stripped text.
+        let raw_spec: std::collections::BTreeSet<String> =
+            pipeline::task_spec::extract_affected_file_paths(&stripped, &task)
+                .into_iter()
+                .collect();
+        assert_eq!(parsed, expected);
+        assert_eq!(raw_spec, expected);
+        assert!(!parsed.iter().any(|path| path.contains("check.mjs")));
     }
 }

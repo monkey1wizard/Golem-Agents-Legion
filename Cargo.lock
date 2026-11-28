@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "gal-cli"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "dirs",
  "dispatch",

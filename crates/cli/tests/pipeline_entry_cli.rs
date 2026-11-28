@@ -503,8 +503,154 @@ fn missing_grant_fails_before_creating_authority_or_starting_provider() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("host-continuation-not-ready"), "{stderr}");
+    assert_pipeline_dir_holds_only_custody(&repo.path().join(".dev/pipeline"));
+    assert_eq!(fs::read_dir(plugin.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn carried_entry_invalid_route_does_not_create_custody() {
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        .current_dir(repo.path())
+        .args([
+            "pipeline",
+            ".dev/plans/plan.prompt.md",
+            "--require-codex-stop-v1",
+            "--executor",
+            "not-a-real-executor",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("executor"), "{stderr}");
+    assert!(!repo.path().join(".dev/pipeline").exists());
+}
+
+#[test]
+fn carried_entry_missing_grant_precedes_guarded_custody() {
+    let repo = TempDir::new().unwrap();
+    let plugin = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let prompt = repo.path().join(".dev/plans/plan.prompt.md");
+    fs::create_dir_all(prompt.parent().unwrap()).unwrap();
+    fs::write(&prompt, "## Tasks\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        .current_dir(repo.path())
+        .env("PLUGIN_DATA", plugin.path())
+        .args([
+            "pipeline",
+            "--require-codex-stop-v1",
+            prompt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("host-continuation-not-ready"), "{stderr}");
     assert!(!repo.path().join(".dev/pipeline").exists());
     assert_eq!(fs::read_dir(plugin.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn carried_entry_pinned_reentry_reaches_coordinator_before_grant_check() {
+    let repo = TempDir::new().unwrap();
+    let plugin = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let prompt = repo.path().join(".dev/plans/plan.prompt.md");
+    fs::create_dir_all(prompt.parent().unwrap()).unwrap();
+    fs::write(&prompt, "## Tasks\n").unwrap();
+    let root = repo.path().join(".dev/pipeline/plan");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("preflight.receipt.md"),
+        "run_id: fixture-run\nhost: codex\ndispatch_mode: host-subagent\n",
+    )
+    .unwrap();
+    fs::write(root.join("coordinator.json"), "invalid coordinator").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        .current_dir(repo.path())
+        .env("PLUGIN_DATA", plugin.path())
+        .args([
+            "pipeline",
+            "--require-codex-stop-v1",
+            prompt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("coordinator unavailable"), "{stderr}");
+    assert!(!stderr.contains("host-continuation-not-ready"), "{stderr}");
+}
+
+#[test]
+fn carried_entry_active_attempt_precedes_grant_check() {
+    let repo = TempDir::new().unwrap();
+    let plugin = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let prompt = repo.path().join(".dev/plans/plan.prompt.md");
+    fs::create_dir_all(prompt.parent().unwrap()).unwrap();
+    fs::write(&prompt, "## Tasks\n").unwrap();
+    let root = repo.path().join(".dev/pipeline/plan");
+    fs::create_dir_all(&root).unwrap();
+    let mut state =
+        pipeline::coordinator::CoordinatorState::new_legacy("plan", "hash", &tid(), "implement");
+    state.profile = pipeline::coordinator::ContinuationProfile::CodexStopV1;
+    state.active_attempt = Some(pipeline::coordinator::ActiveAttempt {
+        attempt_id: "attempt".into(),
+        task_id: tid(),
+        phase: "implement".into(),
+        process_id: None,
+        process_birth: None,
+        dispatch_claimed: false,
+        route_binding: None,
+    });
+    fs::write(
+        root.join("coordinator.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        .current_dir(repo.path())
+        .env("PLUGIN_DATA", plugin.path())
+        .args([
+            "pipeline",
+            "--require-codex-stop-v1",
+            prompt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("attempt"), "{stderr}");
+    assert!(!stderr.contains("host-continuation-not-ready"), "{stderr}");
+}
+
+fn assert_pipeline_dir_holds_only_custody(dir: &std::path::Path) {
+    if !dir.exists() {
+        return;
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    for file in &files {
+        let name = file.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.contains("lock") || name.contains("custody"),
+            "only custody files may exist before the grant check: {files:?}"
+        );
+    }
 }
 
 #[test]

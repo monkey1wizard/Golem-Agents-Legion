@@ -21,8 +21,14 @@ use tempfile::TempDir;
 /// Usage block the fake `agy` executor prints, in the form the agy parser maps.
 const AGY_USAGE: &str = r#"{"conversation_id":"176f1141-b606-47aa-a47b-76f2a6147623","status":"SUCCESS","usage":{"input_tokens":120,"output_tokens":30,"thinking_tokens":5,"cache_read_tokens":40,"total_tokens":150}}"#;
 
+/// How long the fake executor keeps running in the timeout mode. The timeout cases pass a 1 s
+/// timeout, so the child only has to outlive that limit.
+const TIMEOUT_CHILD_SLEEP_SECS: u32 = 3;
+
 /// Prefix of the stderr line that names the standalone run of one attempt.
 const STANDALONE_LINE: &str = "gal usage: standalone run ";
+
+const FIXTURE_ROSTER_VERSION: &str = "fixture-roster.v1";
 
 struct Harness {
     home: TempDir,
@@ -62,6 +68,14 @@ impl Harness {
             .status()
             .expect("git init runs");
         assert!(init.success(), "git init must succeed");
+
+        let conventions = repo.path().join("plugins/gal-core/conventions");
+        fs::create_dir_all(&conventions).expect("conventions dir");
+        fs::write(
+            conventions.join("governance-report.md"),
+            format!("Roster-Version: {FIXTURE_ROSTER_VERSION}\n"),
+        )
+        .expect("local roster file");
 
         Self {
             home,
@@ -167,7 +181,7 @@ fn assert_rows_belong_to_attempt(rows: &[Value], attempt_id: &str) {
 }
 
 #[test]
-fn standalone_dispatch_prints_run_id_and_report_lists_its_rows() {
+fn standalone_capture_records_local_roster_version() {
     let harness = Harness::new();
     let repo = harness.repo.path().to_path_buf();
     let spec = "## Tasks\n\n- [ ] T-SMOKE — Standalone dispatch usage probe\n";
@@ -196,6 +210,11 @@ fn standalone_dispatch_prints_run_id_and_report_lists_its_rows() {
         Some(0),
         "a completed fake attempt exits 0: stderr={stderr}"
     );
+
+    let store = pipeline::report::EvidenceStore::open(&repo.join(".git")).unwrap();
+    let run = store.read(&run_id, "run").unwrap();
+    assert_eq!(run.content["design_roster_version"], FIXTURE_ROSTER_VERSION);
+    assert_eq!(run.content.get("design_roster_reason"), Some(&Value::Null));
 
     let rows = harness.usage_rows(&run_id);
     assert_rows_belong_to_attempt(&rows, &attempt_id);
@@ -302,6 +321,67 @@ impl ReviewRepo {
             format!("host: claude\ndispatch_mode: host-subagent\nrun_id: {REVIEW_RUN}\n"),
         )
         .expect("pin receipt");
+        self.publish_pinned_run();
+        self.usage_fixture_write_view();
+    }
+
+    /// The gate writes the evidence view that the review reads. This fixture has no selectable
+    /// tests, so the gate itself does not pass.
+    fn usage_fixture_write_view(&self) {
+        let prompt = self.prompt().display().to_string();
+        let receipt = self.home.path().join("gate.receipt.md");
+        let receipt = receipt.display().to_string();
+        let output = self.gal(&["finalize-check", &prompt, "--receipt", &receipt]);
+        assert!(
+            self.root()
+                .join(format!(
+                    ".dev/pipeline/{REVIEW_PLAN}/finalize-review/evidence-view.md"
+                ))
+                .is_file(),
+            "the gate writes the view: {output:?}"
+        );
+    }
+
+    /// Publishes the pipeline run record that preflight writes before it pins a run.
+    /// Finalize selection refuses a pin whose original run was never published.
+    fn publish_pinned_run(&self) {
+        let head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(self.root())
+            .output()
+            .expect("git rev-parse runs");
+        assert!(head.status.success(), "git rev-parse HEAD must succeed");
+        let head = String::from_utf8(head.stdout).expect("utf-8 head");
+        let source = fs::read(self.root().join(format!(".dev/plans/{REVIEW_PLAN}.md")))
+            .expect("source plan");
+        let content = serde_json::json!({
+            "workload": "pipeline",
+            "worktree": self.root(),
+            "source_path": format!(".dev/plans/{REVIEW_PLAN}.md"),
+            "git_base": head.trim(),
+            "source_sha256": pipeline::usage::digest_bytes(&source),
+        });
+        pipeline::report::EvidenceStore::open(&self.root().join(".git"))
+            .expect("evidence store")
+            .publish(&pipeline::report::EvidenceRecord {
+                schema_version: 1,
+                event_id: "run".into(),
+                operation_id: "fixture".into(),
+                run_id: REVIEW_RUN.into(),
+                plan_generation: None,
+                task_id: None,
+                attempt_id: None,
+                parent_attempt_id: None,
+                phase: "pipeline".into(),
+                source_kind: "run".into(),
+                source_version: "1".into(),
+                recorded_at_unix_ms: 0,
+                content_hash: pipeline::usage::digest_bytes(
+                    &serde_json::to_vec(&content).expect("run content"),
+                ),
+                content,
+            })
+            .expect("publish pinned run");
     }
 
     /// Runs `gal pipeline` on the execution prompt. The run is pinned, so no route is read.
@@ -659,11 +739,12 @@ fn native_output(executor: &str) -> &'static str {
 }
 
 fn install_executor(harness: &Harness, executor: &str, mode: &str, lane: &str) {
+    let timeout_secs = if mode == "timeout" { 1 } else { 60 };
     fs::write(
         harness.home.path().join(".gal/config/config.json"),
         serde_json::json!({
             "executorRouting": {
-                "executors": {executor: {"model": "configured-model", "timeoutSecs": 1}},
+                "executors": {executor: {"model": "configured-model", "timeoutSecs": timeout_secs}},
                 "pipeline": {"AUDITOR": {"executor": executor}}
             }
         })
@@ -678,11 +759,12 @@ fn install_executor(harness: &Harness, executor: &str, mode: &str, lane: &str) {
         let script = format!(
             "if ($args -contains '--help' -or $args -contains '--version') {{ Write-Output 'fake help'; exit 0 }}\nif ($args -contains 'app-server') {{ exit 0 }}\n\
              if ('{mode}' -ne 'cancel') {{ [Console]::Out.WriteLine('{output}'); [Console]::Out.Flush() }}\n\
-             if ('{mode}' -eq 'timeout') {{ Start-Sleep -Seconds 20 }}\n\
+             if ('{mode}' -eq 'timeout') {{ Start-Sleep -Seconds {sleep_secs} }}\n\
              if ('{mode}' -eq 'failure') {{ exit 7 }}\n\
              if ('{mode}' -eq 'cancel') {{ exit 130 }}\n\
              if ('{mode}' -eq 'retry' -and !(Test-Path -LiteralPath '{marker}')) {{ [IO.File]::WriteAllText('{marker}', 'failed'); exit 7 }}\nexit 0\n",
-            marker = marker.display().to_string().replace('\'', "''")
+            marker = marker.display().to_string().replace('\'', "''"),
+            sleep_secs = TIMEOUT_CHILD_SLEEP_SECS,
         );
         fs::write(bin.join(format!("{executor}.ps1")), script).unwrap();
         fs::write(bin.join(format!("{executor}.cmd")), format!(
@@ -695,11 +777,12 @@ fn install_executor(harness: &Harness, executor: &str, mode: &str, lane: &str) {
         let script = format!(
             "#!/bin/sh\ncase \"$*\" in *--help*|*--version*|app-server*) exit 0;; esac\n\
              if [ '{mode}' != 'cancel' ]; then printf '%s\\n' '{output}'; fi\n\
-             if [ '{mode}' = 'timeout' ]; then sleep 20; fi\n\
+             if [ '{mode}' = 'timeout' ]; then sleep {sleep_secs}; fi\n\
              if [ '{mode}' = 'failure' ]; then exit 7; fi\n\
              if [ '{mode}' = 'cancel' ]; then exit 130; fi\n\
              if [ '{mode}' = 'retry' ] && [ ! -f '{marker}' ]; then touch '{marker}'; exit 7; fi\nexit 0\n",
-            marker = marker.display()
+            marker = marker.display(),
+            sleep_secs = TIMEOUT_CHILD_SLEEP_SECS,
         );
         let path = bin.join(executor);
         fs::write(&path, script).unwrap();
@@ -725,6 +808,7 @@ fn assert_executor_paths(executor: &str) {
     for lane in ["dispatch", "invoke"] {
         for mode in ["success", "failure", "retry", "timeout", "cancel"] {
             install_executor(&harness, executor, mode, lane);
+            let timeout_arg = if mode == "timeout" { "1" } else { "60" };
             for retry in 0..if mode == "retry" { 2 } else { 1 } {
                 let run = format!("matrix-{executor}-{mode}-{retry}");
                 let args = if lane == "dispatch" {
@@ -735,7 +819,7 @@ fn assert_executor_paths(executor: &str) {
                         "--task",
                         "usage-probe",
                         "--timeout",
-                        "1",
+                        timeout_arg,
                     ]
                 } else {
                     vec![
@@ -747,7 +831,7 @@ fn assert_executor_paths(executor: &str) {
                         "--run",
                         &run,
                         "--timeout",
-                        "1",
+                        timeout_arg,
                     ]
                 };
                 let output = harness.gal(
@@ -772,7 +856,8 @@ fn assert_executor_paths(executor: &str) {
                 assert_eq!(
                     output.status.code(),
                     Some(expected_exit),
-                    "{executor}/{lane}/{mode}: {stderr}"
+                    "{executor}/{lane}/{mode}: {stderr}\nstdout: {}",
+                    String::from_utf8_lossy(&output.stdout)
                 );
                 let records = usage_events(&common, &run);
                 assert_eq!(records.len(), 1, "{executor}/{lane}/{mode}: {stderr}");
@@ -830,8 +915,14 @@ fn assert_executor_paths(executor: &str) {
                     .any(|id| id.starts_with("expected-")));
                 let store = pipeline::report::EvidenceStore::open(&common).unwrap();
                 let record = store.read(&run, "run").unwrap();
-                assert!(record.content["design_roster_version"].is_null());
-                assert_eq!(record.content["design_roster_reason"], "roster-absent");
+                assert_eq!(
+                    record.content["design_roster_version"],
+                    FIXTURE_ROSTER_VERSION
+                );
+                assert_eq!(
+                    record.content.get("design_roster_reason"),
+                    Some(&Value::Null)
+                );
             }
         }
     }

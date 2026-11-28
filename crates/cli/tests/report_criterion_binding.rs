@@ -268,6 +268,71 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    fn prepare_task_repository(&self) {
+        let repo = self.repo.path();
+        let previous_head = git(repo, &["rev-parse", "HEAD"]);
+        fs::write(repo.join(".gitignore"), ".dev/\ntarget/\n").unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "").unwrap();
+        let lock = Command::new("cargo")
+            .current_dir(repo)
+            .args(["generate-lockfile", "--offline"])
+            .output()
+            .unwrap();
+        assert!(lock.status.success(), "{lock:?}");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", "fixture package"]);
+        let base = git(repo, &["rev-parse", "HEAD"]);
+        fs::write(
+            repo.join("src/lib.rs"),
+            format!("#[test]\n{} fixture_case() {{}}\n", "fn"),
+        )
+        .unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", "fixture case"]);
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let text = fs::read_to_string(&self.prompt).unwrap().replace(
+            &format!("Task Final Commit: {previous_head}"),
+            &format!("Task Base Commit: {base}\nTask Final Commit: {head}"),
+        );
+        fs::write(&self.prompt, text).unwrap();
+    }
+}
+
+#[test]
+fn canonical_freeze_keeps_membership_and_artifact_binding() {
+    let fixture = Fixture::new(false);
+    fixture.prepare_task_repository();
+    let text = fs::read_to_string(&fixture.prompt)
+        .unwrap()
+        .replace("`product.txt`", "`product.txt`: see `helper`");
+    fs::write(&fixture.prompt, text).unwrap();
+    let output = fixture.run("pass", "test");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let phases = fixture.phases();
+    assert_eq!(
+        fixture.status(&phases[0], "behavior"),
+        CriterionStatus::Pass
+    );
+    assert_eq!(
+        phases[0].content["criterion_results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
 #[test]
 fn every_test_plan_row_contributes_to_the_shared_criterion() {
     for (mode, expected) in [
@@ -276,6 +341,7 @@ fn every_test_plan_row_contributes_to_the_shared_criterion() {
         ("not-run", CriterionStatus::Unverified),
     ] {
         let fixture = Fixture::new(false);
+        fixture.prepare_task_repository();
         let output = fixture.run(mode, "test");
         assert!(
             output.status.success(),
@@ -308,6 +374,7 @@ fn malformed_combinations_and_changed_bindings_are_rejected_and_retained() {
         "shrink",
     ] {
         let fixture = Fixture::new(false);
+        fixture.prepare_task_repository();
         let output = fixture.run(mode, "test");
         assert!(!output.status.success(), "{mode} was accepted");
         let phases = fixture.phases();
@@ -332,6 +399,7 @@ fn malformed_combinations_and_changed_bindings_are_rejected_and_retained() {
 #[test]
 fn independent_criteria_keep_first_results_and_supersede_after_artifact_changes() {
     let fixture = Fixture::new(true);
+    fixture.prepare_task_repository();
     let output = fixture.run("fail", "test");
     assert!(
         output.status.success(),
@@ -361,6 +429,7 @@ fn independent_criteria_keep_first_results_and_supersede_after_artifact_changes(
 #[test]
 fn artifact_changes_during_verification_cannot_yield_a_valid_pass() {
     let fixture = Fixture::new(false);
+    fixture.prepare_task_repository();
     let output = fixture.run("artifact-change", "test");
     assert!(!output.status.success());
     let phases = fixture.phases();
@@ -379,6 +448,7 @@ fn artifact_changes_during_verification_cannot_yield_a_valid_pass() {
 #[test]
 fn frozen_artifact_sets_cannot_shrink_and_non_test_mappings_are_not_test_obligations() {
     let fixture = Fixture::new(true);
+    fixture.prepare_task_repository();
     let text = fs::read_to_string(&fixture.prompt).unwrap();
     let text = text
         .lines()
@@ -438,6 +508,7 @@ fn frozen_artifact_sets_cannot_shrink_and_non_test_mappings_are_not_test_obligat
 fn missing_and_empty_membership_preserve_version_one_dispatch() {
     for run in ["no-membership", "empty-membership"] {
         let fixture = Fixture::new(false);
+        fixture.prepare_task_repository();
         fs::write(
             fixture
                 .repo
@@ -497,6 +568,7 @@ fn missing_and_empty_membership_preserve_version_one_dispatch() {
 #[test]
 fn criterion_facts_do_not_change_consumer_decisions_and_legacy_receipts_cannot_pass_criteria() {
     let fixture = Fixture::new(false);
+    fixture.prepare_task_repository();
     let baseline = [
         fixture.consumer("pipeline-converge-check"),
         fixture.consumer("pipeline-handback-check"),

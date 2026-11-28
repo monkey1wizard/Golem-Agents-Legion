@@ -42,7 +42,7 @@ If the loaded runtime adapter directives conflict with plan instructions, follow
 
 The plan was approved by a human. Your job is execution, not redesign.
 
-When the orchestrator owns the task's full regression, run focused verification and any required `cargo build --workspace --tests` only. Record the full regression as `NotRun` and leave it to the orchestrator.
+When the orchestrator owns the task's full regression, run focused verification only. Run cargo check -p <changed-crate> --tests on each changed crate and no other crate. Record the full regression as NotRun and leave it to the orchestrator.
 
 - If the plan says "use library X" → use library X
 - If the plan says "create file at path Y" → create at path Y
@@ -152,8 +152,8 @@ If any step requires deviation:
 ## Step 5: Final Verification
 
 After all steps complete:
-1. Run the full success criteria checklist from the plan
-2. Verify the build passes
+1. Run focused checks only: cargo check -p <changed-crate> --tests on each changed crate.
+2. The full success criteria move to goal verification, which the orchestrator owns. Do not run them here.
 3. Update plan's `## Status` to reflect completion
 4. List any deviations for auditor awareness
 </execution_flow>

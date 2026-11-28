@@ -7,11 +7,30 @@
 //! Protected Path and no dependency manifest, and every authoritative check
 //! command must pass. An empty change set is `not-run`, never `pass`.
 //!
+//! The declared `cargo test` commands are not launched. The test engine runs one
+//! selection on the working copy and every such command gets the result of that one
+//! run. Without earlier failed units the run is a reproduction: it selects the units
+//! that the diff from `refs/gal/last-good` to a snapshot of the working tree
+//! affects, or every unit when that ref does not exist or is no ancestor of `HEAD`.
+//! With earlier failed units it is a reverification: those units plus the units that
+//! the diff from `HEAD` to the snapshot affects. Every other command runs unchanged.
+//!
 //! Limits come from the `quickfix` key of `~/.gal/config/config.json`. A missing
 //! file or key means the defaults. A malformed key is an error with no fallback.
 
+use super::cargo_test_commands::{
+    cargo_impact_graph, number_units, CargoImpactSelection, SelectionUnit, UnitKind,
+};
 use super::finalize_check::{
     locate_authoritative_commands, run_command_verbatim, CheckOutcome, CheckState, Receipt,
+};
+use super::finalize_scope::is_test_command;
+use super::quickfix_run::snapshot_tree;
+use super::test_engine::{run_selected, testrun_ledger_id_covers, Issue, IssueKind, RunMode};
+use super::test_engine_build::ebuild_worktree_is_clean;
+use super::test_engine_selection::{
+    affected_units, failed_selection_units, issue_from_text, run_selection, select_failures_from,
+    selection_doc_units_issue, selection_empty_after_removals_issue, Selection, SelectionRequest,
 };
 use gal_engine::ExitCode;
 use regex::Regex;
@@ -19,12 +38,19 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_MAX_FILES: u64 = 3;
 const DEFAULT_MAX_LINES: u64 = 50;
 const DEFAULT_MAX_ATTEMPTS: u64 = 2;
 const DEFAULT_RECEIPT: &str = ".dev/pipeline/quickfix/check.receipt.md";
+/// The fixed plan scope of the quickfix lane. A caller's receipt path never changes it.
+const QUICKFIX_SCOPE: &str = "quickfix";
 const DEPENDENCY_FILE_NAMES: [&str; 3] = ["Cargo.toml", "Cargo.lock", "package-lock.json"];
+/// The commit that a reproduction diffs from.
+const LAST_GOOD_REF: &str = "refs/gal/last-good";
+const MAX_ISSUE_DETAIL_CHARS: usize = 300;
 
 /// Limits and switches of the quickfix lane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +150,10 @@ pub(crate) struct QuickfixEvaluation {
     pub(crate) file_count: usize,
     pub(crate) line_count: u64,
     pub(crate) config: QuickfixConfig,
+    pub(crate) touched_protected_paths: Vec<String>,
+    /// The selected test units that failed or got no result. `None` when the test
+    /// engine established nothing, as when no test command ran.
+    pub(crate) failed_units: Option<Vec<SelectionUnit>>,
 }
 
 impl QuickfixEvaluation {
@@ -296,6 +326,18 @@ fn is_under_protected_path(path: &str, entry: &str) -> bool {
     path == entry || path.starts_with(&format!("{entry}/"))
 }
 
+fn touched_paths(changed: &BTreeSet<String>, protected: &[String]) -> Vec<String> {
+    changed
+        .iter()
+        .filter(|path| {
+            protected
+                .iter()
+                .any(|entry| is_under_protected_path(path, entry))
+        })
+        .cloned()
+        .collect()
+}
+
 fn is_dependency_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     DEPENDENCY_FILE_NAMES.contains(&name)
@@ -338,41 +380,415 @@ fn restricted_paths_check(name: &str, what: &str, offenders: Vec<String>) -> Che
     }
 }
 
-fn command_checks(project_md: Option<&str>) -> Vec<CheckOutcome> {
-    let commands = project_md.and_then(locate_authoritative_commands);
-    match commands {
-        None => vec![check(
-            "authoritative-command",
-            CheckState::NotRun,
-            "no <!-- gal:authoritative-check --> json fence in committed .dev/project.md"
-                .to_string(),
-        )],
-        Some(commands) if commands.is_empty() => vec![check(
-            "authoritative-command",
-            CheckState::NotRun,
-            "authoritative-check fence has an empty command array".to_string(),
-        )],
-        Some(commands) => commands
-            .iter()
-            .map(|command| {
-                let (passed, summary) = run_command_verbatim(command);
-                CheckOutcome {
-                    name: "authoritative-command".to_string(),
-                    command: Some(command.clone()),
-                    state: if passed {
-                        CheckState::Pass
-                    } else {
-                        CheckState::Fail
-                    },
-                    summary: if passed {
-                        summary
-                    } else {
-                        format!("command failed: {command}; {summary}")
-                    },
-                }
-            })
-            .collect(),
+/// Write the working tree of the repository that holds `repo` as a tree object. The
+/// temporary index sits in a new directory under the system temp directory, which is
+/// removed before this returns.
+pub(crate) fn quickfix_scratch_snapshot(repo: &Path) -> Result<String, String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = quickfix_repository_root(repo)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let scratch = std::env::temp_dir().join(format!(
+        "gal-quickfix-snapshot-{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&scratch)
+        .map_err(|error| format!("cannot create {}: {error}", scratch.display()))?;
+    let tree = snapshot_tree(&root, &scratch);
+    let _ = std::fs::remove_dir_all(&scratch);
+    tree
+}
+
+fn git_line(repo: &Path, args: &[&str]) -> Result<String, String> {
+    Ok(String::from_utf8_lossy(&run_git(repo, args)?)
+        .trim()
+        .to_string())
+}
+
+fn quickfix_repository_root(repo: &Path) -> Result<PathBuf, String> {
+    git_line(repo, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
+}
+
+/// The test selection of one quickfix evaluation.
+struct QuickfixTestPlan {
+    mode: RunMode,
+    base: String,
+    selection: Selection,
+    /// Changed paths that no package owns and that are no document.
+    skipped: BTreeSet<String>,
+    /// Why these units are selected.
+    scope: String,
+}
+
+/// Leaves out the issues of the documentation check units. An unclassified path moves to
+/// `skipped`, and while a path is skipped the empty selection that it leaves is no issue.
+fn quickfix_map_issues(issues: Vec<Issue>, skipped: &mut BTreeSet<String>) -> Vec<Issue> {
+    let mut kept = Vec::new();
+    for issue in issues {
+        if selection_doc_units_issue(&issue) {
+            continue;
+        }
+        match (&issue.kind, &issue.path) {
+            (IssueKind::UnclassifiedPath, Some(path)) => {
+                skipped.insert(path.clone());
+            }
+            _ => kept.push(issue),
+        }
     }
+    if !skipped.is_empty() {
+        kept.retain(|issue| !selection_empty_after_removals_issue(issue));
+    }
+    kept
+}
+
+/// The commit of the last-good ref when it is an ancestor of `HEAD`, else why it is
+/// no usable base.
+fn usable_last_good(root: &Path) -> Result<String, String> {
+    let revision = format!("{LAST_GOOD_REF}^{{commit}}");
+    let commit = git_line(root, &["rev-parse", "--verify", "--quiet", &revision])
+        .map_err(|_| format!("{LAST_GOOD_REF} does not exist"))?;
+    run_git(root, &["merge-base", "--is-ancestor", &commit, "HEAD"])
+        .map_err(|_| format!("{LAST_GOOD_REF} ({commit}) is not an ancestor of HEAD"))?;
+    Ok(commit)
+}
+
+/// Every test target of the working copy.
+fn every_unit_selection(root: &Path, reason: &str) -> Selection {
+    let loaded = Command::new("cargo")
+        .current_dir(root)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ])
+        .output()
+        .map_err(|error| format!("cannot run cargo metadata: {error}"))
+        .and_then(|output| {
+            if !output.status.success() {
+                return Err(format!(
+                    "cargo metadata failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .map_err(|error| format!("cargo metadata is not JSON: {error}"))
+        })
+        .and_then(|metadata| cargo_impact_graph(root, &metadata));
+    let mut selection = Selection::default();
+    match loaded {
+        Ok(graph) => {
+            selection.units = affected_units(&graph, &CargoImpactSelection::empty(), Some(reason));
+        }
+        Err(error) => selection
+            .issues
+            .push(issue_from_text(&format!("scope-gap: {error}"))),
+    }
+    selection
+}
+
+/// Select the test units for the working tree `snapshot`. Without `earlier` failed
+/// units this is a reproduction, otherwise a reverification.
+fn quickfix_test_plan(
+    root: &Path,
+    snapshot: &str,
+    earlier: Option<&[SelectionUnit]>,
+) -> Result<QuickfixTestPlan, String> {
+    let head = git_line(root, &["rev-parse", "HEAD"])?;
+    let (mode, base, mut selection, scope) = match earlier {
+        Some(failed) => (
+            RunMode::Failures,
+            head.clone(),
+            select_failures_from(root, &head, snapshot, failed, false),
+            format!(
+                "reverification of {} earlier failed unit(s) plus the units that the diff \
+                 {head}..{snapshot} affects",
+                failed.len()
+            ),
+        ),
+        None => match usable_last_good(root) {
+            Ok(commit) => {
+                let selection = run_selection(&SelectionRequest {
+                    root,
+                    mode: RunMode::Affected,
+                    prompt: None,
+                    task: None,
+                    base: Some(&commit),
+                    head: Some(snapshot),
+                    previous: None,
+                });
+                let scope = format!(
+                    "reproduction of the units that the diff {commit}..{snapshot} from \
+                     {LAST_GOOD_REF} affects"
+                );
+                (RunMode::Affected, commit, selection, scope)
+            }
+            Err(reason) => (
+                RunMode::Affected,
+                head.clone(),
+                every_unit_selection(root, &reason),
+                format!("reproduction of every unit, because {reason}"),
+            ),
+        },
+    };
+    selection
+        .units
+        .retain(|unit| unit.kind != UnitKind::Command);
+    number_units(&mut selection.units);
+    let mut skipped = BTreeSet::new();
+    let issues = std::mem::take(&mut selection.issues);
+    selection.issues = quickfix_map_issues(issues, &mut skipped);
+    Ok(QuickfixTestPlan {
+        mode,
+        base,
+        selection,
+        skipped,
+        scope,
+    })
+}
+
+/// The head of the engine run. A clean working tree has the content of `HEAD`, and the
+/// engine can check out only a commit when the working copy is not the tested version.
+fn engine_run_head(root: &Path, snapshot: &str) -> Result<String, String> {
+    if ebuild_worktree_is_clean(root) {
+        git_line(root, &["rev-parse", "HEAD"])
+    } else {
+        Ok(snapshot.to_string())
+    }
+}
+
+/// What the one engine run of the declared test commands established.
+struct EngineTestResult {
+    state: CheckState,
+    summary: String,
+    failed_units: Option<Vec<SelectionUnit>>,
+}
+
+/// A summary that stays inside one receipt table cell.
+fn receipt_cell(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .replace('|', "\\|")
+}
+
+fn quickfix_issue_line(issue: &Issue) -> String {
+    let detail: String = [&issue.unit_id, &issue.path, &issue.symbol, &issue.detail]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_ISSUE_DETAIL_CHARS)
+        .collect();
+    format!("{} {detail}", issue.kind.as_str())
+}
+
+/// Select and run the tests of the working tree `snapshot` once through the test engine.
+fn run_engine_tests(
+    repo: &Path,
+    snapshot: &str,
+    earlier: Option<&[SelectionUnit]>,
+) -> EngineTestResult {
+    try_engine_tests(repo, snapshot, earlier).unwrap_or_else(|error| EngineTestResult {
+        state: CheckState::NotRun,
+        summary: receipt_cell(&format!("test engine: {error}")),
+        failed_units: None,
+    })
+}
+
+fn try_engine_tests(
+    repo: &Path,
+    snapshot: &str,
+    earlier: Option<&[SelectionUnit]>,
+) -> Result<EngineTestResult, String> {
+    let root = quickfix_repository_root(repo)?;
+    let QuickfixTestPlan {
+        mode,
+        base,
+        selection,
+        mut skipped,
+        scope,
+    } = quickfix_test_plan(&root, snapshot, earlier)?;
+    if selection.units.is_empty() && selection.issues.is_empty() {
+        let skipped: Vec<String> = skipped.into_iter().collect();
+        return Ok(EngineTestResult {
+            state: CheckState::Pass,
+            summary: receipt_cell(&format!(
+                "test engine: no test unit selected; scope: {scope}; unclassified paths \
+                 skipped [{}]",
+                skipped.join(", ")
+            )),
+            failed_units: Some(Vec::new()),
+        });
+    }
+    let head = engine_run_head(&root, snapshot)?;
+    let (record, input) = run_selected(
+        &root,
+        None,
+        mode,
+        Some(&base),
+        Some(&head),
+        selection,
+        &|line| eprintln!("{line}"),
+    )?;
+    let issues = quickfix_map_issues(input.issues.clone(), &mut skipped);
+    // A listing result is no selection unit. Its failure comes with an issue of the run.
+    let results: Vec<(&str, &str)> = input
+        .units
+        .iter()
+        .filter(|unit| !unit.unit_id.starts_with("list-"))
+        .map(|unit| (unit.unit_id.as_str(), unit.status.as_str()))
+        .collect();
+    let (broken, unrun, unmatched) = failed_selection_units(&results, &input.selection);
+    let run_dir = record.parent().unwrap_or(&record);
+    let failed_lines: Vec<String> = broken
+        .iter()
+        .chain(&unrun)
+        .map(|unit| {
+            let outputs: Vec<String> = results
+                .iter()
+                .filter(|(id, status)| {
+                    !matches!(*status, "passed" | "skipped")
+                        && testrun_ledger_id_covers(id, &unit.id)
+                })
+                .map(|(id, status)| {
+                    let log = run_dir.join("units").join(id).join("stdout.log");
+                    format!("{status}, output {}", log.display())
+                })
+                .collect();
+            let outcome = if outputs.is_empty() {
+                "no result".to_string()
+            } else {
+                outputs.join(", ")
+            };
+            format!("{} `{}` ({outcome})", unit.id, unit.command)
+        })
+        .collect();
+    let issue_lines: Vec<String> = issues
+        .iter()
+        .chain(&unmatched)
+        .map(quickfix_issue_line)
+        .collect();
+    let durations: Vec<String> = input
+        .units
+        .iter()
+        .filter(|unit| !unit.unit_id.starts_with("list-"))
+        .map(|unit| {
+            let command = input
+                .selection
+                .iter()
+                .find(|selected| testrun_ledger_id_covers(&unit.unit_id, &selected.id))
+                .map_or("-", |selected| selected.command.as_str());
+            let case = input
+                .cases
+                .get(&unit.unit_id)
+                .map_or_else(String::new, |case| format!(" {case}"));
+            let cited = if input.citations.contains_key(&unit.unit_id) {
+                " cited"
+            } else {
+                ""
+            };
+            format!(
+                "{} `{command}`{case} {}{cited} {} ms",
+                unit.unit_id, unit.status, unit.elapsed_ms
+            )
+        })
+        .collect();
+    let state = if broken.is_empty() && unrun.is_empty() && issue_lines.is_empty() {
+        CheckState::Pass
+    } else {
+        CheckState::Fail
+    };
+    let skipped: Vec<String> = skipped.into_iter().collect();
+    // The problems come first, so a bounded copy of this summary keeps them.
+    let summary = format!(
+        "test engine: failed units [{}]; issues [{}]; scope: {scope}; run record {}; unit \
+         durations [{}]; unclassified paths skipped [{}]",
+        failed_lines.join("; "),
+        issue_lines.join("; "),
+        record.display(),
+        durations.join("; "),
+        skipped.join(", ")
+    );
+    Ok(EngineTestResult {
+        state,
+        summary: receipt_cell(&summary),
+        failed_units: Some(broken.into_iter().chain(unrun).collect()),
+    })
+}
+
+fn command_row(command: &str, state: CheckState, summary: String) -> CheckOutcome {
+    let summary = if state == CheckState::Fail {
+        format!("command failed: {command}; {summary}")
+    } else {
+        summary
+    };
+    CheckOutcome {
+        name: "authoritative-command".to_string(),
+        command: Some(command.to_string()),
+        state,
+        summary,
+    }
+}
+
+fn unrunnable_commands(reason: &str) -> (Vec<CheckOutcome>, Option<Vec<SelectionUnit>>) {
+    let row = check(
+        "authoritative-command",
+        CheckState::NotRun,
+        reason.to_string(),
+    );
+    (vec![row], None)
+}
+
+/// One row per declared command, plus the failed test units. `run_tests` runs at most
+/// once, and every test command gets its result.
+fn command_checks(
+    project_md: Option<&str>,
+    run_tests: impl FnOnce() -> EngineTestResult,
+) -> (Vec<CheckOutcome>, Option<Vec<SelectionUnit>>) {
+    let commands = match project_md.and_then(locate_authoritative_commands) {
+        None => {
+            return unrunnable_commands(
+                "no <!-- gal:authoritative-check --> json fence in committed .dev/project.md",
+            )
+        }
+        Some(commands) if commands.is_empty() => {
+            return unrunnable_commands("authoritative-check fence has an empty command array")
+        }
+        Some(commands) => commands,
+    };
+    let mut run_tests = Some(run_tests);
+    let mut tests: Option<EngineTestResult> = None;
+    let mut rows = Vec::new();
+    for command in &commands {
+        if is_test_command(command) {
+            if let Some(run) = run_tests.take() {
+                tests = Some(run());
+            }
+            if let Some(result) = &tests {
+                rows.push(command_row(
+                    command,
+                    result.state.clone(),
+                    result.summary.clone(),
+                ));
+            }
+        } else {
+            let (passed, summary) = run_command_verbatim(command);
+            let state = if passed {
+                CheckState::Pass
+            } else {
+                CheckState::Fail
+            };
+            rows.push(command_row(command, state, summary));
+        }
+    }
+    (rows, tests.and_then(|result| result.failed_units))
 }
 
 /// Evaluate `changed` (repo-relative, `/`-separated) against the quickfix gate.
@@ -380,10 +796,15 @@ fn command_checks(project_md: Option<&str>) -> Vec<CheckOutcome> {
 /// Check commands run in the process working directory, which the caller keeps
 /// at `repo`. Scope checks always run. The check commands run only when every
 /// scope check passed, otherwise they are recorded as `not-run`.
+///
+/// The tests run for the working tree `snapshot`. `earlier` holds the failed units of
+/// an earlier evaluation and makes this one a reverification.
 pub(crate) fn evaluate_change_set(
     repo: &Path,
     config: &QuickfixConfig,
     changed: &BTreeSet<String>,
+    snapshot: &str,
+    earlier: Option<&[SelectionUnit]>,
 ) -> QuickfixEvaluation {
     let mut checks = Vec::new();
     let file_count = changed.len();
@@ -400,6 +821,8 @@ pub(crate) fn evaluate_change_set(
             file_count,
             line_count,
             config: config.clone(),
+            touched_protected_paths: Vec::new(),
+            failed_units: None,
         };
     }
 
@@ -429,6 +852,7 @@ pub(crate) fn evaluate_change_set(
         )),
     }
 
+    let mut touched_protected_paths = Vec::new();
     match &project_md {
         Ok(text) if !has_protected_paths_heading(text) => checks.push(check(
             "protected-paths",
@@ -437,20 +861,16 @@ pub(crate) fn evaluate_change_set(
         )),
         Ok(text) => {
             let protected = parse_protected_paths(text);
-            let offenders = changed
-                .iter()
-                .filter(|path| {
-                    protected
-                        .iter()
-                        .any(|entry| is_under_protected_path(path, entry))
-                })
-                .cloned()
-                .collect();
-            checks.push(restricted_paths_check(
-                "protected-paths",
-                "Protected Path(s)",
-                offenders,
-            ));
+            touched_protected_paths = touched_paths(changed, &protected);
+            let summary = if touched_protected_paths.is_empty() {
+                "no Protected Path(s) touched".to_string()
+            } else {
+                format!(
+                    "Protected Path(s) touched (arch-review required): {}",
+                    touched_protected_paths.join(", ")
+                )
+            };
+            checks.push(check("protected-paths", CheckState::Pass, summary));
         }
         Err(error) => checks.push(check(
             "protected-paths",
@@ -469,8 +889,13 @@ pub(crate) fn evaluate_change_set(
             .collect(),
     ));
 
+    let mut failed_units = None;
     if checks.iter().all(|c| c.state == CheckState::Pass) {
-        checks.extend(command_checks(project_md.as_ref().ok().map(String::as_str)));
+        let (rows, failed) = command_checks(project_md.as_ref().ok().map(String::as_str), || {
+            run_engine_tests(repo, snapshot, earlier)
+        });
+        checks.extend(rows);
+        failed_units = failed;
     } else {
         checks.push(check(
             "authoritative-command",
@@ -484,6 +909,8 @@ pub(crate) fn evaluate_change_set(
         file_count,
         line_count,
         config: config.clone(),
+        touched_protected_paths,
+        failed_units,
     }
 }
 
@@ -526,6 +953,10 @@ fn parse_receipt_argument(args: &[String]) -> Result<PathBuf, String> {
         match arg.as_str() {
             "--receipt" => {
                 let value = iter.next().ok_or("--receipt requires a path")?;
+                super::dispatch::reject_tracked_receipt_path(
+                    value,
+                    &std::env::current_dir().map_err(|e| e.to_string())?,
+                )?;
                 receipt = Some(PathBuf::from(value));
             }
             other => return Err(format!("unexpected argument '{other}'")),
@@ -535,15 +966,22 @@ fn parse_receipt_argument(args: &[String]) -> Result<PathBuf, String> {
 }
 
 fn write_receipt(path: &Path, content: &str) -> Result<(), String> {
-    super::report_capture::write_gate_receipt("quickfix", "default", path, content, || {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                format!("cannot create receipt dir {}: {error}", parent.display())
-            })?;
-        }
-        std::fs::write(path, content)
-            .map_err(|error| format!("cannot write receipt {}: {error}", path.display()))
-    })
+    super::report_capture::write_gate_receipt(
+        "quickfix",
+        "default",
+        path,
+        content,
+        Some(QUICKFIX_SCOPE),
+        || {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    format!("cannot create receipt dir {}: {error}", parent.display())
+                })?;
+            }
+            std::fs::write(path, content)
+                .map_err(|error| format!("cannot write receipt {}: {error}", path.display()))
+        },
+    )
 }
 
 fn render_config_failure(error: &str) -> String {
@@ -603,7 +1041,15 @@ pub(crate) fn cmd_quickfix_check(args: &[String]) -> ExitCode {
         }
     }
 
-    let evaluation = evaluate_change_set(&repo, &config, &changed);
+    let snapshot = match quickfix_scratch_snapshot(&repo) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("gal quickfix-check: {error}");
+            return ExitCode::Error;
+        }
+    };
+
+    let evaluation = evaluate_change_set(&repo, &config, &changed, &snapshot, None);
     if let Err(error) = write_receipt(&receipt_path, &render_quickfix_receipt(&evaluation)) {
         eprintln!("gal quickfix-check: {error}");
         return ExitCode::Error;
@@ -624,7 +1070,262 @@ pub(crate) fn cmd_quickfix_check(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate_scope_uses_resolved_target() {
+        // The lane scope is fixed, so a receipt under another directory changes nothing.
+        for (closed, captured) in [("quickfix", [false, false]), ("elsewhere", [true, true])] {
+            let observed =
+                crate::commands::report_capture::probe_gate_scope(closed, |_, receipt| {
+                    super::cmd_quickfix_check(&[
+                        "quickfix-check".into(),
+                        "--receipt".into(),
+                        receipt.into(),
+                    ]);
+                });
+            assert_eq!(observed, captured, "{closed}");
+        }
+    }
     use super::*;
+
+    #[test]
+    fn touched_paths_include_exact_and_children_but_not_siblings() {
+        let changed = [
+            "plugins/rules",
+            "plugins/rules/a.md",
+            "plugins/rules-x/a.md",
+            "other",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(
+            touched_paths(&changed, &["plugins/rules/".into()]),
+            vec!["plugins/rules", "plugins/rules/a.md"]
+        );
+        assert!(touched_paths(&changed, &[]).is_empty());
+    }
+
+    struct EngineRepo {
+        temp: tempfile::TempDir,
+    }
+
+    impl EngineRepo {
+        /// A committed workspace of the packages `a`, `b` and `c`, one library each.
+        fn engine_repo_new() -> Self {
+            let repo = EngineRepo {
+                temp: tempfile::tempdir().unwrap(),
+            };
+            repo.engine_repo_git(&["init", "-q", "-b", "main"]);
+            repo.engine_repo_git(&["config", "user.email", "t@t"]);
+            repo.engine_repo_git(&["config", "user.name", "t"]);
+            repo.engine_repo_git(&["config", "commit.gpgsign", "false"]);
+            repo.engine_repo_write(
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+            );
+            for name in ["a", "b", "c"] {
+                repo.engine_repo_write(
+                    &format!("crates/{name}/Cargo.toml"),
+                    &format!(
+                        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                    ),
+                );
+                repo.engine_repo_change(name, 1);
+            }
+            repo.engine_repo_write(".gitignore", "target/\n");
+            assert!(Command::new("cargo")
+                .current_dir(repo.engine_repo_root())
+                .args(["generate-lockfile", "--offline"])
+                .status()
+                .unwrap()
+                .success());
+            repo.engine_repo_commit("init");
+            repo
+        }
+
+        fn engine_repo_root(&self) -> &Path {
+            self.temp.path()
+        }
+
+        fn engine_repo_git(&self, args: &[&str]) -> String {
+            git_line(self.engine_repo_root(), args).unwrap()
+        }
+
+        fn engine_repo_write(&self, relative: &str, text: &str) {
+            let path = self.engine_repo_root().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        /// Rewrites the library of `package` with one test case that holds `value`.
+        fn engine_repo_change(&self, package: &str, value: u32) {
+            self.engine_repo_write(
+                &format!("crates/{package}/src/lib.rs"),
+                &format!(
+                    "#[test]\n{} holds() {{\n    assert!({value} > 0);\n}}\n",
+                    "fn"
+                ),
+            );
+        }
+
+        fn engine_repo_commit(&self, message: &str) -> String {
+            self.engine_repo_git(&["add", "-A"]);
+            self.engine_repo_git(&["commit", "-q", "-m", message]);
+            self.engine_repo_git(&["rev-parse", "HEAD"])
+        }
+
+        fn engine_repo_plan(
+            &self,
+            earlier: Option<&[SelectionUnit]>,
+        ) -> (String, QuickfixTestPlan) {
+            let snapshot = quickfix_scratch_snapshot(self.engine_repo_root()).unwrap();
+            let plan = quickfix_test_plan(self.engine_repo_root(), &snapshot, earlier).unwrap();
+            (snapshot, plan)
+        }
+    }
+
+    fn selected_packages(plan: &QuickfixTestPlan) -> Vec<&str> {
+        plan.selection
+            .units
+            .iter()
+            .filter_map(|unit| unit.package.as_deref())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn engine_tests_select_from_last_good_to_the_snapshot() {
+        let _guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let repo = EngineRepo::engine_repo_new();
+        let good = repo.engine_repo_git(&["rev-parse", "HEAD"]);
+        repo.engine_repo_git(&["update-ref", LAST_GOOD_REF, &good]);
+        repo.engine_repo_change("b", 2);
+        repo.engine_repo_commit("change b");
+        repo.engine_repo_change("a", 2);
+
+        let (snapshot, plan) = repo.engine_repo_plan(None);
+
+        assert_eq!(plan.mode, RunMode::Affected);
+        assert_eq!(plan.base, good);
+        assert!(
+            plan.scope.contains(&format!("{good}..{snapshot}")),
+            "{}",
+            plan.scope
+        );
+        assert_eq!(selected_packages(&plan), ["a", "b"]);
+        assert!(
+            plan.selection.issues.is_empty(),
+            "{:?}",
+            plan.selection.issues
+        );
+    }
+
+    #[test]
+    fn engine_tests_run_everything_without_a_usable_ref() {
+        let _guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let repo = EngineRepo::engine_repo_new();
+        repo.engine_repo_change("a", 2);
+
+        let (_, missing) = repo.engine_repo_plan(None);
+        assert_eq!(selected_packages(&missing), ["a", "b", "c"]);
+        assert!(
+            missing.scope.contains("refs/gal/last-good does not exist"),
+            "{}",
+            missing.scope
+        );
+
+        let tree = repo.engine_repo_git(&["rev-parse", "HEAD^{tree}"]);
+        let foreign = repo.engine_repo_git(&["commit-tree", &tree, "-m", "foreign"]);
+        repo.engine_repo_git(&["update-ref", LAST_GOOD_REF, &foreign]);
+        let (_, unrelated) = repo.engine_repo_plan(None);
+        assert_eq!(selected_packages(&unrelated), ["a", "b", "c"]);
+        assert!(
+            unrelated.scope.contains("is not an ancestor of HEAD"),
+            "{}",
+            unrelated.scope
+        );
+    }
+
+    #[test]
+    fn engine_tests_reverify_uses_recorded_units() {
+        let _guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let repo = EngineRepo::engine_repo_new();
+        let head = repo.engine_repo_git(&["rev-parse", "HEAD"]);
+        repo.engine_repo_git(&["update-ref", LAST_GOOD_REF, &head]);
+        let recorded = [SelectionUnit::test(
+            "b",
+            "--lib",
+            None,
+            &[],
+            &[],
+            "recorded",
+        )];
+        repo.engine_repo_change("a", 2);
+
+        let (_, plan) = repo.engine_repo_plan(Some(&recorded));
+
+        assert_eq!(plan.mode, RunMode::Failures);
+        assert_eq!(plan.base, head);
+        assert_eq!(selected_packages(&plan), ["a", "b"]);
+    }
+
+    #[test]
+    fn engine_tests_use_the_commit_as_run_head_for_a_clean_worktree() {
+        let repo = EngineRepo::engine_repo_new();
+        let root = repo.engine_repo_root();
+        let head = repo.engine_repo_git(&["rev-parse", "HEAD"]);
+        let clean = quickfix_scratch_snapshot(root).unwrap();
+        assert_eq!(engine_run_head(root, &clean).unwrap(), head);
+        repo.engine_repo_change("a", 2);
+        let dirty = quickfix_scratch_snapshot(root).unwrap();
+        assert_eq!(engine_run_head(root, &dirty).unwrap(), dirty);
+    }
+
+    #[test]
+    fn engine_tests_share_one_run_across_declared_commands() {
+        let project = "<!-- gal:authoritative-check -->\n```json\n{\"command\": [\"cargo test --workspace\", \"git --version\", \"rtk cargo test -p a\"]}\n```\n";
+        let runs = std::cell::Cell::new(0);
+
+        let (rows, failed) = command_checks(Some(project), || {
+            runs.set(runs.get() + 1);
+            EngineTestResult {
+                state: CheckState::Fail,
+                summary: "shared engine result".to_string(),
+                failed_units: Some(Vec::new()),
+            }
+        });
+
+        assert_eq!(runs.get(), 1);
+        assert_eq!(failed, Some(Vec::new()));
+        let commands: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row.command.as_deref())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "cargo test --workspace",
+                "git --version",
+                "rtk cargo test -p a"
+            ]
+        );
+        assert_eq!(rows[1].state, CheckState::Pass);
+        for row in [&rows[0], &rows[2]] {
+            let command = row.command.as_deref().unwrap();
+            assert_eq!(row.state, CheckState::Fail);
+            assert_eq!(
+                row.summary,
+                format!("command failed: {command}; shared engine result")
+            );
+        }
+    }
 
     fn parse(text: &str) -> Result<QuickfixConfig, String> {
         parse_quickfix_config(&serde_json::from_str(text).unwrap())
@@ -644,6 +1345,8 @@ mod tests {
             file_count: 1,
             line_count: 1,
             config: QuickfixConfig::default(),
+            touched_protected_paths: Vec::new(),
+            failed_units: None,
         };
         let rendered = render_quickfix_receipt(&evaluation);
         assert!(rendered.contains("repair_context: unavailable"));

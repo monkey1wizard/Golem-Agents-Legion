@@ -11,9 +11,12 @@ Without a mode, build and inspect a temporary snapshot without pushing.
 --candidate pushes the snapshot to the public release-candidate branch only.
 The release.yml rehearsal runs there and publishes nothing. No tag and no
 main update happen.
+Each snapshot's parent is the current public main, so public main is a line of
+release snapshots that grows without force pushes.
 --execute promotes the rehearsed candidate: it requires the candidate to match
-HEAD and the tag, and its latest release.yml rehearsal to have succeeded. It
-then pushes main to that commit and starts the release.yml publish run, which
+HEAD and the tag, to sit on the current public main, and its latest release.yml
+rehearsal to have succeeded. It then fast-forwards main to that commit and
+starts the release.yml publish run, which
 creates a pre-release and promotes it to the full release after every check.
 EOF
 }
@@ -120,6 +123,13 @@ elif [[ "$SCAN_STATUS" -ne 1 ]]; then echo 'publish-public: secret scan failed.'
 [[ "$LEAKS" -eq 0 ]] || { echo 'publish-public: ABORT — snapshot safety checks failed; nothing pushed.' >&2; exit 1; }
 FILE_COUNT=$(git ls-tree -r --name-only "$TREE" | wc -l | tr -d ' ')
 SOURCE_SHA=$(git rev-parse HEAD); SOURCE_SHORT=$(git rev-parse --short HEAD); STAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# Public main is a line of release snapshots. Each snapshot's parent is the
+# public main it was built on, so public history grows without force pushes
+# and never contains a private commit. An empty public repository starts the
+# line with a parentless snapshot.
+MAIN_LINE=$(git ls-remote "$FETCH_URL" refs/heads/main) || { echo 'publish-public: public main lookup failed.' >&2; exit 1; }
+PUBLIC_MAIN=${MAIN_LINE%%[[:space:]]*}
+[[ -z "$PUBLIC_MAIN" || "$PUBLIC_MAIN" =~ ^[0-9a-f]{40}$ ]] || { echo 'publish-public: public main lookup returned an invalid commit.' >&2; exit 1; }
 
 if [[ "$EXECUTE" -eq 1 ]]; then
   # Promote the tested candidate. Never rebuild: a rebuilt snapshot is a new,
@@ -132,13 +142,16 @@ if [[ "$EXECUTE" -eq 1 ]]; then
   git log -1 --format=%B "$CANDIDATE_SHA" | grep -Fxq "Source-Commit: $SOURCE_SHA" || { echo "publish-public: candidate $CANDIDATE_SHA was not built from HEAD $SOURCE_SHA. Run --candidate again." >&2; exit 1; }
   [[ "$(git rev-parse "$CANDIDATE_SHA^{tree}")" == "$TREE" ]] || { echo 'publish-public: candidate tree differs from the snapshot of HEAD.' >&2; exit 1; }
   git log -1 --format=%B "$CANDIDATE_SHA" | grep -Fxq "Release-Tag: $TAG" || { echo "publish-public: candidate $CANDIDATE_SHA was not built for $TAG. Run --candidate --tag $TAG again." >&2; exit 1; }
+  CANDIDATE_PARENTS=$(git rev-list --parents -n 1 "$CANDIDATE_SHA"); CANDIDATE_PARENTS=${CANDIDATE_PARENTS#"$CANDIDATE_SHA"}; CANDIDATE_PARENTS=${CANDIDATE_PARENTS# }
+  [[ "$CANDIDATE_PARENTS" == "$PUBLIC_MAIN" ]] || { echo "publish-public: candidate $CANDIDATE_SHA was built on public main '${CANDIDATE_PARENTS:-none}', but public main is '${PUBLIC_MAIN:-none}'. Run --candidate --tag $TAG again." >&2; exit 1; }
   command -v gh >/dev/null 2>&1 || { echo 'publish-public: gh is required to check the release rehearsal.' >&2; exit 1; }
   REHEARSAL=$(gh run list --repo "$PUBLIC_REPO" --workflow release.yml --event push --commit "$CANDIDATE_SHA" --limit 1 --json databaseId,status,conclusion --jq '.[0] | "\(.databaseId) \(.status) \(.conclusion)"' 2>/dev/null) || { echo 'publish-public: release rehearsal lookup failed.' >&2; exit 1; }
   REHEARSAL_ID=${REHEARSAL%% *}; REHEARSAL_STATE=${REHEARSAL#* }
   [[ "$REHEARSAL_ID" =~ ^[0-9]+$ && "$REHEARSAL_STATE" == "completed success" ]] || { echo "publish-public: release rehearsal for candidate $CANDIDATE_SHA is '${REHEARSAL:-missing}', not 'completed success'. Nothing pushed." >&2; exit 1; }
   echo "publish-public: source=$SOURCE_SHA candidate=$CANDIDATE_SHA tree=$TREE rehearsal=$REHEARSAL_ID remote=$REMOTE files=$FILE_COUNT"
-  echo 'publish-public: pushing main to the rehearsed candidate.'
-  git push "$PUSH_URL" "+$CANDIDATE_SHA:refs/heads/main"
+  echo 'publish-public: fast-forwarding main to the rehearsed candidate.'
+  # No force: the server refuses the push if public main moved meanwhile.
+  git push "$PUSH_URL" "$CANDIDATE_SHA:refs/heads/main"
   # The publish run creates the tag and a GitHub pre-release itself, publishes
   # Homebrew and WinGet, runs every smoke check, and only then turns the
   # pre-release into the full release and Latest.
@@ -147,10 +160,16 @@ if [[ "$EXECUTE" -eq 1 ]]; then
   exit 0
 fi
 
+PARENT_ARGS=()
+if [[ -n "$PUBLIC_MAIN" ]]; then
+  git fetch -q --no-tags "$FETCH_URL" refs/heads/main || { echo 'publish-public: public main fetch failed.' >&2; exit 1; }
+  [[ "$(git rev-parse FETCH_HEAD)" == "$PUBLIC_MAIN" ]] || { echo 'publish-public: public main moved during fetch.' >&2; exit 1; }
+  PARENT_ARGS=(-p "$PUBLIC_MAIN")
+fi
 TRAILERS="Source-Commit: $SOURCE_SHA"
 [[ -z "$TAG" ]] || TRAILERS+=$'\n'"Release-Tag: $TAG"
-SNAP_SHA=$(git -c user.name='GAL Publish' -c user.email=noreply@golem-agents-legion commit-tree "$TREE" -m "Public snapshot from $SOURCE_SHORT ($STAMP)" -m 'Curated export; planning (.dev) and excluded private paths stripped.' -m "$TRAILERS")
-echo "publish-public: source=$SOURCE_SHA snapshot=$SNAP_SHA tree=$TREE remote=$REMOTE branch=main files=$FILE_COUNT"
+SNAP_SHA=$(git -c user.name='GAL Publish' -c user.email=noreply@golem-agents-legion commit-tree "$TREE" ${PARENT_ARGS[@]+"${PARENT_ARGS[@]}"} -m "Public snapshot from $SOURCE_SHORT ($STAMP)" -m 'Curated export; planning (.dev) and excluded private paths stripped.' -m "$TRAILERS")
+echo "publish-public: source=$SOURCE_SHA snapshot=$SNAP_SHA parent=${PUBLIC_MAIN:-none} tree=$TREE remote=$REMOTE branch=main files=$FILE_COUNT"
 echo 'publish-public: heuristic scan found no configured secret patterns.'
 if [[ "$CANDIDATE" -ne 1 ]]; then echo 'DRY RUN — nothing pushed.'; exit 0; fi
 echo 'publish-public: pushing the snapshot to the release-candidate branch only.'

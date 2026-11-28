@@ -676,6 +676,334 @@ fn finalize_full_mode_rejects_source_plan_before_authoritative_commands() {
     );
 }
 
+fn write_crate(root: &Path, name: &str, body: &str) {
+    let directory = root.join("crates").join(name);
+    fs::create_dir_all(directory.join("src")).unwrap();
+    fs::write(
+        directory.join("Cargo.toml"),
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    )
+    .unwrap();
+    fs::write(directory.join("src/lib.rs"), body).unwrap();
+}
+
+/// The test case lines of a source whose cases each append their name to the launch log.
+fn launch_source(package: &str, cases: &[(&str, &str)]) -> String {
+    let mut source = format!(
+        "pub {} launched(name: &str) {{ use std::io::Write; let path = std::env::var(\"LAUNCH_LOG\").unwrap(); std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(format!(\"{{name}}\\n\").as_bytes()).unwrap(); }}\n",
+        "fn"
+    );
+    for (case, verdict) in cases {
+        source.push_str(&format!(
+            "#[test] {} {case}() {{ launched(\"{package}::{case}\"); {verdict} }}\n",
+            "fn"
+        ));
+    }
+    source
+}
+
+/// A workspace fixture whose test cases write the launch log, which sits outside the repo. The
+/// first commit is on `main`, and the fixture ends on branch `feature`.
+struct LaunchRepo {
+    temp: TempDir,
+    prompt: PathBuf,
+}
+
+impl LaunchRepo {
+    /// `packages` names each package with the package it depends on.
+    fn launch_repo_new(slug: &str, packages: &[(&str, Option<&str>)], tasks: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("r");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "t@t"]);
+        git(&root, &["config", "user.name", "t"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        for (name, dependency) in packages {
+            write_crate(&root, name, &launch_source(name, &[("marker", "")]));
+            if let Some(dependency) = dependency {
+                let manifest = root.join("crates").join(name).join("Cargo.toml");
+                let text = fs::read_to_string(&manifest).unwrap();
+                fs::write(
+                    &manifest,
+                    format!(
+                        "{text}\n[dependencies]\n{dependency} = {{ path = \"../{dependency}\" }}\n"
+                    ),
+                )
+                .unwrap();
+            }
+        }
+        fs::write(
+            root.join(".gitignore"),
+            "target/\n.dev/pipeline/\nfinalize.receipt.md\nmerge.receipt.md\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(".dev")).unwrap();
+        fs::write(
+            root.join(".dev/project.md"),
+            "<!-- gal:authoritative-check -->\n```json\n{\n  \"command\": [\"cargo test --workspace\", \"git --version\"]\n}\n```\n",
+        )
+        .unwrap();
+        assert!(Command::new("cargo")
+            .current_dir(&root)
+            .args(["generate-lockfile", "--offline"])
+            .status()
+            .unwrap()
+            .success());
+        let prompt = write_plan_and_prompt(&root, slug, tasks);
+        commit_all(&root, "init");
+        git(&root, &["checkout", "-q", "-b", "feature"]);
+        LaunchRepo { temp, prompt }
+    }
+
+    fn launch_repo_root(&self) -> PathBuf {
+        self.temp.path().join("r")
+    }
+
+    fn launch_repo_log(&self) -> PathBuf {
+        self.temp.path().join("launch.log")
+    }
+
+    /// The launched case names, sorted.
+    fn launch_repo_launches(&self) -> Vec<String> {
+        let mut lines: Vec<String> = fs::read_to_string(self.launch_repo_log())
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    }
+
+    fn launch_repo_clear(&self) {
+        let _ = fs::remove_file(self.launch_repo_log());
+    }
+
+    fn launch_repo_gal(&self, directory: &Path, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_gal"))
+            .current_dir(directory)
+            .env("LAUNCH_LOG", self.launch_repo_log())
+            .env_remove("GAL_FINALIZE_FULL_SUITE")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn launch_repo_check(&self, receipt_name: &str, extra: &[&str]) -> String {
+        let receipt = self.launch_repo_root().join(receipt_name);
+        let _ = fs::remove_file(&receipt);
+        let mut args = vec!["finalize-check", self.prompt.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--receipt", receipt.to_str().unwrap()]);
+        let output = self.launch_repo_gal(&self.launch_repo_root(), &args);
+        fs::read_to_string(&receipt).unwrap_or_else(|error| panic!("{error}: {output:?}"))
+    }
+
+    fn launch_repo_finalize(&self) -> String {
+        self.launch_repo_check("finalize.receipt.md", &[])
+    }
+
+    fn launch_repo_merge_step(&self, gate: &str) -> String {
+        self.launch_repo_check("merge.receipt.md", &["--integration-merge", gate])
+    }
+
+    /// Replaces the cases of one package and commits.
+    fn launch_repo_change(&self, package: &str, cases: &[(&str, &str)]) {
+        write_crate_source(
+            &self.launch_repo_root(),
+            package,
+            &launch_source(package, cases),
+        );
+        commit_all(&self.launch_repo_root(), &format!("change {package}"));
+    }
+}
+
+/// Rewrites only the library source, so a declared dependency stays.
+fn write_crate_source(root: &Path, name: &str, body: &str) {
+    fs::write(root.join("crates").join(name).join("src/lib.rs"), body).unwrap();
+}
+
+/// The failed test rows of a receipt.
+fn failed_test_rows(receipt: &str) -> Vec<&str> {
+    receipt
+        .lines()
+        .filter(|line| line.starts_with("| authoritative-command | fail |"))
+        .collect()
+}
+
+/// The run record path that the first engine row of a receipt names.
+fn engine_run_record(receipt: &str) -> serde_json::Value {
+    let path = receipt
+        .split_once("run record ")
+        .and_then(|(_, rest)| rest.split_once(';'))
+        .map(|(path, _)| path.trim())
+        .unwrap_or_else(|| panic!("no run record in {receipt}"));
+    serde_json::from_slice(&fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}")))
+        .unwrap()
+}
+
+/// A Cargo.lock change triggers one whole-suite run. The run has no fail-fast,
+/// so failures in two packages are listed together. The same HEAD replays the
+/// round instead of rerunning, and a fix commit runs only the failed units and
+/// the units the fix diff affects.
+#[test]
+fn finalize_whole_suite_runs_once_per_lockfile_trigger_then_stays_scoped() {
+    let repo = LaunchRepo::launch_repo_new("suite-trigger", &[("core", None)], "");
+    let root = repo.launch_repo_root();
+    write_crate(
+        &root,
+        "extra",
+        &launch_source(
+            "extra",
+            &[("extra_case", "panic!(\"broken\");"), ("extra_ok", "")],
+        ),
+    );
+    write_crate(
+        &root,
+        "second",
+        &launch_source("second", &[("second_case", "panic!(\"second broken\");")]),
+    );
+    assert!(Command::new("cargo")
+        .current_dir(&root)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .unwrap()
+        .success());
+    commit_all(&root, "add extra and second crates");
+
+    let receipt = repo.launch_repo_finalize();
+    let rows = failed_test_rows(&receipt);
+    assert_eq!(rows.len(), 2, "{receipt}");
+    for command in ["cargo test -p extra --lib", "cargo test -p second --lib"] {
+        assert!(
+            rows.iter().any(|row| row.contains(command)
+                && row.contains("BLOCKER finalize-full-suite-failed")
+                && row.contains("engine issue kind case-failed")),
+            "{command}: {receipt}"
+        );
+    }
+    assert!(
+        receipt.contains("Cargo.lock or toolchain changed: Cargo.lock"),
+        "{receipt}"
+    );
+    assert!(!receipt.contains("| cargo test --workspace |"), "{receipt}");
+    assert!(
+        !receipt.contains("| verification-selection-current |"),
+        "{receipt}"
+    );
+    assert_eq!(
+        repo.launch_repo_launches(),
+        [
+            "core::marker",
+            "extra::extra_case",
+            "extra::extra_ok",
+            "second::second_case"
+        ],
+        "every case launches exactly once"
+    );
+    let ledger = repo.round_cli_ledger("suite-trigger");
+    let round = &ledger["rounds"][0];
+    assert_eq!(round["head"], full_head(&root));
+    assert_eq!(round["mode"], "full-suite");
+    assert_eq!(
+        round["failed_units"].as_array().unwrap().len(),
+        2,
+        "{ledger}"
+    );
+
+    repo.launch_repo_clear();
+    let receipt = repo.launch_repo_finalize();
+    assert_eq!(failed_test_rows(&receipt).len(), 2, "{receipt}");
+    assert!(receipt.contains("replay of finalize round 1"), "{receipt}");
+    assert!(
+        repo.launch_repo_launches().is_empty(),
+        "the same HEAD replays the round and never reruns"
+    );
+
+    write_crate_source(
+        &root,
+        "extra",
+        &launch_source("extra", &[("extra_case", ""), ("extra_ok", "")]),
+    );
+    write_crate_source(
+        &root,
+        "second",
+        &launch_source("second", &[("second_case", "")]),
+    );
+    commit_all(&root, "fix extra and second in one batch");
+    let receipt = repo.launch_repo_finalize();
+    assert!(
+        !receipt.contains("whole suite ("),
+        "a fix without a Cargo.lock change must not run the whole suite: {receipt}"
+    );
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(
+        receipt.contains("the failures of round 1 (2 failed unit(s)"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("| verification-selection-current |"),
+        "{receipt}"
+    );
+    let launches = repo.launch_repo_launches();
+    assert!(
+        !launches.iter().any(|case| case.starts_with("core::")),
+        "{launches:?}"
+    );
+}
+
+/// Full mode replaces the declared whole-suite test command with tests of the
+/// changed package, its workspace consumers, and the task Acceptance commands.
+#[test]
+fn finalize_full_mode_runs_scoped_tests_instead_of_the_whole_suite() {
+    let task = tid(1);
+    let repo = LaunchRepo::launch_repo_new(
+        "scoped-finalize",
+        &[("core", None), ("app", Some("core")), ("other", None)],
+        &format!(
+            "- [x] {task} — Change core\n  - **Acceptance**: `cargo test -p other --lib marker`\n"
+        ),
+    );
+    write_crate_source(
+        &repo.launch_repo_root(),
+        "other",
+        &launch_source("other", &[("marker", ""), ("unrelated", "")]),
+    );
+    commit_all(&repo.launch_repo_root(), "add an unrelated case");
+    git(&repo.launch_repo_root(), &["branch", "-f", "main", "HEAD"]);
+    repo.launch_repo_change("core", &[("marker", ""), ("unrelated", "")]);
+
+    let receipt = repo.launch_repo_finalize();
+    assert!(
+        !receipt.contains("cargo test --workspace |"),
+        "the whole suite must not run by default: {receipt}"
+    );
+    assert!(
+        receipt.contains("| authoritative-command | pass | git --version |"),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("| authoritative-command | pass | — | test engine: "),
+        "{receipt}"
+    );
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert_eq!(
+        repo.launch_repo_launches(),
+        [
+            "app::marker",
+            "core::marker",
+            "core::unrelated",
+            "other::marker"
+        ],
+        "an unaffected case must not run: {receipt}"
+    );
+}
+
 #[test]
 fn finalize_full_mode_accepts_canonical_prompt_and_runs_authoritative_commands() {
     let tmp = make_git_repo();
@@ -955,6 +1283,8 @@ fn finalize_working_tree_clean_is_the_terminal_row_in_both_modes() {
     let tmp = make_git_repo();
     fs::write(tmp.path().join("README.md"), "x").unwrap();
     write_project_fixture(tmp.path());
+    // The gate writes its evidence view under the pipeline record dir.
+    fs::write(tmp.path().join(".gitignore"), ".dev/pipeline/\n").unwrap();
     let hash = commit_all(tmp.path(), "init");
     let task = tid(1);
     let slug = "finalize-working-tree-terminal";
@@ -998,6 +1328,8 @@ fn finalize_working_tree_clean_passes_in_both_modes_after_rendered_outputs_are_c
     let tmp = make_git_repo();
     fs::write(tmp.path().join("README.md"), "x").unwrap();
     write_project_fixture(tmp.path());
+    // The gate writes its evidence view under the pipeline record dir.
+    fs::write(tmp.path().join(".gitignore"), ".dev/pipeline/\n").unwrap();
     let hash = commit_all(tmp.path(), "init");
     let task = tid(1);
     let slug = "finalize-working-tree-rendered-clean";
@@ -1306,4 +1638,2685 @@ fn finalize_review_shape_cli_requires_l4_json_evidence() {
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The authoritative-check JSON of this repository. It is read from the tracked
+/// `AGENTS.md` projection, because a public release snapshot has no `.dev/`.
+fn repository_check_configuration() -> &'static str {
+    include_str!("../../../AGENTS.md")
+        .split_once("<!-- gal:authoritative-check -->")
+        .unwrap()
+        .1
+        .split_once("```json")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0
+}
+
+fn repository_documentation_policy() -> serde_json::Value {
+    let configuration: serde_json::Value =
+        serde_json::from_str(repository_check_configuration()).unwrap();
+    let mut policy = configuration["documentation"].clone();
+    policy["command"] = serde_json::json!(policy["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>())
+        .collect::<Vec<_>>());
+    policy
+}
+
+fn documentation_finalize_fixture(real_config: bool) -> (TempDir, PathBuf, String) {
+    let repo = make_git_repo();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["checkout", "-B", "main"]);
+    fs::create_dir_all(repo.path().join(".dev/plans")).unwrap();
+    fs::create_dir_all(repo.path().join("docs")).unwrap();
+    fs::write(
+        repo.path().join(".gitignore"),
+        ".dev/pipeline/\nhome/\ntarget/\n*.receipt.md\n",
+    )
+    .unwrap();
+    let (document, commands, policy) = if real_config {
+        fs::create_dir_all(repo.path().join("tools/writing")).unwrap();
+        fs::write(
+            repo.path().join("tools/writing/check.mjs"),
+            "console.log('fixture writing check');\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("tools/writing/check-recurring.mjs"),
+            "console.log('fixture recurring check');\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join(".dev/mistake-register.md"), "# Fixture\n").unwrap();
+        fs::write(
+            repo.path().join(".dev/project.md"),
+            format!(
+                "<!-- gal:authoritative-check -->
+```json{}```
+",
+                repository_check_configuration()
+            ),
+        )
+        .unwrap();
+        let policy = repository_documentation_policy();
+        let commands = policy["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|command| {
+                let parts = command.as_array().unwrap();
+                format!(
+                    "`{}`",
+                    parts
+                        .iter()
+                        .map(|part| part.as_str().unwrap())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        ("README.md", commands, policy)
+    } else {
+        fs::write(repo.path().join(".dev/project.md"), "<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"git --invalid-program-check\"],\"documentation\":{\"paths\":[\"docs/\"],\"command\":[\"node --version\",\"git --version\"]}}\n```\n").unwrap();
+        (
+            "docs/guide.rst",
+            "`node --version`, `git --version`".to_owned(),
+            serde_json::json!({"paths":["docs/"],"command":[["node","--version"],["git","--version"]]}),
+        )
+    };
+    fs::write(repo.path().join(document), "Original guide\n").unwrap();
+    let task = tid(1);
+    let probe = task.replacen('T', "TP", 1);
+    let text = format!(
+        "# Documentation fixture\n\n## Goal\nUpdate the guide.\n\n## Success Criteria\nThe guide describes the feature.\n\n## Tasks\n\n- [ ] {task} — Update the guide\n  - **Verification Impact**: {{\"contract_docs\":true,\"code_logic\":false,\"cli_surface\":false,\"cross_boundary\":false}}\n  - **Files**: `{document}`\n  - **Change**: Update the guide.\n  - **Acceptance**: {commands}\n\n## Verification Map\n\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {task} | contract-doc | {commands} | pass | ORCHESTRATOR | command output |\n\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {probe} | documentation | Check the guide | {task} |\n\n## Status\n\nWorkflow: IMPLEMENT\nCurrent Task: {task}\nTask Base Commit: pending\nTask Final Commit: pending\nTest Retry Count: 0\nReview Retry Count: 0\n"
+    );
+    let prompt = repo.path().join(".dev/plans/documentation.prompt.md");
+    let text = text.replace(
+        "## Success Criteria",
+        "## Requirements\n\n- [ ] R1 — The guide describes the feature.\n\n## Success Criteria",
+    );
+    fs::write(&prompt, &text).unwrap();
+    fs::write(prompt.with_file_name("documentation.md"), &text).unwrap();
+    fs::write(
+        repo.path().join(".dev/state.md"),
+        "| documentation | .dev/plans/documentation.prompt.md |\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "fixture base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-b", "documentation"]);
+    fs::write(repo.path().join(document), "Updated guide\n").unwrap();
+    git(&["add", document]);
+    git(&["commit", "-q", "-m", "update guide"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    fs::write(
+        &prompt,
+        text.replace(
+            "Task Base Commit: pending",
+            &format!("Task Base Commit: {base}"),
+        )
+        .replace(
+            "Task Final Commit: pending",
+            &format!("Task Final Commit: {head}"),
+        ),
+    )
+    .unwrap();
+    let root = repo.path().join(".dev/pipeline/documentation");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("preflight.receipt.md"),
+        "host: none\ndispatch_mode: routed\nrun_id: documentation-run\n",
+    )
+    .unwrap();
+    let content = serde_json::json!({"documentation_binding":{"candidate_head":base,"integration_head":base,"common_base":base,"policy_sha256":pipeline::usage::digest_bytes(&serde_json::to_vec(&policy).unwrap()),"prompt_snapshot":text,"source_snapshot":text}});
+    let store = pipeline::report::EvidenceStore::open(&repo.path().join(".git")).unwrap();
+    store
+        .publish(&pipeline::report::EvidenceRecord {
+            schema_version: 1,
+            event_id: "run".into(),
+            operation_id: "fixture".into(),
+            run_id: "documentation-run".into(),
+            plan_generation: None,
+            task_id: None,
+            attempt_id: None,
+            parent_attempt_id: None,
+            phase: "pipeline".into(),
+            source_kind: "run".into(),
+            source_version: "1".into(),
+            recorded_at_unix_ms: 0,
+            content_hash: pipeline::usage::digest_bytes(&serde_json::to_vec(&content).unwrap()),
+            content,
+        })
+        .unwrap();
+    (repo, prompt, task)
+}
+
+fn accept_documentation_finalize_evidence_with_config(real_config: bool) -> (TempDir, PathBuf) {
+    let (repo, prompt, task) = documentation_finalize_fixture(real_config);
+    let root = repo.path().join(".dev/pipeline/documentation");
+    let test_entry = || {
+        Command::new(env!("CARGO_BIN_EXE_gal"))
+            .current_dir(repo.path())
+            .env("HOME", repo.path().join("home"))
+            .env("USERPROFILE", repo.path().join("home"))
+            .args([
+                "pipeline",
+                prompt.to_str().unwrap(),
+                "--phase",
+                "test",
+                "--task",
+                &task,
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = test_entry();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let action: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("documentation-action.json")).unwrap()).unwrap();
+    let checkpoint = &action["checkpoint"];
+    let checks = action["selection"]["commands"].as_array().unwrap().iter().map(|command| {
+        let parts = command.as_array().unwrap().iter().map(|part| part.as_str().unwrap()).collect::<Vec<_>>();
+        let output = Command::new(parts[0]).current_dir(repo.path()).args(&parts[1..]).output().unwrap();
+        assert!(output.status.success());
+        let output = String::from_utf8(output.stdout).unwrap();
+        serde_json::json!({"check_id":action["selection"]["checks"][0],"command":command,"exit_code":0,"output":output,"output_sha256":pipeline::usage::digest_bytes(output.as_bytes())})
+    }).collect::<Vec<_>>();
+    let receipt = serde_json::json!({"receipt_id":"documentation-receipt","checkpoint_id":checkpoint["checkpoint_id"],"revision":checkpoint["revision"],"prompt_sha256":checkpoint["prompt_sha256"],"execution_binding_sha256":checkpoint["execution_binding_sha256"],"commit":checkpoint["commit"],"accepted":true,
+        "documentation":{"selection":action["selection"],"checks":checks}});
+    fs::write(
+        root.join("orchestrator-receipt.json"),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    let output = test_entry();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let task_commit = receipt["commit"].as_str().unwrap();
+    let checked = fs::read_to_string(&prompt).unwrap().replace(
+        &format!("- [ ] {task} — Update the guide"),
+        &format!("- [x] {task} — Update the guide *({task_commit})*"),
+    );
+    fs::write(&prompt, &checked).unwrap();
+    fs::write(prompt.with_file_name("documentation.md"), &checked).unwrap();
+    commit_all(repo.path(), "record documentation evidence");
+    (repo, prompt)
+}
+
+fn accept_documentation_finalize_evidence() -> (TempDir, PathBuf) {
+    accept_documentation_finalize_evidence_with_config(false)
+}
+
+#[test]
+fn finalize_selects_repository_documentation_config() {
+    let (repo, prompt) = accept_documentation_finalize_evidence_with_config(true);
+    let (_, receipt) = finalize_check(repo.path(), &prompt);
+    assert!(receipt.contains("\"route\":\"documentation\""), "{receipt}");
+    for command in repository_documentation_policy()["command"]
+        .as_array()
+        .unwrap()
+    {
+        let command = command
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| part.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            receipt.contains(&format!(
+                "| authoritative-command | pass | {command} | exit_status=0"
+            )),
+            "{receipt}"
+        );
+    }
+    assert!(
+        !receipt.contains("| authoritative-command | pass | cargo test --workspace"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_selects_live_documentation_commands_and_reselects_unsafe_changes() {
+    let (repo, prompt) = accept_documentation_finalize_evidence();
+    let (_, receipt) = finalize_check(repo.path(), &prompt);
+    assert!(receipt.contains("\"route\":\"documentation\""), "{receipt}");
+    assert!(
+        receipt.contains("| authoritative-command | pass | node --version | exit_status=0"),
+        "{receipt}"
+    );
+    assert!(
+        receipt
+            .find("| authoritative-command | pass | node --version")
+            .unwrap()
+            < receipt
+                .find("| authoritative-command | pass | git --version")
+                .unwrap()
+    );
+    assert!(
+        !receipt.contains("| authoritative-command | fail | git --invalid-program-check"),
+        "{receipt}"
+    );
+    assert!(receipt.contains(&full_head(repo.path())), "{receipt}");
+    fs::write(
+        repo.path().join("docs/guide.rst"),
+        "Uncommitted review fix\n",
+    )
+    .unwrap();
+    let (_, receipt) = finalize_check(repo.path(), &prompt);
+    assert!(receipt.contains("\"route\":\"program\""), "{receipt}");
+    assert!(
+        receipt.contains("uncommitted changes require full verification"),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("| authoritative-command | fail | git --invalid-program-check"),
+        "{receipt}"
+    );
+    git(repo.path(), &["checkout", "--", "docs/guide.rst"]);
+    let project = repo.path().join(".dev/project.md");
+    fs::write(
+        &project,
+        format!(
+            "{}\n## Constraints\nChanged behavior\n",
+            fs::read_to_string(&project).unwrap()
+        ),
+    )
+    .unwrap();
+    commit_all(repo.path(), "change project constraints");
+    let (_, receipt) = finalize_check(repo.path(), &prompt);
+    assert!(receipt.contains("\"route\":\"program\""), "{receipt}");
+    assert!(
+        receipt.contains("| authoritative-command | fail | git --invalid-program-check"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_uses_full_commands_for_unproven_history_and_evidence() {
+    for change in [
+        "mixed",
+        "tainted-plan",
+        "missing-evidence",
+        "missing-base",
+        "index-only",
+    ] {
+        let (repo, prompt) = accept_documentation_finalize_evidence();
+        match change {
+            "mixed" => {
+                fs::write(repo.path().join("reader.rs"), "fn read_guide() {}\n").unwrap();
+                commit_all(repo.path(), "add a program reader");
+            }
+            "tainted-plan" => {
+                let text = fs::read_to_string(&prompt)
+                    .unwrap()
+                    .replace("Update the guide.", "Change program behavior.");
+                fs::write(&prompt, text).unwrap();
+                commit_all(repo.path(), "change the bound goal");
+            }
+            "missing-evidence" => {
+                fs::remove_file(
+                    repo.path()
+                        .join(".dev/pipeline/documentation")
+                        .join(tid(1))
+                        .join("documentation-accepted.json"),
+                )
+                .unwrap();
+            }
+            "missing-base" => git(repo.path(), &["branch", "-D", "main"]),
+            "index-only" => {
+                let project = repo.path().join(".dev/project.md");
+                fs::write(
+                    &project,
+                    format!(
+                        "{}\n## Verified Facts\nUnattributed index update\n",
+                        fs::read_to_string(&project).unwrap()
+                    ),
+                )
+                .unwrap();
+                commit_all(repo.path(), "update an unproven index");
+            }
+            _ => unreachable!(),
+        }
+        let (_, receipt) = finalize_check(repo.path(), &prompt);
+        assert!(
+            receipt.contains("\"route\":\"program\""),
+            "{change}: {receipt}"
+        );
+        assert!(
+            receipt.contains("| authoritative-command | fail | git --invalid-program-check"),
+            "{change}: {receipt}"
+        );
+    }
+}
+
+#[test]
+fn finalize_rechecks_the_plan_contract_after_commands_run() {
+    let repo = make_git_repo();
+    write_project_fixture(repo.path());
+    let prompt = write_plan_and_prompt(repo.path(), "command-change", "");
+    fs::write(repo.path().join("change-plan.cjs"),
+        "const fs = require('fs'); const path = '.dev/plans/command-change.prompt.md'; fs.appendFileSync(path, '\\n## Changed Contract\\nNew requirement\\n');\n").unwrap();
+    let project = repo.path().join(".dev/project.md");
+    fs::write(
+        &project,
+        fs::read_to_string(&project)
+            .unwrap()
+            .replace("git --version", "node change-plan.cjs"),
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join(".gitignore"),
+        ".dev/pipeline/\n*.receipt.md\n",
+    )
+    .unwrap();
+    commit_all(repo.path(), "bind the command fixture");
+    let (_, receipt) = finalize_check(repo.path(), &prompt);
+    assert!(
+        receipt.contains("| authoritative-command | pass | node change-plan.cjs"),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("| verification-selection-current | fail |"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn no_route_review_receives_the_gate_documentation_commands_and_fixed_range() {
+    let (repo, prompt) = accept_documentation_finalize_evidence();
+    let (_, receipt) = finalize_check(repo.path(), &prompt);
+    let binding = receipt
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("| verification-selection | pass | — | ")
+                .and_then(|line| line.strip_suffix(" |"))
+        })
+        .unwrap();
+    let selection: serde_json::Value = serde_json::from_str(binding).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        .current_dir(repo.path())
+        .env("HOME", repo.path().join("home"))
+        .env("USERPROFILE", repo.path().join("home"))
+        .args([
+            "pipeline",
+            prompt.to_str().unwrap(),
+            "--phase",
+            "finalize-review",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(stderr.contains("reason=no-routing"), "{stderr}");
+    assert!(stdout.contains("FINALIZE_REVIEW_INPUT:"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("Selection binding: {binding}")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Evidence view: path=.dev/pipeline/"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("## Authoritative Command"), "{stdout}");
+    let range = format!(
+        "{}..{}",
+        selection["diff_base"].as_str().unwrap(),
+        selection["head"].as_str().unwrap()
+    );
+    assert!(stdout.contains(&range), "{stdout}");
+}
+
+/// Runs the full gate so the receipt lands where hygiene mode reads it, and returns the
+/// recorded selection binding.
+fn finalize_l1_gate(repo: &Path, prompt: &Path) -> serde_json::Value {
+    run_gal(repo, &["finalize-check", prompt.to_str().unwrap()]);
+    let slug = prompt
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".prompt.md"))
+        .unwrap();
+    let receipt = fs::read_to_string(
+        repo.join(".dev/pipeline")
+            .join(slug)
+            .join("finalize-check.receipt.md"),
+    )
+    .unwrap();
+    let binding = receipt
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("| verification-selection | pass | — | ")
+                .and_then(|line| line.strip_suffix(" |"))
+        })
+        .unwrap_or_else(|| panic!("no selection row: {receipt}"));
+    serde_json::from_str(binding).unwrap()
+}
+
+/// Writes a review whose L1 cell is `l1` and returns the hygiene `finalize-review-shape` row.
+fn finalize_l1_shape_row(repo: &Path, prompt: &Path, l1: &str) -> String {
+    let text = fs::read_to_string(prompt).unwrap();
+    let text = text
+        .split(
+            "
+## Review Results",
+        )
+        .next()
+        .unwrap();
+    let location = format!(
+        ".dev/plans/{}:1",
+        prompt.file_name().unwrap().to_str().unwrap()
+    );
+    let result = serde_json::json!({"result":"pass","reason":"reviewed","evidence":[location]});
+    let l4 = serde_json::json!({"new-trust-boundaries":result,"guard-preservation":result});
+    fs::write(
+        prompt,
+        format!(
+            "{text}
+## Review Results
+
+### Finalize Review 2026-11-28
+
+             | Requirement | L1 | L2 | L3 | L4 |
+| --- | --- | --- | --- | --- |
+             | R1 | PASS — {l1} | PASS — file exists | PASS — wired | PASS — {l4} |
+
+             Review Independence: full
+"
+        ),
+    )
+    .unwrap();
+    let (_, receipt) = finalize_check_hygiene(repo, prompt);
+    extract_receipt_line(&receipt, "finalize-review-shape")
+        .unwrap_or_else(|| panic!("no finalize-review-shape row: {receipt}"))
+        .to_owned()
+}
+
+const FINALIZE_L1_COMPLETE: &str =
+    "diff docs/guide.rst, output of node --version and git --version";
+const FINALIZE_L1_PARTIAL: &str = "diff docs/guide.rst, output of node --version";
+
+/// Gates a documentation route, applies `rewrite` to the project config, and proves that
+/// both a complete and an incomplete review keep their shape rows.
+fn finalize_l1_rows_survive(rewrite: &str) {
+    let (repo, prompt) = accept_documentation_finalize_evidence();
+    let binding = finalize_l1_gate(repo.path(), &prompt);
+    assert_eq!(
+        binding["documentation_commands"],
+        serde_json::json!(["node --version", "git --version"]),
+        "{binding}"
+    );
+    let rows = || {
+        [FINALIZE_L1_COMPLETE, FINALIZE_L1_PARTIAL]
+            .map(|l1| finalize_l1_shape_row(repo.path(), &prompt, l1))
+    };
+    let before = rows();
+    assert!(before[0].contains("| pass |"), "{}", before[0]);
+    assert!(before[1].contains("| fail |"), "{}", before[1]);
+    fs::write(repo.path().join(".dev/project.md"), rewrite).unwrap();
+    assert_eq!(rows(), before);
+}
+
+#[test]
+fn finalize_l1_uses_selected_commands() {
+    finalize_l1_rows_survive("<!-- gal:authoritative-check -->
+```json
+{\"command\":[\"git --version\"],\"documentation\":{\"paths\":[\"docs/\"],\"command\":[\"doc-extra --check\"]}}
+```
+");
+}
+
+#[test]
+fn finalize_l1_survives_a_deleted_documentation_config() {
+    finalize_l1_rows_survive(
+        "<!-- gal:authoritative-check -->
+```json
+{\"command\":[\"git --version\"]}
+```
+",
+    );
+}
+
+#[test]
+fn finalize_l1_program_route_cites_no_program_command() {
+    let repo = make_git_repo();
+    fs::create_dir_all(repo.path().join(".dev")).unwrap();
+    fs::write(repo.path().join(".dev/project.md"), "<!-- gal:authoritative-check -->
+```json
+{\"command\":[\"cargo clippy\",\"node --version\"],\"documentation\":{\"paths\":[\"docs/\"],\"command\":[\"node --version\"]}}
+```
+").unwrap();
+    fs::write(
+        repo.path().join(".gitignore"),
+        ".dev/pipeline/
+*.receipt.md
+",
+    )
+    .unwrap();
+    let task = tid(1);
+    let prompt = write_plan_and_prompt(
+        repo.path(),
+        "program-route",
+        &format!(
+            "- [x] {task} — fixture
+
+## Requirements
+
+- [ ] R1 — fixture requirement
+
+## Test Plan
+
+| ID | Type | Description | Covers |
+| --- | --- | --- | --- |
+| content-check | documentation | Inspect the guide | {task} |
+"
+        ),
+    );
+    commit_all(repo.path(), "fixture");
+    let binding = finalize_l1_gate(repo.path(), &prompt);
+    assert_eq!(binding["route"], "program", "{binding}");
+    assert_eq!(
+        binding["commands"],
+        serde_json::json!(["cargo clippy", "node --version"]),
+        "{binding}"
+    );
+    assert_eq!(
+        binding["documentation_commands"],
+        serde_json::json!(["node --version"]),
+        "{binding}"
+    );
+    let row = finalize_l1_shape_row(repo.path(), &prompt, FINALIZE_L1_PARTIAL);
+    assert!(row.contains("| pass |"), "{row}");
+}
+
+fn rev(repo: &Path, revision: &str) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", revision])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A feature branch off `integ` whose plan declares `Integration Branch: integ`.
+/// The authoritative command runs while the gate is open, so it can move the
+/// integration branch during the gate. Returns the common base with `integ`.
+fn integration_fixture(root: &Path, slug: &str, moving_command: &str) -> (PathBuf, String) {
+    fs::write(
+        root.join(".gitignore"),
+        ".dev/pipeline/\nfinalize.receipt.md\n",
+    )
+    .unwrap();
+    let dev = root.join(".dev");
+    fs::create_dir_all(&dev).unwrap();
+    fs::write(
+        dev.join("project.md"),
+        format!("<!-- gal:authoritative-check -->\n```json\n{{\n  \"command\": [\"git --version\", \"{moving_command}\"]\n}}\n```\n"),
+    )
+    .unwrap();
+    let prompt = write_plan_and_prompt_with_status(root, slug, "Integration Branch: integ\n", "");
+    commit_all(root, "init");
+    git(root, &["checkout", "-q", "-b", "integ"]);
+    fs::write(root.join("integ.txt"), "integ").unwrap();
+    commit_all(root, "integ work");
+    let base = full_head(root);
+    git(root, &["checkout", "-q", "-b", "integ-next"]);
+    fs::write(root.join("next.txt"), "next").unwrap();
+    commit_all(root, "later integ work");
+    git(root, &["checkout", "-q", "-b", "feature", "integ"]);
+    fs::write(root.join("feature.txt"), "feature").unwrap();
+    commit_all(root, "feature work");
+    (prompt, base)
+}
+
+/// The selection binds the declared branch and its common base, not main and
+/// not the branch tip. The tip moves during the gate and the gate stays current.
+#[test]
+fn finalize_binds_the_declared_integration_branch_and_tolerates_a_moving_tip() {
+    let tmp = make_git_repo();
+    let root = tmp.path();
+    let (prompt, base) =
+        integration_fixture(root, "integ-target", "git branch -f integ integ-next");
+    let (output, receipt) = finalize_check(root, &prompt);
+    let selection = extract_receipt_line(&receipt, "verification-selection").unwrap_or_default();
+    assert!(
+        selection.contains(r#""integration_branch":"integ""#),
+        "{selection}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        selection.contains(&format!(r#""diff_base":"{base}""#)),
+        "{selection}"
+    );
+    assert!(selection.contains(r#""tree":""#), "{selection}");
+    assert!(!selection.contains("integration_revision"), "{selection}");
+    assert_eq!(
+        rev(root, "integ"),
+        rev(root, "integ-next"),
+        "the command moved the tip during the gate"
+    );
+    assert!(
+        receipt.contains("| authoritative-command | pass | git branch -f integ integ-next |"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("verification-selection-current"),
+        "a moved integration tip must not invalidate the selection: {receipt}"
+    );
+}
+
+/// A common base that changes during the gate still invalidates the selection.
+#[test]
+fn finalize_fails_when_the_common_base_changes_during_the_gate() {
+    let tmp = make_git_repo();
+    let root = tmp.path();
+    let (prompt, _) = integration_fixture(root, "integ-base", "git branch -f integ main");
+    let (_, receipt) = finalize_check(root, &prompt);
+    assert!(
+        receipt.contains("| verification-selection-current | fail |"),
+        "{receipt}"
+    );
+}
+
+/// The merge step reuses the gate when nothing new arrived. After the
+/// integration branch moves, it runs only the tests the merge diff affects.
+/// A plan without `Integration Branch:` merges `main`.
+#[test]
+fn finalize_merge_step_reruns_only_the_tests_the_merge_affects() {
+    let repo = LaunchRepo::launch_repo_new(
+        "merge-step",
+        &[("core", None), ("app", Some("core")), ("other", None)],
+        "",
+    );
+    let root = repo.launch_repo_root();
+    write_crate_source(
+        &root,
+        "core",
+        &format!(
+            "{}pub const CHANGED: u8 = 1;\n",
+            launch_source("core", &[("marker", "")])
+        ),
+    );
+    commit_all(&root, "change core");
+    let gate = full_head(&root);
+
+    let receipt = repo.launch_repo_merge_step(&gate);
+    assert!(
+        receipt.contains("| integration-merge | pass |")
+            && receipt.contains("nothing new arrived from main"),
+        "{receipt}"
+    );
+    assert!(receipt.contains("mode: integration-merge"), "{receipt}");
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+
+    git(&root, &["checkout", "-q", "main"]);
+    repo.launch_repo_change("other", &[("marker", ""), ("moved", "")]);
+    git(&root, &["checkout", "-q", "feature"]);
+    git(&root, &["merge", "-q", "--no-edit", "main"]);
+    let receipt = repo.launch_repo_merge_step(&gate);
+    assert_eq!(
+        repo.launch_repo_launches(),
+        ["other::marker", "other::moved"],
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("| authoritative-command | pass | git --version |"),
+        "{receipt}"
+    );
+    assert!(engine_run_record(&receipt)["units"].is_array());
+    assert!(
+        receipt.contains("| integration-history | pass |"),
+        "{receipt}"
+    );
+    assert!(receipt.contains("overall: pass"), "{receipt}");
+
+    fs::write(root.join("crates/core/src/extra.rs"), "").unwrap();
+    commit_all(&root, "feature work after the gate");
+    let receipt = repo.launch_repo_merge_step(&gate);
+    assert!(
+        receipt.contains("| integration-merge | fail |")
+            && receipt.contains("did not come from main"),
+        "{receipt}"
+    );
+}
+
+const EVIDENCE_FINALIZE_SLUG: &str = "evidence-finalize";
+const EVIDENCE_FINALIZE_ACCEPTANCE: &str = "cargo test -p evapp --lib tests::app_ok -- --exact";
+
+/// A feature branch with one task whose Acceptance names one counted test.
+/// Package evapp depends on package evcore, and the counter file sits outside
+/// the repo.
+struct EvidenceFinalizeCase {
+    temp: TempDir,
+    prompt: PathBuf,
+    task: String,
+}
+
+impl EvidenceFinalizeCase {
+    fn evidence_finalize_root(&self) -> PathBuf {
+        self.temp.path().join("r")
+    }
+
+    fn evidence_finalize_counter(&self) -> PathBuf {
+        self.temp.path().join("counter.txt")
+    }
+
+    fn evidence_finalize_launches(&self) -> usize {
+        fs::read_to_string(self.evidence_finalize_counter())
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn evidence_finalize_gal(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_gal"))
+            .current_dir(self.evidence_finalize_root())
+            .env("EV_COUNTER_FILE", self.evidence_finalize_counter())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// One engine task run with the pointer that the pipeline TEST phase
+    /// writes for it.
+    fn evidence_finalize_engine_run(&self) {
+        let prompt = format!(".dev/plans/{EVIDENCE_FINALIZE_SLUG}.prompt.md");
+        let output = self.evidence_finalize_gal(&[
+            "test-run", "--prompt", &prompt, "--mode", "task", "--task", &self.task,
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let record = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("TEST_RUN: "))
+            .unwrap_or_else(|| panic!("no TEST_RUN line: {stdout}"))
+            .trim();
+        let directory = self
+            .evidence_finalize_root()
+            .join(".dev/pipeline")
+            .join(EVIDENCE_FINALIZE_SLUG)
+            .join(&self.task);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("test-run.current.json"),
+            serde_json::json!({"run": record, "head": full_head(&self.evidence_finalize_root())})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(self.evidence_finalize_launches(), 1, "{stdout}");
+    }
+
+    /// The commit after the task, which changes only files under `.dev/plans/`.
+    fn evidence_finalize_plans_commit(&self) {
+        let repo = self.evidence_finalize_root();
+        commit_all(&repo, "record the plan");
+        let changed = Command::new("git")
+            .current_dir(&repo)
+            .args(["diff", "--name-only", "HEAD~1", "HEAD"])
+            .output()
+            .unwrap();
+        let changed = String::from_utf8(changed.stdout).unwrap();
+        assert!(
+            !changed.is_empty() && changed.lines().all(|path| path.starts_with(".dev/plans/")),
+            "{changed}"
+        );
+    }
+
+    /// Runs finalize-check and returns its receipt and the selection row.
+    fn evidence_finalize_receipt(&self) -> (String, String) {
+        let receipt_path = self.evidence_finalize_root().join("finalize.receipt.md");
+        let output = self.evidence_finalize_gal(&[
+            "finalize-check",
+            self.prompt.to_str().unwrap(),
+            "--receipt",
+            receipt_path.to_str().unwrap(),
+        ]);
+        let receipt =
+            fs::read_to_string(&receipt_path).unwrap_or_else(|error| panic!("{error}: {output:?}"));
+        let selection = extract_receipt_line(&receipt, "verification-selection")
+            .unwrap_or_else(|| panic!("no selection row: {receipt}"))
+            .to_owned();
+        (receipt, selection)
+    }
+
+    fn evidence_finalize_assert_rerun(&self, receipt: &str) {
+        assert!(
+            !receipt.contains("| verification-selection-current |"),
+            "the selection must read the same after the commands ran: {receipt}"
+        );
+        assert!(
+            receipt.contains("| authoritative-command | pass | \u{2014} | test engine: "),
+            "{receipt}"
+        );
+    }
+}
+
+fn evidence_finalize_core(value: &str) -> String {
+    format!("pub {} value() -> u32 {{ {value} }}\n", "fn")
+}
+
+fn evidence_finalize_case() -> EvidenceFinalizeCase {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("r");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@t"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    write_crate(&repo, "evcore", &evidence_finalize_core("1"));
+    let counted = format!(
+        "#[cfg(test)]\nmod tests {{\n    #[test]\n    {} app_ok() {{\n        let path = std::env::var(\"EV_COUNTER_FILE\").unwrap();\n        let mut file = std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();\n        std::io::Write::write_all(&mut file, b\"app_ok\\n\").unwrap();\n        assert!(evcore::value() > 0);\n    }}\n}}\n",
+        "fn"
+    );
+    write_crate(&repo, "evapp", &counted);
+    let manifest = repo.join("crates/evapp/Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{text}\n[dependencies]\nevcore = {{ path = \"../evcore\" }}\n"),
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".gitignore"),
+        "target/\n.dev/pipeline/\nfinalize.receipt.md\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join(".dev")).unwrap();
+    fs::write(
+        repo.join(".dev/project.md"),
+        "<!-- gal:authoritative-check -->\n```json\n{\n  \"command\": [\"cargo test --workspace\", \"git --version\"]\n}\n```\n",
+    )
+    .unwrap();
+    assert!(Command::new("cargo")
+        .current_dir(&repo)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .unwrap()
+        .success());
+    let task = tid(1);
+    let tasks = format!(
+        "- [x] {task} — Check the app\n  - **Acceptance**: `{EVIDENCE_FINALIZE_ACCEPTANCE}`\n"
+    );
+    let prompt = write_plan_and_prompt(&repo, EVIDENCE_FINALIZE_SLUG, &tasks);
+    commit_all(&repo, "base");
+    git(&repo, &["checkout", "-q", "-b", "feature"]);
+    // Only the execution prompt changes now, which the task run accepts as
+    // uncommitted.
+    let head = full_head(&repo);
+    let text = fs::read_to_string(&prompt).unwrap();
+    let recorded = format!("Task Base Commit: {head}\nTask Final Commit: {head}\n\n## Tasks\n");
+    fs::write(&prompt, text.replacen("## Tasks\n", &recorded, 1)).unwrap();
+    EvidenceFinalizeCase { temp, prompt, task }
+}
+
+#[test]
+fn evidence_finalize_plans_only_commit_reuses_the_task_result() {
+    let case = evidence_finalize_case();
+    case.evidence_finalize_engine_run();
+    case.evidence_finalize_plans_commit();
+    let (receipt, selection) = case.evidence_finalize_receipt();
+    assert!(
+        selection.contains(&format!(
+            "the task-level evidence query passed on the HEAD tree, for [{}: {EVIDENCE_FINALIZE_ACCEPTANCE}]",
+            case.task
+        )),
+        "{receipt}"
+    );
+    assert!(
+        selection.contains("the query did not pass, for []"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("| cargo test -p evapp"),
+        "the reused Acceptance ran: {receipt}"
+    );
+    assert_eq!(case.evidence_finalize_launches(), 1, "{receipt}");
+}
+
+#[test]
+fn evidence_finalize_dependency_change_reruns_the_task_and_lists_the_missed_unit() {
+    let case = evidence_finalize_case();
+    case.evidence_finalize_engine_run();
+    case.evidence_finalize_plans_commit();
+    let repo = case.evidence_finalize_root();
+    write_crate(&repo, "evcore", &evidence_finalize_core("2"));
+    commit_all(&repo, "change the dependency");
+    let (receipt, selection) = case.evidence_finalize_receipt();
+    assert!(
+        selection.contains(&format!(
+            "the query did not pass, for [{}: unit-miss: unit ",
+            case.task
+        )),
+        "{receipt}"
+    );
+    assert!(
+        selection.contains(" key {")
+            && selection.contains("evapp")
+            && selection.contains("reason input-changed"),
+        "{receipt}"
+    );
+    case.evidence_finalize_assert_rerun(&receipt);
+    assert!(case.evidence_finalize_launches() > 1, "{receipt}");
+}
+
+#[test]
+fn evidence_finalize_rewritten_index_entry_reruns_the_task_as_record_corrupt() {
+    let case = evidence_finalize_case();
+    case.evidence_finalize_engine_run();
+    case.evidence_finalize_plans_commit();
+    let index = case
+        .evidence_finalize_root()
+        .join(".git/gal/test-evidence/v1");
+    let mut rewritten = 0;
+    for unit in fs::read_dir(&index).unwrap() {
+        for entry in fs::read_dir(unit.unwrap().path()).unwrap() {
+            let path = entry.unwrap().path();
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            value["build_id"] = serde_json::json!("rewritten");
+            fs::write(&path, value.to_string()).unwrap();
+            rewritten += 1;
+        }
+    }
+    assert!(rewritten > 0, "no index entry under {}", index.display());
+    let (receipt, selection) = case.evidence_finalize_receipt();
+    assert!(
+        selection.contains(&format!(
+            "the query did not pass, for [{}: unit-miss: unit ",
+            case.task
+        )) && selection.contains("reason record-corrupt"),
+        "{receipt}"
+    );
+    case.evidence_finalize_assert_rerun(&receipt);
+    assert_eq!(case.evidence_finalize_launches(), 2, "{receipt}");
+}
+
+#[test]
+fn evidence_finalize_task_without_a_run_record_reruns_and_states_the_reason() {
+    let case = evidence_finalize_case();
+    case.evidence_finalize_plans_commit();
+    let (receipt, selection) = case.evidence_finalize_receipt();
+    assert!(
+        selection.contains(&format!(
+            "the query did not pass, for [{}: no-run-record]",
+            case.task
+        )),
+        "{receipt}"
+    );
+    case.evidence_finalize_assert_rerun(&receipt);
+    assert_eq!(case.evidence_finalize_launches(), 1, "{receipt}");
+}
+
+#[test]
+fn finalize_round_one_lists_every_failure() {
+    let repo = LaunchRepo::launch_repo_new(
+        "round-failures",
+        &[("core", None), ("alpha", None), ("beta", None)],
+        "",
+    );
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    repo.launch_repo_change("alpha", &[("alpha_broken", "panic!(\"alpha\");")]);
+    repo.launch_repo_change("beta", &[("beta_broken", "panic!(\"beta\");")]);
+    let receipt = repo.launch_repo_finalize();
+    let rows = failed_test_rows(&receipt);
+    assert_eq!(rows.len(), 2, "{receipt}");
+    for package in ["alpha", "beta"] {
+        let command = format!("| cargo test -p {package} --lib |");
+        assert_eq!(
+            rows.iter().filter(|row| row.contains(&command)).count(),
+            1,
+            "{receipt}"
+        );
+    }
+    let list = extract_receipt_line(&receipt, "finalize-failure-list").unwrap_or_default();
+    assert!(
+        list.contains("BLOCKER finalize-scoped-tests-failed: 2 failure(s)")
+            && list.contains("cargo test -p alpha --lib")
+            && list.contains("cargo test -p beta --lib"),
+        "{receipt}"
+    );
+    assert_eq!(
+        repo.launch_repo_launches(),
+        [
+            "alpha::alpha_broken",
+            "beta::beta_broken",
+            "core::core_new",
+            "core::marker"
+        ],
+        "a failed case launches exactly once: {receipt}"
+    );
+    assert!(
+        !receipt.contains("| authoritative-command | advisory |"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_round_one_reports_engine_issues() {
+    let task = tid(1);
+    let repo = LaunchRepo::launch_repo_new(
+        "round-issues",
+        &[("core", None), ("alpha", None)],
+        &format!("- [x] {task} — Change\n  - **Acceptance**: `cargo test -p core`\n"),
+    );
+    write_crate_source(
+        &repo.launch_repo_root(),
+        "alpha",
+        "pub const BROKEN: u8 = ;\n",
+    );
+    commit_all(&repo.launch_repo_root(), "break alpha");
+    let receipt = repo.launch_repo_finalize();
+    let rows = failed_test_rows(&receipt);
+    for kind in ["scope-gap", "build-failed"] {
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("engine issue kind") && row.contains(kind)),
+            "{kind}: {receipt}"
+        );
+    }
+    let list = extract_receipt_line(&receipt, "finalize-failure-list").unwrap_or_default();
+    assert!(
+        list.contains("scope-gap") && list.contains("build-failed"),
+        "{receipt}"
+    );
+    assert!(receipt.contains("build_id "), "{receipt}");
+    let record = engine_run_record(&receipt);
+    assert!(
+        record["issues"]
+            .as_array()
+            .is_some_and(|issues| !issues.is_empty()),
+        "{record}"
+    );
+}
+
+#[test]
+fn finalize_round_one_runs_everything_for_root_manifest_change() {
+    let repo = LaunchRepo::launch_repo_new(
+        "round-manifest",
+        &[("core", None), ("app", Some("core")), ("other", None)],
+        "",
+    );
+    let manifest = repo.launch_repo_root().join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{text}# changed\n")).unwrap();
+    commit_all(&repo.launch_repo_root(), "change the root manifest");
+    let receipt = repo.launch_repo_finalize();
+    assert_eq!(
+        repo.launch_repo_launches(),
+        ["app::marker", "core::marker", "other::marker"],
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("workspace manifest or cargo config changed: Cargo.toml"),
+        "{receipt}"
+    );
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+}
+
+#[test]
+fn finalize_round_one_skips_unclassified_paths() {
+    let repo = LaunchRepo::launch_repo_new("round-unclassified", &[("core", None)], "");
+    fs::write(repo.launch_repo_root().join("notes.txt"), "notes\n").unwrap();
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let receipt = repo.launch_repo_finalize();
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(
+        receipt.contains("unclassified paths skipped [notes.txt]"),
+        "{receipt}"
+    );
+    assert_eq!(
+        repo.launch_repo_launches(),
+        ["core::core_new", "core::marker"]
+    );
+}
+
+#[test]
+fn finalize_selections_share_one_build_per_commit() {
+    let task = tid(1);
+    let repo = LaunchRepo::launch_repo_new(
+        "round-build",
+        &[("core", None), ("app", Some("core"))],
+        &format!(
+            "- [x] {task} — Change\n  - **Acceptance**: `cargo test -p app --lib marker -- --exact`\n"
+        ),
+    );
+    let root = repo.launch_repo_root();
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    // Only the execution prompt stays uncommitted, which a task run accepts.
+    let head = full_head(&root);
+    let text = fs::read_to_string(&repo.prompt).unwrap();
+    let base = rev(&root, "main");
+    let recorded = format!("Task Base Commit: {base}\nTask Final Commit: {head}\n\n## Tasks\n");
+    fs::write(&repo.prompt, text.replacen("## Tasks\n", &recorded, 1)).unwrap();
+    let output = repo.launch_repo_gal(
+        &root,
+        &[
+            "test-run",
+            "--prompt",
+            ".dev/plans/round-build.prompt.md",
+            "--mode",
+            "task",
+            "--task",
+            &task,
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let task_run = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("TEST_RUN: "))
+        .unwrap_or_else(|| panic!("no TEST_RUN line: {output:?}"))
+        .trim()
+        .to_owned();
+    let task_record: serde_json::Value =
+        serde_json::from_slice(&fs::read(task_run).unwrap()).unwrap();
+
+    let receipt = repo.launch_repo_finalize();
+    let finalize_record = engine_run_record(&receipt);
+    assert!(task_record["build_id"].is_string(), "{task_record}");
+    assert_eq!(
+        finalize_record["build_id"], task_record["build_id"],
+        "{receipt}"
+    );
+    assert_eq!(finalize_record["build_reused"], true, "{finalize_record}");
+
+    // The same target directory with another commit is no reuse.
+    git(&root, &["checkout", "-q", "--", ".dev/plans"]);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_newer", "")]);
+    let receipt = repo.launch_repo_finalize();
+    let later = engine_run_record(&receipt);
+    assert_ne!(later["build_id"], task_record["build_id"], "{receipt}");
+    assert_eq!(later["build_reused"], false, "{later}");
+}
+
+#[test]
+fn finalize_cites_units_verified_in_another_worktree() {
+    let repo =
+        LaunchRepo::launch_repo_new("round-cite", &[("core", None), ("app", Some("core"))], "");
+    let root = repo.launch_repo_root();
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let head = full_head(&root);
+    let second = repo.temp.path().join("second");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            second.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let output = repo.launch_repo_gal(
+        &second,
+        &[
+            "test-run", "--mode", "affected", "--base", "main", "--head", "HEAD",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let launched = repo.launch_repo_launches();
+    assert!(!launched.is_empty());
+    let receipt = repo.launch_repo_finalize();
+    assert_eq!(repo.launch_repo_launches(), launched, "{receipt}");
+    assert!(
+        receipt.contains("0 passed, 3 cited")
+            && receipt.contains(&format!("originally tested at {head}")),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_merge_step_runs_everything_when_the_merge_hits_the_trigger() {
+    let repo = LaunchRepo::launch_repo_new(
+        "merge-trigger",
+        &[("core", None), ("app", Some("core")), ("other", None)],
+        "",
+    );
+    let root = repo.launch_repo_root();
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    fs::write(root.join("feature.txt"), "feature").unwrap();
+    commit_all(&root, "feature work");
+    let gate = full_head(&root);
+    git(&root, &["checkout", "-q", "main"]);
+    let manifest = root.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{text}# changed\n")).unwrap();
+    commit_all(&root, "main changes the root manifest");
+    git(&root, &["checkout", "-q", "feature"]);
+    git(&root, &["merge", "-q", "--no-edit", "main"]);
+    let receipt = repo.launch_repo_merge_step(&gate);
+    assert_eq!(
+        repo.launch_repo_launches(),
+        [
+            "app::marker",
+            "core::core_new",
+            "core::marker",
+            "other::marker"
+        ],
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("workspace manifest or cargo config changed: Cargo.toml"),
+        "{receipt}"
+    );
+}
+
+const ROUND_CLI_FAIL: &str = "panic!(\"broken\");";
+const ROUND_CLI_REQUEST: &str = "GAL_FINALIZE_FULL_SUITE";
+
+impl LaunchRepo {
+    /// The round ledger of the plan `slug` under the git common dir.
+    fn round_cli_ledger_path(&self, slug: &str) -> PathBuf {
+        self.launch_repo_root()
+            .join(".git/gal/finalize-rounds")
+            .join(format!("{slug}.json"))
+    }
+
+    fn round_cli_ledger(&self, slug: &str) -> serde_json::Value {
+        let path = self.round_cli_ledger_path(slug);
+        serde_json::from_slice(
+            &fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
+        )
+        .unwrap()
+    }
+
+    fn round_cli_count(&self, slug: &str) -> usize {
+        self.round_cli_ledger(slug)["rounds"]
+            .as_array()
+            .unwrap()
+            .len()
+    }
+
+    /// Runs the gate with the whole-suite request set.
+    fn round_cli_requested(&self) -> String {
+        let receipt = self.launch_repo_root().join("finalize.receipt.md");
+        let _ = fs::remove_file(&receipt);
+        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+            .current_dir(self.launch_repo_root())
+            .env("LAUNCH_LOG", self.launch_repo_log())
+            .env(ROUND_CLI_REQUEST, "1")
+            .args([
+                "finalize-check",
+                self.prompt.to_str().unwrap(),
+                "--receipt",
+                receipt.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        fs::read_to_string(&receipt).unwrap_or_else(|error| panic!("{error}: {output:?}"))
+    }
+
+    /// The names of the launched cases. A failed unit and a narrower unit of the fix diff can
+    /// both run one case.
+    fn round_cli_launched(&self) -> Vec<String> {
+        let mut names = self.launch_repo_launches();
+        names.dedup();
+        names
+    }
+
+    /// Clears the launch log, then runs the gate.
+    fn round_cli_next(&self) -> String {
+        self.launch_repo_clear();
+        self.launch_repo_finalize()
+    }
+}
+
+/// Round 1 of a repo whose diff changes `core`, which fails, and `other`, which passes.
+fn round_cli_failed_first(slug: &str) -> (LaunchRepo, String) {
+    let repo = LaunchRepo::launch_repo_new(
+        slug,
+        &[("core", None), ("extra", None), ("other", None)],
+        "",
+    );
+    repo.launch_repo_change("other", &[("marker", ""), ("other_new", "")]);
+    repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL)]);
+    let receipt = repo.launch_repo_finalize();
+    assert!(!failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert_eq!(
+        repo.launch_repo_launches(),
+        ["core::broken", "other::marker", "other::other_new"],
+        "{receipt}"
+    );
+    (repo, receipt)
+}
+
+/// Round 1 of a repo whose diff changes only `core`, which passes.
+fn round_cli_passed_first(slug: &str) -> LaunchRepo {
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None), ("other", None)], "");
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let receipt = repo.launch_repo_finalize();
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert_eq!(repo.round_cli_count(slug), 1, "{receipt}");
+    repo
+}
+
+/// The receipt holds one failed test row that starts with the blocker, and no selection wrapper.
+fn round_cli_assert_stop(receipt: &str, blocker: &str, ledger: &Path) {
+    let rows = failed_test_rows(receipt);
+    assert_eq!(rows.len(), 1, "{receipt}");
+    let name = ledger.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        rows[0].contains(&format!("| BLOCKER {blocker}: "))
+            && rows[0].contains(&name)
+            && rows[0].contains("human intervention is required"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("finalize-test-selection-unavailable"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_round_two_runs_only_failures_and_fix_impact() {
+    let (repo, _) = round_cli_failed_first("round-two-impact");
+    repo.launch_repo_change("extra", &[("marker", ""), ("extra_new", "")]);
+    let receipt = repo.round_cli_next();
+    assert_eq!(
+        repo.round_cli_launched(),
+        ["core::broken", "extra::extra_new"],
+        "{receipt}"
+    );
+    assert_eq!(repo.round_cli_count("round-two-impact"), 2);
+    assert!(receipt.contains("finalize round 2"), "{receipt}");
+}
+
+#[test]
+fn finalize_round_two_scoped_does_not_reselect_base_range() {
+    let (repo, _) = round_cli_failed_first("round-two-scoped");
+    repo.launch_repo_change("core", &[("broken", "")]);
+    let receipt = repo.round_cli_next();
+    assert_eq!(repo.round_cli_launched(), ["core::broken"], "{receipt}");
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(
+        !receipt.contains("| verification-selection-current |"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_round_two_ignores_the_full_suite_trigger() {
+    let (repo, _) = round_cli_failed_first("round-two-trigger");
+    let root = repo.launch_repo_root();
+    // A lockfile in any directory is a trigger. No target reads this one.
+    fs::create_dir_all(root.join("tools")).unwrap();
+    fs::write(root.join("tools/Cargo.lock"), "# changed\n").unwrap();
+    repo.launch_repo_change("core", &[("broken", "")]);
+    let receipt = repo.round_cli_next();
+    assert_eq!(repo.round_cli_launched(), ["core::broken"], "{receipt}");
+    assert!(!receipt.contains("whole suite ("), "{receipt}");
+}
+
+#[test]
+fn finalize_round_two_ignores_the_full_suite_request() {
+    let (repo, _) = round_cli_failed_first("round-two-request");
+    repo.launch_repo_change("core", &[("broken", "")]);
+    repo.launch_repo_clear();
+    let receipt = repo.round_cli_requested();
+    assert_eq!(repo.round_cli_launched(), ["core::broken"], "{receipt}");
+    assert!(
+        receipt.contains("GAL_FINALIZE_FULL_SUITE has no effect in round 2"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("| verification-selection-current |"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_round_two_records_why_impact_covers_every_unit() {
+    let slug = "round-two-covers";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
+    repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL)]);
+    repo.launch_repo_finalize();
+    repo.launch_repo_change("core", &[("broken", ""), ("core_new", "")]);
+    let receipt = repo.round_cli_next();
+    assert_eq!(
+        repo.round_cli_launched(),
+        ["core::broken", "core::core_new"],
+        "{receipt}"
+    );
+    let why = "the proven impact of the fix diff covers every unit, because: [";
+    assert!(receipt.contains(why), "{receipt}");
+    let ledger = repo.round_cli_ledger(slug);
+    let reason = ledger["rounds"][1]["reason"].as_str().unwrap();
+    assert!(reason.contains(why), "{ledger}");
+}
+
+#[test]
+fn finalize_round_two_runs_scope_gap_candidates() {
+    let slug = "round-two-candidates";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None), ("other", None)], "");
+    let root = repo.launch_repo_root();
+    let word = "fn";
+    let source = |value: u32| {
+        format!(
+            "{}pub trait Shape {{ {word} sides(&self) -> u32; }}\npub struct Square;\nimpl Shape for Square {{\n    {word} sides(&self) -> u32 {{\n        {value}\n    }}\n}}\n#[test]\n{word} shape_case() {{\n    launched(\"core::shape_case\");\n    assert!(Square.sides() > 0);\n}}\n",
+            launch_source("core", &[("marker", "")])
+        )
+    };
+    write_crate_source(&root, "core", &source(4));
+    commit_all(&root, "add the trait");
+    git(&root, &["branch", "-f", "main", "HEAD"]);
+    repo.launch_repo_change("other", &[("broken", ROUND_CLI_FAIL)]);
+    repo.launch_repo_finalize();
+    write_crate_source(&root, "core", &source(5));
+    repo.launch_repo_change("other", &[("broken", "")]);
+    let receipt = repo.round_cli_next();
+    assert!(
+        repo.launch_repo_launches()
+            .contains(&"core::shape_case".to_owned()),
+        "{receipt}"
+    );
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(receipt.contains("candidate test unit(s)"), "{receipt}");
+    let ledger = repo.round_cli_ledger(slug);
+    let reason = ledger["rounds"][1]["reason"].as_str().unwrap();
+    assert!(reason.contains("candidate test unit(s)"), "{ledger}");
+}
+
+#[test]
+fn finalize_round_two_fails_on_deleted_previous_failure() {
+    let slug = "round-two-deleted";
+    let task = tid(1);
+    let repo = LaunchRepo::launch_repo_new(
+        slug,
+        &[("core", None)],
+        &format!(
+            "- [x] {task} — Change core\n  - **Acceptance**: `cargo test -p core --lib broken`\n"
+        ),
+    );
+    repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL)]);
+    repo.launch_repo_finalize();
+    repo.launch_repo_change("core", &[("marker", "")]);
+    let receipt = repo.round_cli_next();
+    assert!(
+        failed_test_rows(&receipt)
+            .iter()
+            .any(|row| row.contains("scope-gap") && row.contains("no longer exists at head")),
+        "{receipt}"
+    );
+    let ledger = repo.round_cli_ledger(slug);
+    assert!(
+        ledger["rounds"][1]["failed_units"]
+            .to_string()
+            .contains("cargo test -p core --lib broken"),
+        "{ledger}"
+    );
+}
+
+#[test]
+fn finalize_round_two_selects_from_ledger_after_cleanup() {
+    let (repo, _) = round_cli_failed_first("round-two-cleanup");
+    fs::remove_dir_all(repo.launch_repo_root().join(".dev/pipeline")).unwrap();
+    repo.launch_repo_change("extra", &[("extra_new", "")]);
+    let receipt = repo.round_cli_next();
+    assert_eq!(
+        repo.launch_repo_launches(),
+        ["core::broken", "extra::extra_new"],
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_round_two_keeps_an_unresolved_unitless_issue() {
+    let slug = "round-two-unitless";
+    let task = tid(1);
+    let repo = LaunchRepo::launch_repo_new(
+        slug,
+        &[("core", None)],
+        &format!("- [x] {task} — Change core\n  - **Acceptance**: `cargo test -p core`\n"),
+    );
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let receipt = repo.launch_repo_finalize();
+    let rows = failed_test_rows(&receipt);
+    assert_eq!(rows.len(), 1, "{receipt}");
+    assert!(rows[0].contains("scope-gap"), "{receipt}");
+    repo.launch_repo_change("core", &[("marker", "")]);
+    let receipt = repo.round_cli_next();
+    assert!(
+        failed_test_rows(&receipt)
+            .iter()
+            .any(|row| row.contains("engine issue kind scope-gap")),
+        "{receipt}"
+    );
+    assert_eq!(repo.round_cli_count(slug), 2);
+}
+
+#[test]
+fn finalize_round_ledger_lives_in_the_git_common_dir() {
+    let slug = "round-ledger-place";
+    let (repo, _) = round_cli_failed_first(slug);
+    let ledger = repo.round_cli_ledger(slug);
+    let round = &ledger["rounds"][0];
+    assert_eq!(round["round"], 1, "{ledger}");
+    assert_eq!(round["mode"], "scoped");
+    assert_eq!(round["head"], full_head(&repo.launch_repo_root()));
+    assert_eq!(round["full_request"], false);
+    assert!(!round["toolchain"].as_str().unwrap().is_empty());
+    assert_eq!(round["units"].as_array().unwrap().len(), 2, "{ledger}");
+    assert!(round["reason"]
+        .as_str()
+        .unwrap()
+        .contains("finalize round 1"));
+    assert_eq!(round["failed_units"].as_array().unwrap().len(), 1);
+    assert!(round["issues"].is_array() && round["run_record"].is_string());
+}
+
+#[test]
+fn finalize_round_count_survives_cleanup() {
+    let slug = "round-count-cleanup";
+    let (repo, _) = round_cli_failed_first(slug);
+    fs::remove_dir_all(repo.launch_repo_root().join(".dev/pipeline")).unwrap();
+    repo.launch_repo_change("core", &[("broken", "")]);
+    let receipt = repo.round_cli_next();
+    assert_eq!(repo.round_cli_count(slug), 2, "{receipt}");
+}
+
+#[test]
+fn finalize_round_ledger_survives_worktree_removal() {
+    let slug = "round-ledger-worktree";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
+    let root = repo.launch_repo_root();
+    repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL)]);
+    git(&root, &["checkout", "-q", "main"]);
+    let prompt = repo.prompt.strip_prefix(&root).unwrap().to_owned();
+    let run = |directory: &Path| {
+        let receipt = directory.join("finalize.receipt.md");
+        let output = repo.launch_repo_gal(
+            directory,
+            &[
+                "finalize-check",
+                directory.join(&prompt).to_str().unwrap(),
+                "--receipt",
+                receipt.to_str().unwrap(),
+            ],
+        );
+        fs::read_to_string(&receipt).unwrap_or_else(|error| panic!("{error}: {output:?}"))
+    };
+    let add = |name: &str| {
+        let directory = repo.temp.path().join(name);
+        let path = directory.to_str().unwrap();
+        git(&root, &["worktree", "add", "-q", path, "feature"]);
+        directory
+    };
+    let first = add("first");
+    run(&first);
+    assert_eq!(repo.round_cli_count(slug), 1);
+    write_crate_source(&first, "core", &launch_source("core", &[("broken", "")]));
+    commit_all(&first, "fix core");
+    let path = first.to_str().unwrap();
+    git(&root, &["worktree", "remove", "--force", path]);
+    let receipt = run(&add("second"));
+    assert_eq!(repo.round_cli_count(slug), 2, "{receipt}");
+    assert!(receipt.contains("finalize round 2"), "{receipt}");
+}
+
+#[test]
+fn finalize_round_ledger_accepts_merged_main() {
+    let slug = "round-ledger-merged";
+    let repo = round_cli_passed_first(slug);
+    let root = repo.launch_repo_root();
+    git(&root, &["checkout", "-q", "main"]);
+    repo.launch_repo_change("other", &[("marker", ""), ("other_new", "")]);
+    git(&root, &["checkout", "-q", "feature"]);
+    git(&root, &["merge", "-q", "--no-edit", "main"]);
+    let receipt = repo.round_cli_next();
+    assert!(
+        !receipt.contains("finalize-rounds-ledger-invalid"),
+        "{receipt}"
+    );
+    assert_eq!(repo.round_cli_count(slug), 2, "{receipt}");
+}
+
+#[test]
+fn finalize_round_ledger_corrupt_stops_for_human() {
+    let slug = "round-ledger-corrupt";
+    let repo = round_cli_passed_first(slug);
+    let ledger = repo.round_cli_ledger_path(slug);
+    fs::write(&ledger, "{ broken").unwrap();
+    let receipt = repo.round_cli_next();
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    round_cli_assert_stop(&receipt, "finalize-rounds-ledger-invalid", &ledger);
+    assert_eq!(fs::read_to_string(&ledger).unwrap(), "{ broken");
+}
+
+#[test]
+fn finalize_round_ledger_foreign_head_stops_for_human() {
+    let slug = "round-ledger-foreign";
+    let repo = round_cli_passed_first(slug);
+    git(
+        &repo.launch_repo_root(),
+        &["commit", "-q", "--amend", "-m", "rewritten"],
+    );
+    let receipt = repo.round_cli_next();
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    let ledger = repo.round_cli_ledger_path(slug);
+    round_cli_assert_stop(&receipt, "finalize-rounds-ledger-invalid", &ledger);
+}
+
+#[test]
+fn finalize_round_ledger_deleted_restarts_at_round_one() {
+    let slug = "round-ledger-deleted";
+    let (repo, _) = round_cli_failed_first(slug);
+    fs::remove_file(repo.round_cli_ledger_path(slug)).unwrap();
+    repo.launch_repo_change("core", &[("broken", "")]);
+    let receipt = repo.round_cli_next();
+    assert!(receipt.contains("finalize round 1"), "{receipt}");
+    assert_eq!(repo.round_cli_count(slug), 1);
+    // Both units are selected again, and the one that passed before is cited.
+    assert_eq!(repo.launch_repo_launches(), ["core::broken"], "{receipt}");
+    let ledger = repo.round_cli_ledger(slug);
+    let units = ledger["rounds"][0]["units"].as_array().unwrap();
+    assert_eq!(units.len(), 2, "{ledger}");
+}
+
+#[test]
+fn finalize_round_ledger_ignores_dev_only_commit() {
+    let slug = "round-ledger-dev-only";
+    let repo = round_cli_passed_first(slug);
+    let root = repo.launch_repo_root();
+    let before = fs::read(repo.round_cli_ledger_path(slug)).unwrap();
+    fs::write(root.join(".dev/state.md"), "state\n").unwrap();
+    commit_all(&root, "state only");
+    let receipt = repo.round_cli_next();
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    assert_eq!(fs::read(repo.round_cli_ledger_path(slug)).unwrap(), before);
+}
+
+#[test]
+fn finalize_round_ledger_ignores_unowned_file_commit() {
+    let slug = "round-ledger-unowned";
+    let repo = round_cli_passed_first(slug);
+    let root = repo.launch_repo_root();
+    let before = fs::read(repo.round_cli_ledger_path(slug)).unwrap();
+    fs::write(root.join("notes.txt"), "notes\n").unwrap();
+    commit_all(&root, "an unowned file");
+    let receipt = repo.round_cli_next();
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    assert!(
+        receipt.contains("unclassified paths skipped [notes.txt]"),
+        "{receipt}"
+    );
+    assert_eq!(fs::read(repo.round_cli_ledger_path(slug)).unwrap(), before);
+}
+
+#[test]
+fn finalize_round_ledger_unchanged_after_interrupted_run() {
+    let slug = "round-ledger-interrupted";
+    let repo = round_cli_passed_first(slug);
+    let before = fs::read(repo.round_cli_ledger_path(slug)).unwrap();
+    // The case waits for the stop file, so the run is still testing when it is terminated.
+    let stop = repo.temp.path().join("stop");
+    let wait = format!(
+        "for _ in 0..600 {{ if std::path::Path::new({:?}).exists() {{ break; }} std::thread::sleep(std::time::Duration::from_millis(100)); }}",
+        stop.to_str().unwrap()
+    );
+    repo.launch_repo_change("core", &[("slow", wait.as_str())]);
+    repo.launch_repo_clear();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gal"))
+        .current_dir(repo.launch_repo_root())
+        .env("LAUNCH_LOG", repo.launch_repo_log())
+        .env_remove(ROUND_CLI_REQUEST)
+        .args([
+            "finalize-check",
+            repo.prompt.to_str().unwrap(),
+            "--receipt",
+            "finalize.receipt.md",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while repo.launch_repo_launches().is_empty() {
+        assert!(started.elapsed().as_secs() < 200, "no unit launched");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fs::write(&stop, "").unwrap();
+    assert_eq!(fs::read(repo.round_cli_ledger_path(slug)).unwrap(), before);
+    // The terminated run can leave its test process, which now ends by itself.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn finalize_round_replay_same_key_starts_nothing() {
+    let slug = "round-replay-same";
+    let (repo, first) = round_cli_failed_first(slug);
+    let before = fs::read(repo.round_cli_ledger_path(slug)).unwrap();
+    let receipt = repo.round_cli_next();
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    assert_eq!(fs::read(repo.round_cli_ledger_path(slug)).unwrap(), before);
+    assert_eq!(
+        failed_test_rows(&receipt).len(),
+        failed_test_rows(&first).len(),
+        "{receipt}"
+    );
+    assert!(receipt.contains("replay of finalize round 1"), "{receipt}");
+    assert!(
+        receipt.contains("| authoritative-command | pass | git --version |"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("| verification-selection-current |"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_round_replay_full_request_reruns_round_one() {
+    let slug = "round-replay-request";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None), ("other", None)], "");
+    repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL)]);
+    let receipt = repo.launch_repo_finalize();
+    assert_eq!(repo.launch_repo_launches(), ["core::broken"], "{receipt}");
+    repo.launch_repo_clear();
+    let receipt = repo.round_cli_requested();
+    assert_eq!(
+        repo.launch_repo_launches(),
+        ["core::broken", "other::marker"],
+        "{receipt}"
+    );
+    assert_eq!(repo.round_cli_count(slug), 1);
+    let ledger = repo.round_cli_ledger(slug);
+    assert_eq!(ledger["rounds"][0]["full_request"], true, "{ledger}");
+    assert!(
+        !receipt.contains("| verification-selection-current |"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_round_replay_dropping_full_request_keeps_failures() {
+    let slug = "round-replay-dropped";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None), ("other", None)], "");
+    let root = repo.launch_repo_root();
+    repo.launch_repo_change("other", &[("broken", ROUND_CLI_FAIL)]);
+    git(&root, &["branch", "-f", "main", "HEAD"]);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let receipt = repo.round_cli_requested();
+    assert!(!failed_test_rows(&receipt).is_empty(), "{receipt}");
+    let before = fs::read(repo.round_cli_ledger_path(slug)).unwrap();
+    let receipt = repo.round_cli_next();
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    assert!(
+        failed_test_rows(&receipt)
+            .iter()
+            .any(|row| row.contains("cargo test -p other --lib")),
+        "{receipt}"
+    );
+    assert_eq!(fs::read(repo.round_cli_ledger_path(slug)).unwrap(), before);
+}
+
+#[test]
+fn finalize_round_replay_round_two_ignores_full_request() {
+    let slug = "round-replay-two";
+    let (repo, _) = round_cli_failed_first(slug);
+    repo.launch_repo_change("core", &[("broken", "")]);
+    repo.round_cli_next();
+    repo.launch_repo_clear();
+    let receipt = repo.round_cli_requested();
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    assert!(receipt.contains("replay of finalize round 2"), "{receipt}");
+    assert_eq!(repo.round_cli_count(slug), 2);
+}
+
+/// Three rounds of one failing case, each at its own commit.
+fn round_cli_three_failures(slug: &str) -> LaunchRepo {
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
+    for round in 1..=3 {
+        let extra = format!("passing_{round}");
+        repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL), (extra.as_str(), "")]);
+        let receipt = repo.round_cli_next();
+        assert!(
+            repo.launch_repo_launches()
+                .contains(&"core::broken".to_owned()),
+            "{receipt}"
+        );
+        assert_eq!(repo.round_cli_count(slug), round, "{receipt}");
+        assert!(
+            !receipt.contains("| verification-selection-current |"),
+            "{receipt}"
+        );
+    }
+    repo
+}
+
+#[test]
+fn finalize_round_four_stops_for_human() {
+    let slug = "round-four";
+    let repo = round_cli_three_failures(slug);
+    repo.launch_repo_change("core", &[("broken", "")]);
+    let ledger = repo.round_cli_ledger_path(slug);
+    let before = fs::read(&ledger).unwrap();
+    for cleaned in [false, true] {
+        if cleaned {
+            fs::remove_dir_all(repo.launch_repo_root().join(".dev/pipeline")).unwrap();
+        }
+        let receipt = repo.round_cli_next();
+        assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+        round_cli_assert_stop(&receipt, "finalize-rounds-exhausted", &ledger);
+        assert!(
+            receipt.contains("remaining failures: [")
+                && receipt.contains("cargo test -p core --lib"),
+            "{receipt}"
+        );
+        assert!(
+            !receipt.contains("| verification-selection-current |"),
+            "{receipt}"
+        );
+    }
+    assert_eq!(fs::read(&ledger).unwrap(), before);
+}
+
+#[test]
+fn finalize_round_three_failure_on_same_head_stops() {
+    let slug = "round-three-same";
+    let repo = round_cli_three_failures(slug);
+    let receipt = repo.round_cli_next();
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    let ledger = repo.round_cli_ledger_path(slug);
+    round_cli_assert_stop(&receipt, "finalize-rounds-exhausted", &ledger);
+}
+
+#[test]
+fn finalize_round_three_toolchain_change_reruns_in_place() {
+    let slug = "round-three-toolchain";
+    let repo = round_cli_three_failures(slug);
+    // A recorded identity that differs from the current one stands for a changed toolchain.
+    let mut ledger = repo.round_cli_ledger(slug);
+    ledger["rounds"][2]["toolchain"] = "earlier-toolchain".into();
+    fs::write(repo.round_cli_ledger_path(slug), ledger.to_string()).unwrap();
+    let receipt = repo.round_cli_next();
+    assert!(
+        repo.launch_repo_launches()
+            .contains(&"core::broken".to_owned()),
+        "{receipt}"
+    );
+    assert_eq!(repo.round_cli_count(slug), 3, "{receipt}");
+    assert_ne!(
+        repo.round_cli_ledger(slug)["rounds"][2]["toolchain"],
+        "earlier-toolchain"
+    );
+}
+
+#[test]
+fn finalize_passing_rounds_count_toward_the_limit() {
+    let slug = "round-passing-limit";
+    let repo = round_cli_passed_first(slug);
+    for round in 2..=3 {
+        let extra = format!("passing_{round}");
+        repo.launch_repo_change("core", &[("marker", ""), (extra.as_str(), "")]);
+        let receipt = repo.round_cli_next();
+        assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+        assert_eq!(repo.round_cli_count(slug), round, "{receipt}");
+    }
+    repo.launch_repo_change("core", &[("marker", ""), ("passing_4", "")]);
+    let receipt = repo.round_cli_next();
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    let ledger = repo.round_cli_ledger_path(slug);
+    round_cli_assert_stop(&receipt, "finalize-rounds-exhausted", &ledger);
+    assert!(receipt.contains("no failures remain"), "{receipt}");
+}
+
+impl LaunchRepo {
+    /// Commits a change on `main`, merges it into `feature` and returns the gate HEAD.
+    fn merge_cli_incoming(&self, change: impl FnOnce(&Path)) -> String {
+        let root = self.launch_repo_root();
+        let gate = full_head(&root);
+        git(&root, &["checkout", "-q", "main"]);
+        change(&root);
+        git(&root, &["checkout", "-q", "feature"]);
+        git(&root, &["merge", "-q", "--no-edit", "main"]);
+        gate
+    }
+
+    /// Clears the launch log, then runs the merge step.
+    fn merge_cli_step(&self, gate: &str) -> String {
+        self.launch_repo_clear();
+        self.launch_repo_merge_step(gate)
+    }
+}
+
+#[test]
+fn finalize_merge_step_counts_toward_rounds() {
+    let slug = "merge-round-counts";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None), ("other", None)], "");
+    repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL)]);
+    repo.launch_repo_finalize();
+    let gate = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change("other", &[("other_broken", ROUND_CLI_FAIL)]);
+    });
+    let receipt = repo.merge_cli_step(&gate);
+    assert_eq!(repo.round_cli_count(slug), 1, "{receipt}");
+    let ledger = repo.round_cli_ledger(slug);
+    let round = &ledger["rounds"][0];
+    let merged = full_head(&repo.launch_repo_root());
+    assert_eq!(round["head"], merged, "{ledger}");
+    assert_eq!(round["merge"]["gate_head"], gate, "{ledger}");
+    for (record, package) in [(round, "core"), (&round["merge"], "other")] {
+        let command = format!("cargo test -p {package} --lib");
+        assert!(
+            record["units"].to_string().contains(&command),
+            "{package}: {ledger}"
+        );
+        assert!(
+            record["failed_units"].to_string().contains(&command),
+            "{package}: {ledger}"
+        );
+    }
+    // The gate on the merged HEAD replays both results of the round.
+    let receipt = repo.round_cli_next();
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    let rows = failed_test_rows(&receipt);
+    for package in ["core", "other"] {
+        let command = format!("cargo test -p {package} --lib");
+        assert!(rows.iter().any(|row| row.contains(&command)), "{receipt}");
+    }
+    assert!(
+        !receipt.contains("| verification-selection-current |"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_merge_step_later_round_runs_failures_and_merge_impact() {
+    let slug = "merge-round-later";
+    let packages = [
+        ("core", None),
+        ("extra", None),
+        ("other", None),
+        ("side", None),
+    ];
+    let repo = LaunchRepo::launch_repo_new(slug, &packages, "");
+    repo.launch_repo_change("side", &[("marker", ""), ("side_new", "")]);
+    repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL)]);
+    repo.launch_repo_finalize();
+    repo.launch_repo_change("extra", &[("marker", ""), ("extra_new", "")]);
+    repo.round_cli_next();
+    assert_eq!(repo.round_cli_count(slug), 2);
+    let gate = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change("other", &[("marker", ""), ("main_new", "")]);
+    });
+    let receipt = repo.merge_cli_step(&gate);
+    assert_eq!(
+        repo.round_cli_launched(),
+        ["core::broken", "other::main_new"],
+        "{receipt}"
+    );
+    assert_eq!(repo.round_cli_count(slug), 2, "{receipt}");
+    let ledger = repo.round_cli_ledger(slug);
+    assert_eq!(
+        ledger["rounds"][1]["head"],
+        full_head(&repo.launch_repo_root()),
+        "{ledger}"
+    );
+}
+
+#[test]
+fn finalize_merge_step_repeated_run_starts_nothing() {
+    let slug = "merge-round-repeat";
+    let repo = round_cli_passed_first(slug);
+    let gate = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change("other", &[("marker", ""), ("main_new", "")]);
+    });
+    let receipt = repo.merge_cli_step(&gate);
+    assert!(receipt.contains("overall: pass"), "{receipt}");
+    let launches = repo.launch_repo_launches();
+    assert!(!launches.is_empty(), "{receipt}");
+    let before = fs::read(repo.round_cli_ledger_path(slug)).unwrap();
+    let receipt = repo.launch_repo_merge_step(&gate);
+    assert_eq!(repo.launch_repo_launches(), launches, "{receipt}");
+    assert_eq!(fs::read(repo.round_cli_ledger_path(slug)).unwrap(), before);
+    assert!(
+        receipt.contains("replay of the merge step of finalize round 1")
+            && receipt.contains("overall: pass"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn finalize_merge_step_opens_a_round_when_the_gate_recorded_none() {
+    let slug = "merge-round-opens";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None), ("other", None)], "");
+    let root = repo.launch_repo_root();
+    fs::write(root.join(".dev/notes.md"), "notes\n").unwrap();
+    commit_all(&root, "notes");
+    let receipt = repo.launch_repo_finalize();
+    assert!(
+        !repo.round_cli_ledger_path(slug).exists(),
+        "the gate selected nothing: {receipt}"
+    );
+    let gate = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change("other", &[("marker", ""), ("main_new", "")]);
+    });
+    let receipt = repo.merge_cli_step(&gate);
+    assert_eq!(
+        repo.launch_repo_launches(),
+        ["other::main_new", "other::marker"],
+        "{receipt}"
+    );
+    assert_eq!(repo.round_cli_count(slug), 1, "{receipt}");
+    let ledger = repo.round_cli_ledger(slug);
+    assert_eq!(ledger["rounds"][0]["head"], full_head(&root), "{ledger}");
+}
+
+#[test]
+fn finalize_merge_step_later_round_ignores_unowned_file_merge() {
+    let slug = "merge-round-unowned";
+    let repo = round_cli_passed_first(slug);
+    repo.launch_repo_change("core", &[("marker", ""), ("passing_2", "")]);
+    repo.round_cli_next();
+    assert_eq!(repo.round_cli_count(slug), 2);
+    let gate = repo.merge_cli_incoming(|root| {
+        fs::write(root.join("data.bin"), "data").unwrap();
+        commit_all(root, "an unowned file");
+    });
+    let launches = repo.launch_repo_launches();
+    let receipt = repo.launch_repo_merge_step(&gate);
+    assert_eq!(repo.launch_repo_launches(), launches, "{receipt}");
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(
+        receipt.contains("unclassified paths skipped [data.bin]")
+            && receipt.contains("overall: pass"),
+        "{receipt}"
+    );
+    assert_eq!(repo.round_cli_count(slug), 2, "{receipt}");
+}
+
+const EVIDENCE_SOURCE_PLAN: &str = "# Plan: Evidence\n\n## Goal\n\nLand the change.\n\n## Requirements\n\n- [ ] R1 \u{2014} first requirement\n\n## Success Criteria\n\n- It lands.\n\n## Test Plan\n\n| ID | Type |\n| --- | --- |\n| PROBE-A | unit |\n";
+
+impl LaunchRepo {
+    /// Adds the source plan and the review contract that the review dispatch reads.
+    fn evidence_view_review_ready(&self, slug: &str) {
+        let root = self.launch_repo_root();
+        fs::write(
+            root.join(format!(".dev/plans/{slug}.md")),
+            EVIDENCE_SOURCE_PLAN,
+        )
+        .unwrap();
+        let command = root.join("plugins/gal-core/commands/gal-finalize");
+        fs::create_dir_all(&command).unwrap();
+        fs::write(
+            command.join("SKILL.template.md"),
+            format!(
+                "Orchestrator text.\n\n{}\n\n**Permitted inputs.** The plan Goal.\n\n{}\n",
+                pipeline::task_spec::FINALIZE_REVIEW_CONTRACT_START,
+                pipeline::task_spec::FINALIZE_REVIEW_CONTRACT_END
+            ),
+        )
+        .unwrap();
+        commit_all(&root, "add the review inputs");
+    }
+
+    fn evidence_view_path(&self, slug: &str) -> PathBuf {
+        self.launch_repo_root().join(format!(
+            ".dev/pipeline/{slug}/finalize-review/evidence-view.md"
+        ))
+    }
+
+    fn evidence_view_text(&self, slug: &str) -> String {
+        let path = self.evidence_view_path(slug);
+        fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    fn evidence_view_home(&self) -> PathBuf {
+        self.temp.path().join("home")
+    }
+
+    /// Runs the finalize-review dispatch with a home that routes nothing.
+    fn evidence_view_dispatch(&self, extra: &[&str]) -> std::process::Output {
+        fs::create_dir_all(self.evidence_view_home()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_gal"))
+            .current_dir(self.launch_repo_root())
+            .env("HOME", self.evidence_view_home())
+            .env("USERPROFILE", self.evidence_view_home())
+            .arg("pipeline")
+            .arg(&self.prompt)
+            .args(["--phase", "finalize-review"])
+            .args(extra)
+            .output()
+            .unwrap()
+    }
+}
+
+/// The bound selection that a gate receipt records.
+fn evidence_view_binding(receipt: &str) -> &str {
+    receipt
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("| verification-selection | pass | \u{2014} | ")
+                .and_then(|line| line.strip_suffix(" |"))
+        })
+        .unwrap_or_else(|| panic!("no selection row: {receipt}"))
+}
+
+/// The part of the view from the heading of one entry to the next heading.
+fn evidence_view_entry<'a>(view: &'a str, needle: &str) -> &'a str {
+    view.split("\n##")
+        .find(|entry| entry.contains(needle))
+        .unwrap_or_else(|| panic!("no entry with {needle}: {view}"))
+}
+
+#[test]
+fn finalize_review_spec_cites_evidence_view_without_rerun() {
+    let slug = "view-cites";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
+    let root = repo.launch_repo_root();
+    repo.evidence_view_review_ready(slug);
+    repo.launch_repo_change("core", &[("marker", ""), ("broken", ROUND_CLI_FAIL)]);
+    let receipt = repo.launch_repo_finalize();
+    let binding = evidence_view_binding(&receipt);
+    let view = repo.evidence_view_text(slug);
+
+    let output = repo.evidence_view_dispatch(&[]);
+    let spec = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let sha256 = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(view.as_bytes())
+    );
+    let line = format!(
+        "Evidence view: path=.dev/pipeline/{slug}/finalize-review/evidence-view.md sha256={sha256} "
+    );
+    assert!(spec.contains(&line), "{spec}");
+    assert!(
+        spec.contains(&format!("Selection binding: {binding}")),
+        "{spec}"
+    );
+    for absent in [
+        "Run the authoritative command",
+        "Run this command once",
+        "## Authoritative Command",
+    ] {
+        assert!(!spec.contains(absent), "{absent}: {spec}");
+    }
+
+    let selection: serde_json::Value = serde_json::from_str(binding).unwrap();
+    assert!(
+        view.contains(&format!("Selection binding: {binding}")),
+        "{view}"
+    );
+    for (label, key) in [
+        ("HEAD", "head"),
+        ("Tree", "tree"),
+        ("Common base", "diff_base"),
+    ] {
+        let bound = format!("\n{label}: {}\n", selection[key].as_str().unwrap());
+        assert!(view.contains(&bound), "{bound}: {view}");
+    }
+    assert_eq!(rev(&root, "HEAD"), selection["head"].as_str().unwrap());
+    let command = evidence_view_entry(&view, "git --version\n");
+    for part in ["result: passed", "duration_ms: ", "stdout: ", "sha256 "] {
+        assert!(command.contains(part), "{part}: {command}");
+    }
+    let passed = evidence_view_entry(&view, "case: marker\n");
+    for part in ["result: passed", "duration_ms: ", "stdout: ", "sha256 "] {
+        assert!(passed.contains(part), "{part}: {passed}");
+    }
+    assert!(!passed.contains("\n    "), "{passed}");
+    let failed = evidence_view_entry(&view, "case: broken\n");
+    for part in ["result: failed", "duration_ms: ", "\n    "] {
+        assert!(failed.contains(part), "{part}: {failed}");
+    }
+    assert!(failed.contains("broken"), "{failed}");
+    assert!(
+        !view.lines().any(|line| line.starts_with("Verdict")),
+        "{view}"
+    );
+}
+
+#[test]
+fn finalize_review_rejects_stale_or_missing_evidence_view() {
+    let slug = "view-stale";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
+    let root = repo.launch_repo_root();
+    repo.evidence_view_review_ready(slug);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let refused = |output: std::process::Output, cause: &str| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            stderr.contains(cause) && stderr.contains("rerun gal finalize-check"),
+            "{cause}: {stderr}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("FINALIZE_REVIEW_INPUT"),
+            "{output:?}"
+        );
+    };
+
+    repo.launch_repo_finalize();
+    fs::remove_file(repo.evidence_view_path(slug)).unwrap();
+    refused(repo.evidence_view_dispatch(&[]), "is unavailable");
+
+    repo.launch_repo_finalize();
+    repo.launch_repo_change("core", &[("marker", ""), ("core_newer", "")]);
+    refused(
+        repo.evidence_view_dispatch(&[]),
+        "does not hold the binding of the current selection",
+    );
+
+    // The bytes change between the spec of a host attempt and its close.
+    let scope = root.join(".dev/pipeline").join(slug);
+    fs::write(
+        scope.join("preflight.receipt.md"),
+        "host: claude\ndispatch_mode: host-subagent\nrun_id: run-view\n",
+    )
+    .unwrap();
+    repo.launch_repo_finalize();
+    let opened = repo.evidence_view_dispatch(&["--dispatch", "host-subagent"]);
+    assert_eq!(opened.status.code(), Some(0), "{opened:?}");
+    let manifest = fs::read_dir(scope.join("finalize-review/host-attempts"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    let attempt = &envelope["state"];
+    let session = repo
+        .evidence_view_home()
+        .join(".claude/projects/demo/session/subagents");
+    fs::create_dir_all(&session).unwrap();
+    let user = serde_json::json!({"type":"user", "cwd":root,
+        "timestamp":attempt["started_at"], "message":{"content":attempt["attempt_id"]}});
+    let assistant = serde_json::json!({"type":"assistant", "message":{
+        "model":attempt["model"], "content":[{"type":"tool_use", "name":"Read"}]}});
+    fs::write(
+        session.join("agent-reviewer.jsonl"),
+        format!("{user}\n{assistant}\n"),
+    )
+    .unwrap();
+    fs::write(
+        session.join("agent-reviewer.meta.json"),
+        r#"{"agentType":"general-purpose"}"#,
+    )
+    .unwrap();
+    fs::write(
+        scope.join("finalize-review/finalize-review.receipt.md"),
+        "### Finalize Review 2026-11-28\n\nReview Independence: DEGRADED_HOST_SUBAGENT\n",
+    )
+    .unwrap();
+    let view = repo.evidence_view_path(slug);
+    let changed = format!("{}\nappended\n", repo.evidence_view_text(slug));
+    fs::write(&view, changed).unwrap();
+    let prompt = fs::read(&repo.prompt).unwrap();
+    let id = attempt["attempt_id"].as_str().unwrap();
+    refused(
+        repo.evidence_view_dispatch(&["--close", id, "--session", "claude:reviewer"]),
+        "changed after the review spec was produced",
+    );
+    assert_eq!(fs::read(&repo.prompt).unwrap(), prompt);
+}
+
+#[test]
+fn finalize_review_evidence_view_lists_units_by_round() {
+    let slug = "view-rounds";
+    let (repo, _) = round_cli_failed_first(slug);
+    let first = rev(&repo.launch_repo_root(), "HEAD");
+    repo.launch_repo_change("core", &[("broken", "")]);
+    let receipt = repo.round_cli_next();
+    let second = rev(&repo.launch_repo_root(), "HEAD");
+    assert_eq!(repo.round_cli_count(slug), 2, "{receipt}");
+    let view = repo.evidence_view_text(slug);
+    let heading = |round: u32, head: &str| {
+        let heading = format!("## Test Units, round {round} at HEAD {head}\n");
+        view.find(&heading)
+            .unwrap_or_else(|| panic!("no {heading}: {view}"))
+    };
+    let (one, two) = (heading(1, &first), heading(2, &second));
+    assert!(one < two, "{view}");
+    let earlier = evidence_view_entry(&view[one..two], "case: other_new\n");
+    for part in [
+        format!("passed in round 1 at HEAD {first} and was not rerun after it"),
+        "stdout: ".to_owned(),
+        "sha256 ".to_owned(),
+    ] {
+        assert!(earlier.contains(&part), "{part}: {earlier}");
+    }
+    assert!(!earlier.contains("\n    "), "{earlier}");
+    // The failed result of round 1 is replaced by the rerun.
+    assert!(!view[one..two].contains("case: broken\n"), "{view}");
+    let rerun = evidence_view_entry(&view[two..], "case: broken\n");
+    assert!(rerun.contains("result: passed"), "{rerun}");
+    assert!(!rerun.contains("was not rerun"), "{rerun}");
+
+    let slug = "view-cited";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
+    let root = repo.launch_repo_root();
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let head = full_head(&root);
+    let other = repo.temp.path().join("second");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            other.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let output = repo.launch_repo_gal(
+        &other,
+        &[
+            "test-run", "--mode", "affected", "--base", "main", "--head", "HEAD",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let receipt = repo.launch_repo_finalize();
+    assert!(receipt.contains("0 passed, 2 cited"), "{receipt}");
+    let view = repo.evidence_view_text(slug);
+    let cited = evidence_view_entry(&view, "case: core_new\n");
+    for part in [
+        format!("cited: original tested commit {head}; original build ID "),
+        "recorded output hashes".to_owned(),
+        "stdout: ".to_owned(),
+        "sha256 ".to_owned(),
+        "\n    ".to_owned(),
+    ] {
+        assert!(cited.contains(&part), "{part}: {cited}");
+    }
+    assert!(!cited.contains("original build ID unknown"), "{cited}");
+}
+
+#[test]
+fn finalize_review_evidence_view_keeps_failed_build_and_earlier_listings_in_full() {
+    let slug = "view-build-rounds";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None), ("other", None)], "");
+    let root = repo.launch_repo_root();
+    repo.launch_repo_change("other", &[("marker", ""), ("other_new", "")]);
+    repo.launch_repo_change(
+        "core",
+        &[("broken", "let _: u32 = \"build-broken-literal\";")],
+    );
+    let first = rev(&root, "HEAD");
+    let receipt = repo.launch_repo_finalize();
+    assert!(!failed_test_rows(&receipt).is_empty(), "{receipt}");
+    repo.launch_repo_change("core", &[("broken", "")]);
+    let second = rev(&root, "HEAD");
+    let receipt = repo.round_cli_next();
+    assert_eq!(repo.round_cli_count(slug), 2, "{receipt}");
+    let view = repo.evidence_view_text(slug);
+    let start = |heading: String| {
+        view.find(&heading)
+            .unwrap_or_else(|| panic!("no {heading}: {view}"))
+    };
+    let stages = start(format!("## Engine Stages, round 1 at HEAD {first}\n"));
+    let units = start(format!("## Test Units, round 1 at HEAD {first}\n"));
+    let next = start(format!("## Engine Stages, round 2 at HEAD {second}\n"));
+    assert!(stages < units && units < next, "{view}");
+
+    // The failed build of round 1 keeps its whole output.
+    let build = evidence_view_entry(
+        &view[stages..units],
+        "command: cargo test --workspace --no-run",
+    );
+    for part in [
+        "result: failed; exit code 101",
+        "stdout: ",
+        "sha256 ",
+        "build-broken-literal",
+        "\"reason\":\"build-finished\"",
+    ] {
+        assert!(build.contains(part), "{part}: {build}");
+    }
+    // A successful metadata stage keeps only its size and digest.
+    let metadata = evidence_view_entry(&view[stages..units], "command: cargo metadata");
+    assert!(metadata.contains("result: passed"), "{metadata}");
+    assert!(!metadata.contains("\n    "), "{metadata}");
+    // The listing of round 1 keeps its whole output after a later round.
+    let listing = evidence_view_entry(
+        &view[units..next],
+        "list-000
+",
+    );
+    for part in [
+        format!("passed in round 1 at HEAD {first} and was not rerun after it"),
+        "    marker: test\n".to_owned(),
+        "    other_new: test\n".to_owned(),
+    ] {
+        assert!(listing.contains(&part), "{part}: {listing}");
+    }
+}
+
+#[test]
+fn finalize_review_evidence_view_keeps_ignored_listing_and_sysroot_in_full() {
+    let slug = "view-ignored";
+    let task = tid(1);
+    let repo = LaunchRepo::launch_repo_new(
+        slug,
+        &[("core", None)],
+        &format!(
+            "- [x] {task} \u{2014} Change core\n  - **Acceptance**: `cargo test -p core --lib -- --ignored`\n"
+        ),
+    );
+    let root = repo.launch_repo_root();
+    let mut source = launch_source("core", &[("marker", "")]);
+    source.push_str(&format!("#[test] #[ignore] {} slow_case() {{}}\n", "fn"));
+    write_crate_source(&root, "core", &source);
+    commit_all(&root, "add an ignored case");
+    let receipt = repo.launch_repo_finalize();
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    let view = repo.evidence_view_text(slug);
+
+    let listing = evidence_view_entry(&view, "--list --format terse --ignored");
+    for part in [
+        "result: passed",
+        "stdout: ",
+        "sha256 ",
+        "    slow_case: test\n",
+    ] {
+        assert!(listing.contains(part), "{part}: {listing}");
+    }
+    assert!(!listing.contains("marker: test"), "{listing}");
+    let output = Command::new("rustc")
+        .current_dir(&root)
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let sysroot = evidence_view_entry(&view, "command: rustc --print sysroot");
+    for part in [
+        "result: passed".to_owned(),
+        "stdout: ".to_owned(),
+        "sha256 ".to_owned(),
+        format!("    {path}\n"),
+    ] {
+        assert!(sysroot.contains(&part), "{part}: {sysroot}");
+    }
+}
+
+#[test]
+fn finalize_review_evidence_view_excludes_workflow_state() {
+    let slug = "view-excluded";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
+    let root = repo.launch_repo_root();
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(root.join(".dev/state.md"), "state-only-text\n").unwrap();
+    fs::write(root.join(".dev/plans/other.md"), "plan-only-text\n").unwrap();
+    fs::write(root.join("docs/state.md"), "guide-only-text\n").unwrap();
+    commit_all(&root, "change workflow state and a guide");
+    repo.launch_repo_finalize();
+    let view = repo.evidence_view_text(slug);
+    let recorded = view
+        .lines()
+        .find_map(|line| line.strip_prefix("excluded_workflow_state: "))
+        .unwrap_or_else(|| panic!("{view}"));
+    let recorded: Vec<serde_json::Value> = serde_json::from_str(recorded).unwrap();
+    let paths: Vec<&str> = recorded
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, [".dev/plans/other.md", ".dev/state.md"], "{view}");
+    let (diff, excluded) = view
+        .split_once("\n### Excluded Paths\n")
+        .unwrap_or_else(|| panic!("{view}"));
+    for entry in &recorded {
+        let line = format!(
+            "- {}: {} B; workflow state is left out of the reviewed diff",
+            entry["path"].as_str().unwrap(),
+            entry["bytes"].as_u64().unwrap()
+        );
+        assert!(entry["bytes"].as_u64().unwrap() > 0, "{view}");
+        assert!(
+            excluded.lines().any(|found| found == line),
+            "{line}: {view}"
+        );
+    }
+    assert!(diff.contains("+guide-only-text"), "{view}");
+    assert!(diff.contains("+++ b/docs/state.md"), "{view}");
+    for hidden in ["state-only-text", "plan-only-text"] {
+        assert!(!view.contains(hidden), "{hidden}: {view}");
+    }
+}
+
+/// A test case body that prints `bytes` bytes and fails, so that the view keeps its output.
+fn evidence_view_loud_case(bytes: usize) -> String {
+    format!("print!(\"{{}}\", \"x\".repeat({bytes})); panic!(\"loud\");")
+}
+
+#[test]
+fn finalize_review_evidence_view_over_budget_is_a_named_blocker() {
+    let slug = "view-over";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
+    let loud = evidence_view_loud_case(4_300_000);
+    repo.launch_repo_change("core", &[("marker", ""), ("loud", &loud)]);
+    let receipt = repo.launch_repo_finalize();
+    let row = receipt
+        .lines()
+        .find(|line| {
+            line.starts_with(
+                "| finalize-review-evidence | fail | \u{2014} | BLOCKER finalize-review-evidence-over-budget: ",
+            )
+        })
+        .unwrap_or_else(|| panic!("{receipt}"));
+    // Every command, stage process, listing and case unit has its size in the row.
+    let sizes = row
+        .split_once("bytes of every stage and unit: [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(sizes, _)| sizes.split("; ").collect::<Vec<_>>())
+        .unwrap_or_else(|| panic!("{row}"));
+    let record = engine_run_record(&receipt);
+    let units = record["units"].as_array().unwrap().len();
+    let processes: usize = record["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|stage| stage["processes"].as_array())
+        .map(Vec::len)
+        .sum();
+    assert!(processes > 0, "{record}");
+    assert_eq!(sizes.len(), units + processes + 1, "{row}");
+    assert!(sizes[0].starts_with("git --version="), "{row}");
+    assert!(sizes.iter().all(|size| size.ends_with(" B")), "{row}");
+    assert!(!repo.evidence_view_path(slug).exists(), "{receipt}");
+}
+
+#[test]
+fn finalize_review_evidence_view_large_diff_omits_the_diff() {
+    let slug = "view-large-diff";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
+    let root = repo.launch_repo_root();
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(
+        root.join("docs/big.txt"),
+        "large-diff-line\n".repeat(150_000),
+    )
+    .unwrap();
+    commit_all(&root, "add a large document");
+    let receipt = repo.launch_repo_finalize();
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(!receipt.contains("finalize-review-evidence"), "{receipt}");
+    let view = repo.evidence_view_text(slug);
+    assert!(!view.contains("large-diff-line"), "diff content");
+    let range = format!("{}..{}", rev(&root, "main"), rev(&root, "HEAD"));
+    assert!(
+        view.contains(&format!("reads the fixed-range diff {range} with git")),
+        "{view}"
+    );
+    for path in ["docs/big.txt", "crates/core/src/lib.rs"] {
+        assert!(
+            view.lines().any(|line| {
+                line.strip_prefix(&format!("- {path}: "))
+                    .and_then(|rest| rest.strip_suffix(" B"))
+                    .is_some_and(|bytes| bytes.parse::<usize>().is_ok_and(|bytes| bytes > 0))
+            }),
+            "{path}: {view}"
+        );
+    }
+}
+
+#[test]
+fn finalize_review_budget_sized_submission_passes_shape_validator() {
+    let slug = "view-budget";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
+    let root = repo.launch_repo_root();
+    repo.evidence_view_review_ready(slug);
+    let text = fs::read_to_string(&repo.prompt).unwrap().replacen(
+        "## Tasks\n",
+        "## Requirements\n\n- [ ] R1 \u{2014} first requirement\n\n## Tasks\n",
+        1,
+    );
+    fs::write(&repo.prompt, text).unwrap();
+    commit_all(&root, "state the requirement");
+    let loud = evidence_view_loud_case(4_100_000);
+    repo.launch_repo_change("core", &[("marker", ""), ("loud", &loud)]);
+    let receipt = repo.launch_repo_finalize();
+    assert!(!receipt.contains("finalize-review-evidence"), "{receipt}");
+    let size = fs::metadata(repo.evidence_view_path(slug)).unwrap().len();
+    assert!(size > 4_100_000, "{size}");
+    let output = repo.evidence_view_dispatch(&[]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let spec = String::from_utf8_lossy(&output.stdout);
+    assert!(spec.contains("Evidence view: path="), "{spec}");
+    assert!(spec.contains("## Review Shape Rules"), "{spec}");
+    let row = finalize_l1_shape_row(
+        &root,
+        &repo.prompt,
+        "diff of the change and output of the view",
+    );
+    assert!(row.contains("| pass |"), "{row}");
 }

@@ -14,6 +14,10 @@ planning, execution, and finalize. It repairs supported presentation defects
 only. It never supplies missing facts, approval, task content, evidence, or
 gate authority.
 
+### Format resend and executor redispatch
+
+Format resend and executor redispatch each have a limit of 2 for one task and phase. Both limits are separate from the two-round `gal format-repair` budget and from the retry ceiling. A format resend sends the phase to the same role again. An executor redispatch dispatches the same role again. Neither consumes a retry attempt. An executor crash with no output counts as one redispatch. A third format failure stops as `format-repair:<phase>`. When the two-round `gal format-repair` budget is also exhausted, the stop is `format-repair-exhausted:<phase>`. A third executor failure, or an unresolvable route, stops as `executor-failure:<phase>`. The last two stops terminate as `gal-defect` with the safety state marked unknown.
+
 ### Invocation budget
 
 At the start of the outer workflow invocation, create one stable
@@ -162,15 +166,15 @@ and one exact next action:
 | `owner` row in a planning, refining, or prompt receipt | The plan owner corrects the content the row summary names in the bound target, then reruns that gate command. |
 | `owner` row in a preflight receipt | The plan owner corrects the content the row summary names in the execution prompt, commits it, then reruns `/gal pipeline <prompt>`. |
 | `owner` row in a boundary, converge, or handback receipt | Follow the phase protocol and handback rule that gate already defines. |
-| `owner` `finalize-review-shape` row | When the summary names the Finalize Review heading, table, cells, or `Review Independence:` line, rerun Sequence 1 with `gal pipeline <prompt> --phase finalize-review`, commit its write-back, then rerun `gal finalize-check --hygiene-only`. When it names the `## Requirements` count, the plan owner corrects the requirement bullets in a remediation commit before that rerun. |
+| `owner` `finalize-review-shape` row | When the summary names the Finalize Review heading, table, cells, or `Review Independence:` line, rerun Sequence 1 with `gal pipeline <prompt> --phase finalize-review`, commit its write-back, then rerun `gal finalize-check --hygiene-only`. When it names the `## Requirements` count, the plan owner corrects the requirement bullets in a remediation commit before that rerun. One finalize call reruns Sequence 1 at most twice, then proceeds by the `gal format-repair` budget. When that budget is exhausted, stop and mark `gal-defect`. |
 | Other `owner` finalize row | Follow the finalize failure recovery route for its failure class. |
 | Helper refusal or failure | The plan owner corrects the defect the helper's reason names in the bound target, then reruns the original gate. |
 | Budget spent and a gate still fails | The plan owner corrects the rows the last receipt names, then starts a new invocation of the same workflow. |
-| Payload refusal | Report the write-back error. The phase follows its normal retry ceiling. |
-| TEST or AUDIT dispatch stops with `Task Final Commit drift` after a resume | Check every commit `c` in `<recorded Task Final Commit>..HEAD`. Each `c` must have the subject `docs: repair preflight formatting`. `git diff --name-only c^ c` must list only the execution prompt `.dev/plans/<slug>.prompt.md`. The commit must add exactly one `Formatting-only repair` `Deviation` row. When every commit meets all three conditions, set `Task Final Commit` to HEAD and dispatch again once. Otherwise stop, record a `Deviation` row, and hand back to the human. |
+| Payload refusal | Report the write-back error. The phase follows the [format resend rule](#format-resend-and-executor-redispatch) and consumes no retry attempt. |
+| TEST or AUDIT dispatch stops with `Task Final Commit drift` after a resume | TEST accepts drift only under the TEST entry drift rule of the `gal-pipeline` skill. AUDIT applies the evidence identity rule: when input coverage of every unit in the range is established and evidence identity is unchanged, it accepts the original result, updates `Task Final Commit`, and records one `Deviation`. Otherwise stop, record a `Deviation` row, and hand back to the human. |
 | Uncertain consumption, custody, or publication | Report the residual paths and the last observed counter. The owner resolves them before any rerun. |
 
-Task test and review failures keep their normal retry ceilings. Root
+Semantic task test and review failures keep their normal retry ceilings. Format and executor failures follow the format resend and executor redispatch limits. Root
 `BLOCKING`, `Workflow: DONE`, missing content or active-plan rows, owner
 acceptance, custody, execution binding, protected paths, and task-retry gates
 stay intact. Use the applicable human handback contract when its producer and

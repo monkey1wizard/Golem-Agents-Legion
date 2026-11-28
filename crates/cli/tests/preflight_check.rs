@@ -38,6 +38,178 @@ fn create_temp_repo() -> TempDir {
     temp
 }
 
+struct PinHistoryFixture {
+    repo: TempDir,
+    prompt: PathBuf,
+    current: PathBuf,
+    retained: PathBuf,
+}
+
+impl PinHistoryFixture {
+    fn new() -> Self {
+        let repo = create_temp_repo();
+        let (prompt, _) = write_plan_and_state(repo.path(), "pin-recovery", "recovery fixture\n");
+        let current = repo
+            .path()
+            .join(".dev/pipeline/pin-recovery/preflight.receipt.md");
+        std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+        std::fs::write(
+            &current,
+            "host: claude\ndispatch_mode: host-subagent\nrun_id: 1794990648-31668\n",
+        )
+        .unwrap();
+        let retained = repo.path().join("retained.md");
+        std::fs::write(
+            &retained,
+            "host: codex\ndispatch_mode: host-subagent\nrun_id: 1794990648-31668\n",
+        )
+        .unwrap();
+        Self {
+            repo,
+            prompt,
+            current,
+            retained,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        Command::new(test_gal_exe())
+            .current_dir(self.repo.path())
+            .arg("pipeline-preflight")
+            .arg(&self.prompt)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn record(&self, until: u64) -> std::process::Output {
+        self.run(&[
+            "--record-prior-pin",
+            self.retained.to_str().unwrap(),
+            "--effective-until",
+            &until.to_string(),
+        ])
+    }
+
+    fn records(&self) -> Vec<Vec<u8>> {
+        fn visit(path: &Path, records: &mut Vec<Vec<u8>>) {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        visit(&path, records);
+                    } else if path.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy();
+                        name.starts_with("pinhist-") && name.ends_with(".record.json")
+                    }) {
+                        records.push(std::fs::read(path).unwrap());
+                    }
+                }
+            }
+        }
+        let mut records = Vec::new();
+        visit(&self.repo.path().join(".git/gal/evidence/v1"), &mut records);
+        records.sort();
+        records
+    }
+}
+
+#[test]
+fn pin_history_records_retained_receipt_without_changing_current_receipt() {
+    let f = PinHistoryFixture::new();
+    let current = std::fs::read(&f.current).unwrap();
+    let retained = std::fs::read(&f.retained).unwrap();
+    let output = f.record(100);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = f.records();
+    assert_eq!(records.len(), 1);
+    let record: serde_json::Value = serde_json::from_slice(&records[0]).unwrap();
+    let content = &record["content"];
+    assert_eq!(content["host"], "codex");
+    assert_eq!(content["dispatch_mode"], "host-subagent");
+    assert_eq!(content["run_id"], "1794990648-31668");
+    assert_eq!(content["effective_from_unix"], 0);
+    assert_eq!(content["effective_until_unix"], 100);
+    assert_eq!(
+        content["source_receipt_sha256"],
+        pipeline::usage::digest_bytes(&retained)
+    );
+    assert_eq!(std::fs::read(&f.current).unwrap(), current);
+}
+
+#[test]
+fn pin_history_refuses_different_run() {
+    let f = PinHistoryFixture::new();
+    std::fs::write(
+        &f.retained,
+        "host: codex\ndispatch_mode: host-subagent\nrun_id: different\n",
+    )
+    .unwrap();
+    assert!(!f.record(100).status.success());
+    assert!(f.records().is_empty());
+}
+
+#[test]
+fn pin_history_refuses_missing_effective_until() {
+    let f = PinHistoryFixture::new();
+    assert!(!f
+        .run(&["--record-prior-pin", f.retained.to_str().unwrap()])
+        .status
+        .success());
+    assert!(f.records().is_empty());
+}
+
+#[test]
+fn pin_history_refuses_future_boundary() {
+    let f = PinHistoryFixture::new();
+    assert!(!f.record(u64::MAX).status.success());
+    assert!(f.records().is_empty());
+}
+
+#[test]
+fn pin_history_refuses_non_following_boundary() {
+    let f = PinHistoryFixture::new();
+    assert!(f.record(100).status.success());
+    let before = f.records();
+    assert_eq!(before.len(), 1);
+    assert!(!f.record(100).status.success());
+    assert_eq!(f.records(), before);
+}
+
+#[test]
+fn pin_history_accepts_following_boundary() {
+    let f = PinHistoryFixture::new();
+    assert!(f.record(100).status.success());
+    let result = f.record(200);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let records = f.records();
+    assert_eq!(records.len(), 2);
+    let entries: Vec<serde_json::Value> = records
+        .iter()
+        .map(|bytes| serde_json::from_slice(bytes).unwrap())
+        .collect();
+    assert!(entries
+        .iter()
+        .any(|entry| entry["content"]["effective_from_unix"] == 100
+            && entry["content"]["effective_until_unix"] == 200));
+}
+
+#[test]
+fn pin_history_refuses_unreadable_retained_receipt() {
+    let f = PinHistoryFixture::new();
+    std::fs::remove_file(&f.retained).unwrap();
+    assert!(!f.record(100).status.success());
+    assert!(f.records().is_empty());
+}
+
 fn write_plan_and_state(repo: &Path, name: &str, prompt_text: &str) -> (PathBuf, PathBuf) {
     let plans_dir = repo.join(".dev").join("plans");
     std::fs::create_dir_all(&plans_dir).unwrap();
@@ -69,6 +241,65 @@ fn run_preflight(repo: &Path, prompt_path: &Path, receipt_path: &Path) -> (i32, 
         output.status.code().expect("process terminated by signal"),
         std::fs::read_to_string(receipt_path).unwrap_or_default(),
     )
+}
+
+#[test]
+fn canonical_freeze_accepts_contamination_and_rejects_invalid_files() {
+    let task = tid(1);
+    let plan = format!("# Contract\n\n## Requirements\n\n- [ ] R1 behavior\n\n## Status\n\nWorkflow: IMPLEMENT\nCurrent Task: {task}\n\n## Tasks\n\n- [ ] {task} behavior\n  - **Verification Impact**: `{{\"contract_docs\":false,\"code_logic\":true,\"cli_surface\":false,\"cross_boundary\":false}}`\n  - **Files**: `product.json`: see `helper`\n  - **Change**: Verify behavior.\n  - **Acceptance**: Assertion holds.\n\n## Test Plan\n\n| ID | Type | Description | Covers | Criteria |\n| --- | --- | --- | --- | --- |\n| probe | unit | Behavior | {task} | [{{\"criterion_id\":\"behavior\",\"requirements\":[\"R1\"],\"gate_id\":\"verification\",\"pass_condition\":\"works\",\"source_kind\":\"test\",\"target\":null,\"security\":null}}] |\n\n## Verification Map\n\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {task} | unit | `cargo test` | pass | TESTER | output |\n\n## Test Results\n\n## Review Results\n\n### Architecture Review\nCLEAR\n### Business Review\nNot requested.\n### Design Review\nNot requested.\n### Engineering Review\nCLEAR\n\n<!-- ENG_REVIEW: CLEAR -->\n");
+    let plan = plan
+        .replace("| probe | unit", &format!("| TP-{:02} | unit", 1))
+        .replace("Verify behavior.", "Verify `unrelated.bin`.");
+    for (text, expected) in [
+        (plan.clone(), true),
+        (
+            plan.replace("  - **Files**: `product.json`: see `helper`\n", ""),
+            false,
+        ),
+        (plan.replace("`product.json`", "product.json"), false),
+        // A path named only in Change passes freeze and stays out of the manifest.
+        (
+            plan.replace("Verify `unrelated.bin`.", "Verify `unrelated.json`."),
+            true,
+        ),
+    ] {
+        let repo = create_temp_repo();
+        std::fs::write(repo.path().join(".gitignore"), ".dev/\n").unwrap();
+        std::fs::write(repo.path().join("product.json"), "behavior\n").unwrap();
+        let (prompt, receipt) = write_plan_and_state(repo.path(), "contract", &text);
+        std::fs::write(repo.path().join(".dev/plans/contract.md"), &text).unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-qm", "fixture"]);
+        let (code, result) = run_preflight(repo.path(), &prompt, &receipt);
+        assert_eq!(code == 0, expected, "{result}");
+        assert_eq!(
+            result.contains("criterion_manifest_sha256:"),
+            expected,
+            "{result}"
+        );
+        if text.contains("Verify `unrelated.json`.") {
+            let field = |name: &str| {
+                result
+                    .lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .unwrap_or_else(|| panic!("no {name} line: {result}"))
+            };
+            let record = pipeline::report::EvidenceStore::open(&repo.path().join(".git"))
+                .unwrap()
+                .read(
+                    field("run_id: "),
+                    &format!(
+                        "criterion-manifest-{}",
+                        field("criterion_manifest_sha256: ")
+                    ),
+                )
+                .unwrap();
+            assert_eq!(
+                record.content["files"],
+                serde_json::json!({ task.clone(): ["product.json"] })
+            );
+        }
+    }
 }
 
 fn run_preflight_after_recovery(repo: &Path, prompt_path: &Path, receipt_path: &Path) -> String {
