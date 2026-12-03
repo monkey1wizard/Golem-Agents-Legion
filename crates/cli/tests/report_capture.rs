@@ -323,7 +323,9 @@ fn first_preflight_refusal_uses_entry_and_conflicting_run_stays_unknown() {
         .count();
     let result = fixture.call(&["pipeline-preflight", &prompt]);
     check(&result);
-    assert!(!String::from_utf8_lossy(&result.stdout).contains("operation_id:"));
+    assert!(!String::from_utf8_lossy(&result.stdout)
+        .lines()
+        .any(|line| line.starts_with("operation_id: ")));
     assert!(fs::read_to_string(&receipt)
         .unwrap()
         .contains("run-association-unknown"));
@@ -2020,4 +2022,263 @@ fn archive_skips_only_an_absent_checkpoint_receipt() {
             "{key} {name}: {stderr}"
         );
     }
+}
+
+#[test]
+fn report_generation_import_claims_only_this_invocation_markers() {
+    let fixture = Fixture::new();
+    let markers = fixture.repo.path().join(".dev/pipeline/usage-gap");
+    fs::create_dir_all(&markers).unwrap();
+    let write = |name: &str, body: &str| {
+        let path = markers.join(name);
+        fs::write(&path, body).unwrap();
+        path
+    };
+    let own =
+        |invocation: &str| format!(r#"{{"phase":"planning","invocation_id":"{invocation}"}}"#);
+    let first = write("first.json", &own("first"));
+    let second = write("second.json", &own("second"));
+    let unnamed = write("unnamed.json", r#"{"reason":"unattributable"}"#);
+    let broken = write("broken.json", "not json");
+    let unowned = [fs::read(&unnamed).unwrap(), fs::read(&broken).unwrap()];
+    let second_bytes = fs::read(&second).unwrap();
+    let imported_gaps = |output: &Output| {
+        let operation = field(output, "operation_id");
+        let entry = format!("entry-{}", &operation[3..]);
+        let store = fixture.store();
+        store
+            .list_page(&entry, None, 256)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|item| item.record_id.starts_with("gap-"))
+            .map(|item| store.read(&entry, &item.record_id).unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    let output = fixture.begin("first");
+    check(&output);
+    let imported = imported_gaps(&output);
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0].content["invocation_id"], "first");
+    assert!(!first.exists());
+    assert_eq!(fs::read(&second).unwrap(), second_bytes);
+
+    let next = fixture.begin("second");
+    check(&next);
+    let later = imported_gaps(&next);
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].content["invocation_id"], "second");
+    assert!(!second.exists());
+    assert_eq!(imported_gaps(&output), imported);
+    assert_eq!(
+        [fs::read(&unnamed).unwrap(), fs::read(&broken).unwrap()],
+        unowned
+    );
+}
+
+/// The association, success handoff, selection and ZIP that a verified goal of `retired-run`
+/// leaves at this repository.
+fn publish_verified_termination(fixture: &Fixture) {
+    use pipeline::usage::digest_bytes;
+    use std::io::Write;
+    const END: u64 = 1_700_000_000_000;
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(fixture.repo.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["commit", "-q", "--allow-empty", "-m", "verified head"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let root = fixture.repo.path().canonicalize().unwrap();
+    let scope = root.join(".dev").join("pipeline").join("retired");
+    fs::create_dir_all(&scope).unwrap();
+    let text = |path: &std::path::Path| {
+        let text = path.to_string_lossy().replace('\\', "/");
+        text.strip_prefix("//?/").unwrap_or(&text).to_owned()
+    };
+    let executable = std::path::PathBuf::from(env!("CARGO_BIN_EXE_gal"))
+        .canonicalize()
+        .unwrap();
+    let binding = pipeline::coordinator::ExecutionBinding {
+        version: pipeline::coordinator::ExecutionBinding::VERSION,
+        binding_scope: "standalone".into(),
+        worktree_root: text(&root),
+        executable_path: text(&executable),
+        executable_sha256: digest_bytes(&fs::read(&executable).unwrap()),
+    };
+    let envelope = format!(
+        "binding_scope: standalone\nexecution_binding_sha256: {}\nexecutable_path: {}\nexecutable_sha256: {}\n",
+        binding.digest().unwrap(),
+        binding.executable_path,
+        binding.executable_sha256,
+    );
+    let sealed = |body: String| {
+        json!({"original_sha256":digest_bytes(body.as_bytes()),
+            "redacted_sha256":digest_bytes(body.as_bytes()),"redacted":body})
+    };
+    let publish = |entry: &str, event_id: &str, content: serde_json::Value| {
+        fixture
+            .store()
+            .publish(&EvidenceRecord {
+                schema_version: 1,
+                event_id: event_id.into(),
+                operation_id: "fixture".into(),
+                run_id: entry.into(),
+                plan_generation: None,
+                task_id: None,
+                attempt_id: None,
+                parent_attempt_id: None,
+                phase: "pipeline".into(),
+                source_kind: event_id.into(),
+                source_version: "1".into(),
+                recorded_at_unix_ms: END,
+                content_hash: digest_bytes(&serde_json::to_vec(&content).unwrap()),
+                content,
+            })
+            .unwrap();
+    };
+    let location = digest_bytes(scope.to_string_lossy().as_bytes());
+    publish(
+        &format!("entry-scope-{}", &location[..24]),
+        "run-association",
+        json!({"run_id":"retired-run"}),
+    );
+    publish(
+        "retired-run",
+        "pipeline-terminal",
+        json!({"run_id":"retired-run","plan_scope":"retired","source_worktree":root,
+            "outcome":"goal-verified","end_unix_ms":END,"cutoff_unix_ms":END,
+            "handoff":{"run_id":"retired-run","plan_scope":"retired","source_worktree":root,
+                "head":head,"binding_scope":binding.binding_scope,
+                "execution_binding_sha256":binding.digest().unwrap(),
+                "executable_path":binding.executable_path,
+                "executable_sha256":binding.executable_sha256,
+                "coordinator_revision":null,"coordinator":null,
+                "preflight":sealed(format!("{envelope}run_id: retired-run\n")),
+                "handback":sealed(format!("{envelope}decision: goal-verified\nhead: {head}\n"))}}),
+    );
+    let summary = "# Execution summary\n";
+    let manifest = json!({"schema_version":1,"identity":{"kind":"run","id":"retired-run"},
+        "plan":"retired","end_unix_ms":END,"cutoff_unix_ms":END,
+        "items":{"summary.md":{"sha256":digest_bytes(summary.as_bytes()),
+            "length":summary.len(),"origins":[{"source":"fixture"}]}}});
+    let mut selection = manifest.clone();
+    selection["source_worktree"] = json!(root);
+    publish("retired-run", "archive-selection", selection);
+    let directory = root.join(".dev/reports/evidences");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("20231114T221320000Z__retired__retired-run.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    let manifest = serde_json::to_vec(&manifest).unwrap();
+    for (name, body) in [
+        ("manifest.json", manifest.as_slice()),
+        ("summary.md", summary.as_bytes()),
+    ] {
+        writer
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(body).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn report_terminal_finalize_usage_attaches_and_other_writes_stay_refused() {
+    let fixture = Fixture::new();
+    publish_verified_termination(&fixture);
+    let begin = |run: &str| {
+        fixture.call(&[
+            "usage",
+            "begin",
+            "--phase",
+            "finalize",
+            "--run",
+            run,
+            "--worktree",
+            fixture.repo.path().to_str().unwrap(),
+            "--host",
+            "unknown",
+        ])
+    };
+    let operations = || {
+        fixture
+            .evidence()
+            .into_iter()
+            .filter(|record| record.source_kind == "operation-begin")
+            .count()
+    };
+    // A terminal record without a success handoff admits no finalize accounting.
+    let content = json!({"run_id":"bare-run"});
+    fixture
+        .store()
+        .publish(&EvidenceRecord {
+            schema_version: 1,
+            event_id: "pipeline-terminal".into(),
+            operation_id: "fixture".into(),
+            run_id: "bare-run".into(),
+            plan_generation: None,
+            task_id: None,
+            attempt_id: None,
+            parent_attempt_id: None,
+            phase: "pipeline".into(),
+            source_kind: "pipeline-terminal".into(),
+            source_version: "1".into(),
+            recorded_at_unix_ms: 0,
+            content_hash: pipeline::usage::digest_bytes(&serde_json::to_vec(&content).unwrap()),
+            content,
+        })
+        .unwrap();
+    let refused = begin("bare-run");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("pipeline run is retired"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(operations(), 0);
+
+    // Finalize usage attaches to the terminated run through its verified handoff.
+    check(&begin("retired-run"));
+    assert!(fixture.evidence().into_iter().any(|record| {
+        record.source_kind == "operation-begin"
+            && record.phase == "finalize"
+            && record.run_id == "retired-run"
+    }));
+
+    // Another write of the terminated run stays refused and stores nothing.
+    let prompt = ".dev/plans/retired.prompt.md";
+    fs::create_dir_all(fixture.repo.path().join(".dev/plans")).unwrap();
+    fs::write(fixture.repo.path().join(prompt), "# Retired\n").unwrap();
+    let digest = pipeline::usage::digest_bytes(b"evidence");
+    fs::write(
+        fixture.repo.path().join("criterion.json"),
+        json!({"schema_version":1,"run_id":"retired-run","prompt_path":prompt,
+            "task_id":format!("T-{:02}", 1),"tp_id":format!("TP-{:02}", 1),"gate_id":"gate",
+            "source_kind":"orchestrator-check",
+            "binding":{"criterion_id":"criterion","spec_sha256":digest,"membership_sha256":digest,
+                "artifact_set_sha256":digest,"artifact_snapshot_sha256":digest},
+            "outcome":"pass","evidence_refs":[{"evidence_id":"evidence","sha256":digest}],
+            "source_operation_id":"operation","source_evidence_sha256":digest,
+            "observed_head_sha":"a".repeat(40),"goal_spec_sha256":null,"owner_acceptance_id":null,
+            "owner_target_sha256":null})
+        .to_string(),
+    )
+    .unwrap();
+    let before = fixture.evidence().len();
+    let refused = fixture.call(&["usage", "criterion-result", "--input", "criterion.json"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("criterion run binding mismatch"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(fixture.evidence().len(), before);
+    check(&begin("next-run"));
+    check(&fixture.begin("unrelated"));
 }

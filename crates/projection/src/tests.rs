@@ -5168,7 +5168,7 @@ fn finalize_lifecycle_contracts_are_projected_with_scenario_clauses() {
         "Every other failure stops finalize with no same-runtime fallback.",
         "The orchestrator runs doc-sync under the STEWARD contract and dispatches no STEWARD executor.",
         "The orchestrator owns commit, merge, teardown, state write, plan deletion, and tag.",
-        "Mechanical checks such as `doc-link-resolution` do not prove a document is correct",
+        "registers each new or changed documentation claim in the [claims table]",
         "`gal finalize-check <plan-or-prompt>` (default receipt",
         "**never pass `--hygiene-only` here**",
     ] {
@@ -5253,7 +5253,7 @@ fn finalize_lifecycle_contracts_are_projected_with_scenario_clauses() {
         "Human acceptance is separate from landing authority",
         "A read-only terminal-reverify never chains into finalize.",
         "Only a genuinely absent AUDITOR route (`reason=no-routing`) permits the in-process review",
-        "Mechanical checks do not prove document correctness.",
+        "A **mechanical check** has a fixed result and runs as a test engine unit.",
         "Never restart the ordinary pipeline on a `DONE` prompt.",
     ] {
         assert!(
@@ -5617,6 +5617,9 @@ fn test_obligation_contracts_are_projected() {
             "Report one complete problem list per run, not one failure at a time.",
             "Acceptance must name a target selector and an exact filter.",
             "| unit | `cargo test -p <package> --test <target> <exact_test_name> -- --exact` | [Expected result] | TESTER | [Evidence location] |",
+            "A manual TP must not start its own complete or affected-suite run.",
+            "In failures mode, `--base` is the head of the previous run record, and an incomplete previous record reruns in task mode.",
+            "Finalize-stage tests run only through `gal finalize-check`.",
         ],
         &[
             "A full suite is selected only when the affected closure or an explicit release requirement needs it.",
@@ -5690,6 +5693,20 @@ fn test_obligation_contracts_are_projected() {
             "must not delete the round ledger",
             "before any test unit starts",
             "engine issue kind",
+            "Finalize-stage tests run only through `gal finalize-check`.",
+            "finalize-multi-plan-invalid",
+            "Excluded member commits:",
+            "A member review excludes only the commits on the Excluded member commits: line of its review spec.",
+            "Merge every member branch into the integration branch before making any integration fix on it.",
+            "every member archives first, each member verifies its archive once before removal, and the worktree is removed only after every verification passes.",
+            "Interleaved member history",
+            "--landing-ready",
+            "finalize-landing-stale",
+            "git merge <merged_head>",
+            "Run gal finalize-check with --landing-ready and the same --scope as the merge step.",
+            "After landing, confirm that the merge commit contains merged_head and that its tree equals the tree of merged_head.",
+            "Post-land confirmation failed",
+            "When git fast-forwards, the new landing branch tip is merged_head itself and counts as the merge commit.",
         ],
         &[
             "A failing test command reruns only its failed cases, once.",

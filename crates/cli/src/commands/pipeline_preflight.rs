@@ -26,6 +26,8 @@ struct Args {
     dispatch_mode: DispatchMode,
     host_session: Option<String>,
     prior_pin: Option<(PathBuf, u64)>,
+    entry_operation: Option<String>,
+    precondition_refusal: Option<PathBuf>,
 }
 
 /// Orchestrator binding that a preflight receipt records. A bound record names the host
@@ -106,6 +108,17 @@ pub(crate) fn read_pin(prompt: &Path) -> Result<PreflightPin, PinError> {
         }
     })?;
     parse_pin_text(&text)
+}
+
+/// The pin for a read that only verifies a run. A removed receipt is answered only by a verified
+/// success handoff. A path that drives, writes or opens a run uses `read_pin`.
+pub(crate) fn read_verification_pin(prompt: &Path) -> Result<PreflightPin, PinError> {
+    let path = resolve_receipt_path(Some(prompt), None, "preflight.receipt.md")
+        .map_err(|_| PinError::Unparseable)?;
+    let bytes = super::report_capture::read_scope_file(&path)
+        .map_err(|_| PinError::Unparseable)?
+        .ok_or(PinError::Missing)?;
+    parse_pin_text(std::str::from_utf8(&bytes).map_err(|_| PinError::Unparseable)?)
 }
 
 fn parse_pin_text(text: &str) -> Result<PreflightPin, PinError> {
@@ -562,6 +575,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut host_session: Option<String> = None;
     let mut prior_receipt = None;
     let mut effective_until = None;
+    let mut entry_operation: Option<String> = None;
+    let mut precondition_refusal: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -597,6 +612,26 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     .next()
                     .ok_or("--host-session requires a host session reference")?;
                 host_session = Some(v.clone());
+            }
+            "--entry-operation" => {
+                if entry_operation.is_some() {
+                    return Err("duplicate --entry-operation".into());
+                }
+                let value = it
+                    .next()
+                    .filter(|v| !v.starts_with("--"))
+                    .ok_or("--entry-operation requires an operation id")?;
+                entry_operation = Some(value.clone());
+            }
+            "--precondition-refusal" => {
+                if precondition_refusal.is_some() {
+                    return Err("duplicate --precondition-refusal".into());
+                }
+                let value = it
+                    .next()
+                    .filter(|v| !v.starts_with("--"))
+                    .ok_or("--precondition-refusal requires an evidence path")?;
+                precondition_refusal = Some(PathBuf::from(value));
             }
             "--record-prior-pin" => {
                 if prior_receipt.is_some() {
@@ -651,9 +686,22 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             || receipt.is_some()
             || host.is_some()
             || host_session.is_some()
+            || entry_operation.is_some()
+            || precondition_refusal.is_some()
             || dispatch_mode != DispatchMode::Routed)
     {
         return Err("--record-prior-pin cannot be combined with preflight options".into());
+    }
+    if terminal_reverify && (entry_operation.is_some() || precondition_refusal.is_some()) {
+        return Err("--terminal-reverify does not accept entry chain options".into());
+    }
+    if precondition_refusal.is_some()
+        && (receipt.is_some()
+            || host.is_some()
+            || host_session.is_some()
+            || dispatch_mode != DispatchMode::Routed)
+    {
+        return Err("--precondition-refusal cannot be combined with preflight options".into());
     }
     if terminal_reverify && receipt.is_some() {
         return Err("--terminal-reverify is prompt-only and does not accept --receipt".to_string());
@@ -680,7 +728,146 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         dispatch_mode,
         host_session,
         prior_pin,
+        entry_operation,
+        precondition_refusal,
     })
+}
+
+/// The `## Preconditions` rows of a prompt as ID, check command and expected result.
+fn precondition_rows(prompt: &str) -> Result<Vec<[String; 3]>, String> {
+    let mut lines = prompt
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "## Preconditions");
+    lines
+        .next()
+        .ok_or("the prompt has no ## Preconditions section")?;
+    let mut table = lines
+        .take_while(|line| !line.starts_with("## "))
+        .filter(|line| line.starts_with('|'))
+        .map(super::finalize_check::split_md_row);
+    let header = table.next().ok_or("## Preconditions has no table")?;
+    let mut columns = [0; 3];
+    for (slot, name) in columns
+        .iter_mut()
+        .zip(["ID", "Check command", "Expected result"])
+    {
+        *slot = header
+            .iter()
+            .position(|cell| cell.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("## Preconditions has no `{name}` column"))?;
+    }
+    table
+        .filter(|cells| {
+            !cells
+                .iter()
+                .all(|cell| !cell.is_empty() && cell.chars().all(|c| c == '-' || c == ':'))
+        })
+        .map(|cells| {
+            let cell = |index: usize| {
+                cells
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| "## Preconditions has a short row".to_string())
+            };
+            Ok([cell(columns[0])?, cell(columns[1])?, cell(columns[2])?])
+        })
+        .collect()
+}
+
+/// Verifies precondition refusal evidence against the prompt, worktree and plan scope. It only
+/// reads what the orchestrator observed and never runs a command.
+fn refusal_evidence(
+    bytes: &[u8],
+    prompt: &[u8],
+    worktree: &Path,
+    plan_scope: &str,
+) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("evidence is not JSON: {e}"))?;
+    if value["schema_version"] != 1 {
+        return Err("evidence schema_version must be 1".into());
+    }
+    if value["prompt_sha256"].as_str() != Some(&pipeline::usage::digest_bytes(prompt)) {
+        return Err("evidence prompt_sha256 does not match the prompt".into());
+    }
+    let same_worktree = value["worktree"]
+        .as_str()
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .zip(std::fs::canonicalize(worktree).ok())
+        .is_some_and(|(named, current)| named == current);
+    if !same_worktree {
+        return Err("evidence worktree is not this worktree".into());
+    }
+    if value["plan_scope"].as_str() != Some(plan_scope) {
+        return Err("evidence plan_scope does not match the prompt".into());
+    }
+    if !value["reason"]
+        .as_str()
+        .is_some_and(|reason| !reason.trim().is_empty())
+    {
+        return Err("evidence needs a refusal reason".into());
+    }
+    let text = std::str::from_utf8(prompt).map_err(|e| format!("prompt is not UTF-8: {e}"))?;
+    let mut expected = precondition_rows(text)?;
+    let rows = value["rows"].as_array().ok_or("evidence needs rows")?;
+    let mut observed = 0;
+    for row in rows {
+        let index = expected
+            .iter()
+            .position(|[id, command, result]| {
+                row["id"].as_str() == Some(id)
+                    && row["command"].as_str() == Some(command)
+                    && row["expected"].as_str() == Some(result)
+            })
+            .ok_or("an evidence row does not match one unused precondition of the prompt")?;
+        let [id, ..] = expected.remove(index);
+        let outputs = ["exit_status", "stdout", "stderr"];
+        match row["status"].as_str() {
+            Some("observed") => {
+                let status = &row["exit_status"];
+                if !(status.is_i64() || status.as_str().is_some_and(|text| !text.is_empty()))
+                    || !row["stdout"].is_string()
+                    || !row["stderr"].is_string()
+                {
+                    return Err(format!("{id} needs exit_status, stdout and stderr"));
+                }
+                observed += 1;
+            }
+            Some("not-run") => {
+                if outputs.iter().any(|field| !row[*field].is_null()) {
+                    return Err(format!("{id} was not run and cannot record output"));
+                }
+            }
+            _ => return Err(format!("{id} status must be observed or not-run")),
+        }
+    }
+    if let Some([id, ..]) = expected.first() {
+        return Err(format!("evidence omits {id}"));
+    }
+    if observed == 0 {
+        return Err("evidence needs at least one observed row".into());
+    }
+    Ok(value)
+}
+
+/// Ends the observation of one ordinary preflight and prints its entry operation id.
+fn close_entry(
+    observation: super::report_capture::PipelineObservation,
+    exit: ExitCode,
+    detail: serde_json::Value,
+    note: super::report_capture::EntryNote,
+) -> bool {
+    match observation.finish_entry(exit, detail, note) {
+        Ok(operation) => {
+            println!("entry_operation_id: {operation}");
+            true
+        }
+        Err(error) => {
+            eprintln!("pipeline evidence capture failed: {error}");
+            false
+        }
+    }
 }
 
 /// Return a prompt eligible for linked-worktree recovery. Receipt-pinned and
@@ -691,6 +878,7 @@ pub(crate) fn fresh_prompt_entry(args: &[String]) -> Option<PathBuf> {
         || parsed.terminal_reverify
         || parsed.host.is_some()
         || parsed.host_session.is_some()
+        || parsed.precondition_refusal.is_some()
         || preflight_pin_exists(&parsed.prompt)
     {
         return None;
@@ -1837,11 +2025,62 @@ pub(crate) fn cmd_pipeline_preflight_observed(
         super::dispatch::resolve_scope(&parsed.prompt),
     ) {
         if let Err(error) =
-            super::report_capture::refuse_closed_worktree(&common, &repo_root, Some(&scope))
+            super::report_capture::refuse_closed_worktree(&common, &repo_root, Some(&scope), None)
         {
             eprintln!("gal pipeline-preflight: {error}");
             return ExitCode::Error;
         }
+    }
+    let entry_scope = super::dispatch::resolve_scope(&parsed.prompt).unwrap_or_default();
+    // An invalid parent chain refuses before any write.
+    if let Some(root) = &parsed.entry_operation {
+        let checked = super::usage::git_common_dir_in(&repo_root)
+            .map_err(super::report_capture::CaptureError)
+            .and_then(|common| {
+                super::report_capture::check_entry_parent(&common, &repo_root, &entry_scope, root)
+            });
+        if let Err(error) = checked {
+            eprintln!("gal pipeline-preflight: {error}");
+            return ExitCode::Usage;
+        }
+    }
+    let prompt_sha256 = |bytes: &[u8]| pipeline::usage::digest_bytes(bytes);
+    // A precondition refusal only records what was observed. It writes no receipt, run or pin.
+    if let Some(path) = &parsed.precondition_refusal {
+        let verified = std::fs::read(&parsed.prompt)
+            .and_then(|prompt| Ok((prompt, std::fs::read(path)?)))
+            .map_err(|error| error.to_string())
+            .and_then(|(prompt, bytes)| {
+                let evidence = refusal_evidence(&bytes, &prompt, &repo_root, &entry_scope)?;
+                Ok((prompt_sha256(&prompt), evidence))
+            });
+        let (digest, evidence) = match verified {
+            Ok(verified) => verified,
+            Err(error) => {
+                eprintln!("gal pipeline-preflight: precondition refusal rejected: {error}");
+                return ExitCode::Usage;
+            }
+        };
+        let request = serde_json::json!({"command":"pipeline-preflight", "prompt":parsed.prompt, "precondition_refusal":path});
+        let recorded =
+            super::report_capture::PipelineObservation::start(&repo_root, &parsed.prompt, request)
+                .is_some_and(|observation| {
+                    close_entry(
+                        observation,
+                        ExitCode::Error,
+                        serde_json::json!({"outcome":"refused", "reason":"precondition-refusal"}),
+                        super::report_capture::EntryNote {
+                            kind: "precondition-refusal",
+                            prompt_sha256: digest,
+                            root: parsed.entry_operation.clone(),
+                            evidence,
+                        },
+                    )
+                });
+        if !recorded {
+            eprintln!("gal pipeline-preflight: precondition refusal was not recorded");
+        }
+        return ExitCode::Error;
     }
     let mut observation = (!parsed.terminal_reverify).then(|| {
         super::report_capture::PipelineObservation::start(&repo_root, &parsed.prompt,
@@ -1852,6 +2091,17 @@ pub(crate) fn cmd_pipeline_preflight_observed(
     }
     let raw = std::fs::read(&parsed.prompt).unwrap_or_default();
     let prompt_text = String::from_utf8(raw.clone()).unwrap_or_default();
+    // A repair attempt that cannot be recorded must not authorize execution.
+    if parsed.entry_operation.is_some() && observation.is_none() {
+        eprintln!("gal pipeline-preflight: cannot record the entry chain attempt");
+        return ExitCode::Error;
+    }
+    let entry_note = || super::report_capture::EntryNote {
+        kind: "preflight",
+        prompt_sha256: prompt_sha256(&raw),
+        root: parsed.entry_operation.clone(),
+        evidence: serde_json::Value::Null,
+    };
 
     let retired_marker = check_retired_marker(&prompt_text);
     let cursor = read_resume_cursor(&prompt_text);
@@ -1875,6 +2125,10 @@ pub(crate) fn cmd_pipeline_preflight_observed(
             check_workflow_not_done(&prompt_text),
             check_wrong_plan(&parsed.prompt, &repo_root),
             check_integration_branch(&repo_root, &prompt_text),
+            super::prompt_check::prompt_size_check(
+                raw.len(),
+                super::prompt_check::PROMPT_RUNTIME_LIMIT,
+            ),
         ]
     };
 
@@ -1926,7 +2180,12 @@ pub(crate) fn cmd_pipeline_preflight_observed(
                 parent.display()
             );
             if let Some(observation) = observation.take() {
-                observation.finish(ExitCode::Error, serde_json::json!({"outcome":"refused", "reason":"receipt-directory-unavailable","error":e.to_string()}));
+                close_entry(
+                    observation,
+                    ExitCode::Error,
+                    serde_json::json!({"outcome":"refused", "reason":"receipt-directory-unavailable","error":e.to_string()}),
+                    entry_note(),
+                );
             }
             return ExitCode::Error;
         }
@@ -1945,7 +2204,12 @@ pub(crate) fn cmd_pipeline_preflight_observed(
         Err(error) => {
             eprintln!("gal pipeline-preflight: {error}");
             if let Some(observation) = observation.take() {
-                observation.finish(ExitCode::Error, serde_json::json!({"outcome":"refused", "reason":"runtime-identity-unavailable","error":error}));
+                close_entry(
+                    observation,
+                    ExitCode::Error,
+                    serde_json::json!({"outcome":"refused", "reason":"runtime-identity-unavailable","error":error}),
+                    entry_note(),
+                );
             }
             return ExitCode::Error;
         }
@@ -1964,7 +2228,15 @@ pub(crate) fn cmd_pipeline_preflight_observed(
     let run_id = match &run_association {
         Some(super::report_capture::RunAssociation::Bound(run)) => run.clone(),
         Some(super::report_capture::RunAssociation::Unknown) => String::new(),
-        _ => resume_pin.map(|pin| pin.run_id).unwrap_or_else(new_run_id),
+        // A retired run is never revived by its remaining pin.
+        _ => resume_pin
+            .map(|pin| pin.run_id)
+            .filter(|run| {
+                super::usage::git_common_dir_in(&repo_root).map_or(true, |common| {
+                    super::report_capture::refuse_retired_run(&common, run).is_ok()
+                })
+            })
+            .unwrap_or_else(new_run_id),
     };
     let prior_pin = (!parsed.terminal_reverify)
         .then(|| read_pin(&parsed.prompt).ok())
@@ -1983,9 +2255,11 @@ pub(crate) fn cmd_pipeline_preflight_observed(
         ) {
             eprintln!("gal pipeline-preflight: {reason}");
             if let Some(observation) = observation.take() {
-                observation.finish(
+                close_entry(
+                    observation,
                     ExitCode::Usage,
                     serde_json::json!({"outcome":"refused", "reason":"pin-switch-refused"}),
+                    entry_note(),
                 );
             }
             return ExitCode::Usage;
@@ -2011,14 +2285,24 @@ pub(crate) fn cmd_pipeline_preflight_observed(
                             Err(error) => eprintln!("pipeline evidence capture failed: {error}"),
                         }
                     }
-                    observation.finish(ExitCode::Usage, serde_json::json!({"outcome":"refused", "reason":"unresolved-host-attempt", "attempt_id":attempt_id}));
+                    close_entry(
+                        observation,
+                        ExitCode::Usage,
+                        serde_json::json!({"outcome":"refused", "reason":"unresolved-host-attempt", "attempt_id":attempt_id}),
+                        entry_note(),
+                    );
                 }
                 return ExitCode::Usage;
             }
             Err(error) => {
                 eprintln!("gal pipeline-preflight: {error}");
                 if let Some(observation) = observation.take() {
-                    observation.finish(ExitCode::Error, serde_json::json!({"outcome":"refused", "reason":"host-attempt-unavailable", "error":error}));
+                    close_entry(
+                        observation,
+                        ExitCode::Error,
+                        serde_json::json!({"outcome":"refused", "reason":"host-attempt-unavailable", "error":error}),
+                        entry_note(),
+                    );
                 }
                 return ExitCode::Error;
             }
@@ -2181,17 +2465,42 @@ pub(crate) fn cmd_pipeline_preflight_observed(
         })();
         if let Err(error) = result {
             eprintln!("gal pipeline-preflight: cannot publish pin history: {error}");
+            if let Some(observation) = observation.take() {
+                close_entry(
+                    observation,
+                    ExitCode::Error,
+                    serde_json::json!({"outcome":"refused", "reason":"pin-history-unavailable", "error":error}),
+                    entry_note(),
+                );
+            }
             return ExitCode::Error;
         }
     }
+    // Record before the receipt write, and print the id after the summary lines.
+    let mut entry_line = None;
     if let Some(observation) = observation {
-        observation.finish(receipt.exit_code(), serde_json::json!({"outcome":if receipt.passed() { "pass" } else { "refused" }, "receipt_text":content, "receipt_sha256":pipeline::usage::digest_bytes(content.as_bytes())}));
+        match observation.finish_entry(
+            receipt.exit_code(),
+            serde_json::json!({"outcome":if receipt.passed() { "pass" } else { "refused" }, "receipt_text":content, "receipt_sha256":pipeline::usage::digest_bytes(content.as_bytes())}),
+            entry_note(),
+        ) {
+            Ok(operation) => entry_line = Some(format!("entry_operation_id: {operation}")),
+            Err(error) => {
+                eprintln!("pipeline evidence capture failed: {error}");
+                if parsed.entry_operation.is_some() {
+                    return ExitCode::Error;
+                }
+            }
+        }
     }
     if let Err(e) = std::fs::write(&parsed.receipt, &content) {
         eprintln!(
             "gal pipeline-preflight: cannot write receipt {}: {e}",
             parsed.receipt.display()
         );
+        if let Some(line) = entry_line {
+            println!("{line}");
+        }
         return ExitCode::Error;
     }
 
@@ -2205,11 +2514,96 @@ pub(crate) fn cmd_pipeline_preflight_observed(
     if let Some(operation) = pipeline_operation_id {
         println!("operation_id: {operation}");
     }
+    if let Some(line) = entry_line {
+        println!("{line}");
+    }
     receipt.exit_code()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn report_entry_refusal_evidence_matches_every_precondition_row() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let prompt = "## Preconditions\n\n| ID | Requirement | Check command | Expected result | How to satisfy |\n| --- | --- | --- | --- | --- |\n| PC-01 | Tool | `tool --version` | version | Install |\n| PC-02 | Token | `tool whoami` | name | Sign in |\n\n## Tasks\n";
+        let evidence = serde_json::json!({
+            "schema_version": 1,
+            "prompt_sha256": pipeline::usage::digest_bytes(prompt.as_bytes()),
+            "worktree": dir.path(),
+            "plan_scope": "entry",
+            "reason": "PC-01 is unmet",
+            "rows": [
+                {"id":"PC-01","command":"`tool --version`","expected":"version","status":"observed","exit_status":127,"stdout":"","stderr":"not found"},
+                {"id":"PC-02","command":"`tool whoami`","expected":"name","status":"not-run"}
+            ]
+        });
+        let check = |value: &serde_json::Value| {
+            super::refusal_evidence(
+                &serde_json::to_vec(value).unwrap(),
+                prompt.as_bytes(),
+                dir.path(),
+                "entry",
+            )
+        };
+        assert_eq!(check(&evidence).unwrap(), evidence);
+        for (pointer, value) in [
+            ("/schema_version", serde_json::json!(2)),
+            ("/prompt_sha256", serde_json::json!("0")),
+            ("/worktree", serde_json::json!(dir.path().join("other"))),
+            ("/plan_scope", serde_json::json!("other")),
+            ("/reason", serde_json::json!(" ")),
+            ("/rows/0/command", serde_json::json!("`tool --help`")),
+            ("/rows/0/expected", serde_json::json!("help")),
+            ("/rows/0/exit_status", serde_json::Value::Null),
+            ("/rows/0/stderr", serde_json::Value::Null),
+            ("/rows/0/status", serde_json::json!("passed")),
+            ("/rows/1/status", serde_json::json!("observed")),
+        ] {
+            let mut changed = evidence.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert!(check(&changed).is_err(), "{pointer}");
+        }
+        for rows in [
+            serde_json::json!([evidence["rows"][0]]),
+            serde_json::json!([evidence["rows"][0], evidence["rows"][0]]),
+            serde_json::json!([
+                {"id":"PC-01","command":"`tool --version`","expected":"version","status":"not-run"},
+                evidence["rows"][1]
+            ]),
+        ] {
+            let mut changed = evidence.clone();
+            changed["rows"] = rows;
+            assert!(check(&changed).is_err(), "{changed}");
+        }
+    }
+
+    #[test]
+    fn report_entry_options_refuse_conflicting_preflight_options() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["plan.prompt.md".to_string()];
+            args.extend(extra.iter().map(|arg| arg.to_string()));
+            super::parse_args(&args)
+        };
+        let refusal = ["--precondition-refusal", "evidence.json"];
+        let chain = ["--entry-operation", "op-0000000000000000"];
+        assert!(parse(&[refusal, chain].concat()).is_ok());
+        for extra in [
+            [&chain[..], &chain[..]].concat(),
+            [&refusal[..], &["--receipt", "r.md"]].concat(),
+            [&refusal[..], &["--host", "claude"]].concat(),
+            [&refusal[..], &["--terminal-reverify"]].concat(),
+            [&chain[..], &["--terminal-reverify"]].concat(),
+            [
+                &chain[..],
+                &["--record-prior-pin", "r.md", "--effective-until", "1"],
+            ]
+            .concat(),
+            vec!["--entry-operation"],
+        ] {
+            assert!(parse(&extra).is_err(), "{extra:?}");
+        }
+    }
+
     /// Writes a source plan and its prompt, then returns the failed parity row
     /// and the freeze rows added for it, both from the production functions.
     fn dedup_rows(

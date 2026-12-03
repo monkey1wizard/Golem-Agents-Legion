@@ -55,6 +55,17 @@ Each commit should be a single logical unit of work:
 - Commit message follows the `git-commits` skill: `feat: add login endpoint`
 - Never commit broken code — each commit must be buildable
 
+## Claims Table
+
+When a change touches `README.md` or a `.md` file under English `docs/`, create or update the claims table `.dev/plans/<slug>.claims.md` and list that file in the task Files. `docs/i18n/` is outside this rule.
+
+The table has the columns `ID`, `Document`, `Claim`, `Code`, `Proof`, in that order, with one row for each new or changed claim:
+
+- `ID` is stable. A rewritten or weakened claim keeps its ID.
+- `Document` is `path:start-end` with one-based line numbers, and the `Claim` text is inside that range. Every new or changed line falls in some row's range, except blank lines, Markdown heading lines, table separator lines, and code fence marker lines.
+- `Code` names the code that the claim rests on.
+- `Proof` has two forms. Use `test: <package> <case>` for a claim about commands, flags, output, paths, or other executable behavior. `<package>` is the Cargo package and `<case>` is the case name that the test engine records. A test plan ID is not proof. Use `rationale: <one-sentence reason>` for design rationale, architecture explanation, and term definitions.
+
 ## Deviation Rules
 
 When reality differs from the plan:

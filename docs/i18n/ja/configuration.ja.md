@@ -39,6 +39,7 @@ GAL はマシンローカルな設定を `~/.gal/config/config.json` に保存�
 | `hostSubagentModels` | 任意 | object | ホストサブエージェントのディスパッチで使う、ホストと tier ごとのモデル上書き。[ホストサブエージェント (host subagent) ディスパッチモード](#ホストサブエージェント-host-subagent-ディスパッチモード)を参照してください。 |
 | `memoryHarvest` | 任意 | object | `{ enabled: boolean }` 形式のプロバイダーメモリーハーベスティング設定。デフォルトは無効です。 |
 | `quickfix` | 任意 | object | クイックフィックスレーンの上限値と Stop フックのスイッチ。[クイックフィックスレーン (quickfix)](#クイックフィックスレーン-quickfix)を参照してください。 |
+| `testRun` | 任意 | object | 各 `gal test-run` 実行の単位容量。[テスト実行容量 (testRun)](#テスト実行容量-testrun)を参照してください。 |
 
 コア設定では外部ノートバックエンドを管理しません。外部ノート仕様の詳細は `plugins/gal-core/conventions/optional-capabilities.md` を参照してください。リポジトリの調査出力は既定で `.dev/research/` に保存され、一時作業ファイルは `.dev/tmp` に配置されます。
 
@@ -60,6 +61,31 @@ GAL はマシンローカルな設定を `~/.gal/config/config.json` に保存�
 ```
 
 形式が不正な `quickfix` キーはエラーになり、デフォルト値へのフォールバックはありません。次の場合はエラーです。`quickfix` の値がオブジェクトでない場合、上限値が非負整数でない場合、`hook` の値が `true` または `false` でない場合、上記 4 つ以外のフィールド名がある場合です。
+
+## テスト実行容量 (testRun)
+
+`testRun` キーは `~/.gal/config/config.json` の最上位に置きます。このキーは、[ワークフロー](workflows.ja.md#テストエンジン)で説明する `gal test-run` の 1 回の実行の容量を設定します。ファイル、キー、またはフィールドがない場合は、下表のデフォルト値を使います。
+
+| フィールド | 型 | デフォルト | 説明 |
+| --- | --- | --- | --- |
+| `unitCapacity` | 正の整数 | `max(min(n, 3), n / 3)` | 1 回の実行の CPU スロット数。 |
+| `memoryMib` | 正の整数 | CPU スロット数 × 512 | 1 回の実行のメモリー予算（MiB）。 |
+
+デフォルトの式の `n` は論理 CPU 数で、除算は整数除算です。論理 CPU 数が 1、2、4、8、24 の場合、デフォルトはそれぞれ 1、2、3、3、8 スロットです。CPU 数を取得できない場合、デフォルトは 1 スロットです。デフォルトのメモリー予算は、メモリーがスロット数を制限しない大きさです。テストエンジンの各単位は CPU スロットを 1 つと 512 MiB を使い、どちらかの予算に空きがない場合、次の単位は待ちます。GAL は実行中のメモリー使用量を読み取りません。
+
+```json
+{
+  "testRun": { "unitCapacity": 8, "memoryMib": 16384 }
+}
+```
+
+設定に `testRun` がない場合、`install-gal` スキルで両方の値を初期化できます。このスキルは `unitCapacity` を上記の式で、`memoryMib` を物理メモリーの 4 分の 1 に設定し、同意を得た後にだけ書き込みます。両方の値は後から編集できます。フィールドを削除すると、その値は自動のデフォルト値に戻ります。
+
+形式が不正な設定では `gal test-run` が失敗し、デフォルト値へのフォールバックはありません。どのエラーメッセージも設定ファイルのパスを含みます。
+
+- 無効な JSON の場合、メッセージは JSON パーサーのエラーも含みます。
+- ルートがオブジェクトでない場合、メッセージは `root` という語と受け取った JSON の型も含みます。
+- `testRun` の値がオブジェクトでない場合、フィールドの値が正の整数でない場合、または他のフィールド名がある場合、メッセージはフィールド名と受け取った値も含みます。
 
 ## エグゼキュータールーティング（`executorRouting`）
 
@@ -316,7 +342,7 @@ run が紐付いた worktree を削除する前に、finalize は `gal finalize-
 
 アーカイブ内容は認証情報、認証ヘッダー、既知の秘密値をマスクする。マスク規則のバージョン、範囲、元の長さ、元のハッシュを保持する。未知の環境変数やアカウントデータは自動収集しない。保存先はリポジトリのローカル Git common directory である。リモートへの自動転送や Git による自動追跡は行わない。
 
-preflight レシートに `run_id:` 行がなく、worktree proof もない場合、finalize はアーカイブコマンドを省略し、2 引数で `gal pipeline-clean <plan-or-prompt>` を呼び出す。worktree のアーカイブ後は、main に `run_id:` 行がなくても、その worktree proof を使って main をアーカイブする。2 引数の形式は、run に紐付いたスコープや run の関連付けが不明なスコープを拒否する。Git common directory に同じスコープの worktree アーカイブまたは closure がある場合や、その保存先を読み取れない場合も拒否する。クリーンアップが `refused` を返した場合は結果をレポートに記録する。これらのスコープは所有者が手動で処理する。
+preflight レシートと `gal finalize-check <plan-or-prompt> --retired-run` のどちらからも run が得られず、worktree proof もない場合、finalize はアーカイブコマンドを省略し、2 引数で `gal pipeline-clean <plan-or-prompt>` を呼び出す。worktree のアーカイブ後は、main に `run_id:` 行がなくても、その worktree proof を使って main をアーカイブする。2 引数の形式は、run に紐付いたスコープや run の関連付けが不明なスコープを拒否する。Git common directory に同じスコープの worktree アーカイブまたは closure がある場合や、その保存先を読み取れない場合も拒否する。クリーンアップが `refused` を返した場合は結果をレポートに記録する。これらのスコープは所有者が手動で処理する。run がないと扱うのは、レシートに `run_id:` 行がなく、`retired_run: none` が出力された場合だけである。`gal finalize-check <plan-or-prompt> --retired-run` が拒否した場合は finalize を停止し、run がないとは扱わない。パイプライン終了後から finalize までの間に `gal` を再ビルドまたはアップグレードした場合、このコマンドは実行ファイルのバインドが一致しないため拒否する。その場合は、パイプラインを終了した版の `gal` で finalize を実行する。
 
 `gal usage collect` を実行するとき、使用量記録は実行ごとに 2 つの任意の入力ファイルを読み取ります。どちらのファイルも `~/.gal/config/config.json` には属さず、トークンやコストのカウンターも含みません。契約は [`usage-accounting.md`](../../../plugins/gal-core/conventions/usage-accounting.md) です。
 

@@ -292,14 +292,14 @@ fn count_changed_lines(repo: &Path, changed: &BTreeSet<String>) -> Result<u64, S
 }
 
 /// True when `project_md` has a `## Protected Paths` heading.
-fn has_protected_paths_heading(project_md: &str) -> bool {
+pub(crate) fn has_protected_paths_heading(project_md: &str) -> bool {
     project_md
         .lines()
         .any(|line| line.trim_end() == "## Protected Paths")
 }
 
 /// Backticked entries under the `## Protected Paths` heading.
-fn parse_protected_paths(project_md: &str) -> Vec<String> {
+pub(crate) fn parse_protected_paths(project_md: &str) -> Vec<String> {
     let mut in_section = false;
     let mut section = String::new();
     for line in project_md.lines() {
@@ -321,9 +321,37 @@ fn parse_protected_paths(project_md: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_under_protected_path(path: &str, entry: &str) -> bool {
+pub(crate) fn is_under_protected_path(path: &str, entry: &str) -> bool {
     let entry = entry.trim_end_matches('/');
     path == entry || path.starts_with(&format!("{entry}/"))
+}
+
+/// Protected Paths entries from the `.dev/project.md` committed at `commit`.
+/// Working-tree edits are ignored. Each failure names what went wrong.
+pub(crate) fn protected_paths_at(repo: &Path, commit: &str) -> Result<Vec<String>, String> {
+    let listing = run_git(
+        repo,
+        &["ls-tree", "--name-only", commit, "--", ".dev/project.md"],
+    )
+    .map_err(|error| format!("cannot read .dev/project.md at {commit}: {error}"))?;
+    if listing.iter().all(u8::is_ascii_whitespace) {
+        return Err(format!(".dev/project.md is missing at {commit}"));
+    }
+    let bytes = run_git(repo, &["show", &format!("{commit}:.dev/project.md")])
+        .map_err(|error| format!("cannot read .dev/project.md at {commit}: {error}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    if !has_protected_paths_heading(&text) {
+        return Err(format!(
+            ".dev/project.md at {commit} has no Protected Paths heading"
+        ));
+    }
+    let entries = parse_protected_paths(&text);
+    if entries.is_empty() {
+        return Err(format!(
+            ".dev/project.md at {commit} lists no path under Protected Paths"
+        ));
+    }
+    Ok(entries)
 }
 
 fn touched_paths(changed: &BTreeSet<String>, protected: &[String]) -> Vec<String> {
@@ -1412,6 +1440,75 @@ Protected Paths
         assert!(is_under_protected_path("a/b/c.rs", "a/b/"));
         assert!(is_under_protected_path("a/b", "a/b/"));
         assert!(!is_under_protected_path("a/bc/d.rs", "a/b/"));
+    }
+
+    fn unified_protected_repo(project_md: Option<&str>) -> (tempfile::TempDir, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        run_git(root, &["init", "-q", "-b", "main"]).unwrap();
+        run_git(root, &["config", "user.email", "t@t"]).unwrap();
+        run_git(root, &["config", "user.name", "t"]).unwrap();
+        run_git(root, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(root.join("README.md"), "x\n").unwrap();
+        if let Some(text) = project_md {
+            std::fs::create_dir_all(root.join(".dev")).unwrap();
+            std::fs::write(root.join(".dev/project.md"), text).unwrap();
+        }
+        run_git(root, &["add", "-A"]).unwrap();
+        run_git(root, &["commit", "-q", "-m", "init"]).unwrap();
+        let head = git_line(root, &["rev-parse", "HEAD"]).unwrap();
+        (temp, head)
+    }
+
+    #[test]
+    fn unified_protected_reads_committed_entries() {
+        let md = "## Protected Paths\n\n- `a\\b/`\n- `./c.txt`\n";
+        let (temp, head) = unified_protected_repo(Some(md));
+        assert_eq!(
+            protected_paths_at(temp.path(), &head).unwrap(),
+            vec!["a/b/", "c.txt"]
+        );
+    }
+
+    #[test]
+    fn unified_protected_missing_file_is_an_error() {
+        let (temp, head) = unified_protected_repo(None);
+        let error = protected_paths_at(temp.path(), &head).unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn unified_protected_unreadable_commit_is_an_error() {
+        let (temp, _) = unified_protected_repo(Some("## Protected Paths\n- `a`\n"));
+        let error = protected_paths_at(temp.path(), "0123456789abcdef").unwrap_err();
+        assert!(error.contains("cannot read"), "{error}");
+    }
+
+    #[test]
+    fn unified_protected_missing_heading_is_an_error() {
+        let (temp, head) = unified_protected_repo(Some("## Other\n- `a`\n"));
+        let error = protected_paths_at(temp.path(), &head).unwrap_err();
+        assert!(error.contains("no Protected Paths heading"), "{error}");
+    }
+
+    #[test]
+    fn unified_protected_empty_section_is_an_error() {
+        let (temp, head) = unified_protected_repo(Some("## Protected Paths\n\nnone\n"));
+        let error = protected_paths_at(temp.path(), &head).unwrap_err();
+        assert!(error.contains("lists no path"), "{error}");
+    }
+
+    #[test]
+    fn unified_protected_ignores_uncommitted_edits() {
+        let (temp, head) = unified_protected_repo(Some("## Protected Paths\n- `a/`\n"));
+        std::fs::write(
+            temp.path().join(".dev/project.md"),
+            "## Protected Paths\n- `z/`\n",
+        )
+        .unwrap();
+        assert_eq!(protected_paths_at(temp.path(), &head).unwrap(), vec!["a/"]);
+        std::fs::remove_file(temp.path().join(".dev/project.md")).unwrap();
+        assert_eq!(protected_paths_at(temp.path(), &head).unwrap(), vec!["a/"]);
     }
 
     #[test]

@@ -58,18 +58,27 @@ The hook at `.claude/hooks/cargo-guard.mjs` blocks two kinds of command and logs
 
 The hook reads the command text. Put the override in the command itself: a `GAL_ALLOW_...=1` prefix in bash, or a `$env:GAL_ALLOW_...` assignment in PowerShell. A PowerShell assignment stays in that terminal session, so remove it afterwards. Wanting a faster answer is not a reason to override.
 
-## Candidates after release 0.3.6
+## Measured items after release 0.3.6
 
-These are options to measure, not settled changes. The draft plan is `.dev/plans/perf-rust-build-after-release.md`.
+Each item was measured on the Windows dev machine, three runs per setting, median taken. The full record is `.dev/research/perf-rust-build-measurements.md`. The decision column equals the `Decision` line of its section.
 
-| Candidate | Measure | Needs owner approval |
+| Item | Result | Decision |
 | --- | --- | --- |
-| `debug = "line-tables-only"` in the dev profile and `debug = false` for dependencies | Clean build time and target directory size | Through plan approval |
-| One global cargo build lock across sessions | Total time for two sessions running together, with and without the lock | Through plan approval |
-| sccache, and the lld or mold linker | Build time on Windows and Linux | Yes, to install |
-| `jobs = -2` in `~/.cargo/config.toml` | Build time and machine responsiveness | Yes, it changes machine config outside the repository |
+| `gal test-run` build job count | Clean build 104.26 s with `--jobs 3`, 59.53 s with cargo default jobs, 42.9% faster | keep |
+| `debug = "line-tables-only"` in the dev profile and `debug = false` for dependencies | Clean build 59.70 s to 46.58 s, target dir 7.68 GB to 3.39 GB, project backtraces keep file names and lines | keep |
+| `CARGO_INCREMENTAL=0` for one-shot builds | Target dir 36.1% smaller, warm-slot build 17.15 s to 33.89 s, 97.6% slower | revert |
+| Job cap for two sessions compiling at once | Two builds together 53.38 s unlimited and 54.22 s at 12 jobs each, sequential 86.41 s | revert |
+| rust-lld on Windows | Incremental build 8.92 s to 8.70 s, 2.5% faster | revert |
 
-The cranelift backend needs a nightly toolchain and is not recommended.
+Not adopted: sccache and the mold linker. sccache reports a zero cross-worktree hit rate for Rust crates and does not cache `cargo check` or incremental builds. mold does not support the MSVC target, and Linux already defaults to rust-lld. The source is Appendix B of `.dev/plans/perf-rust-build-after-release.md`. The cranelift backend needs a nightly toolchain and is not recommended.
+
+## Clean up stale build artifacts
+
+Deleting build artifacts needs the owner's explicit approval first. Plan approval does not count. Ask for it each time and name what will be deleted.
+
+Candidates in the main checkout `target/` are `debug/`, the `gal-test-bin-*` directories and `p2b-baseline/`. Never delete `target/gal-pipeline/`, which holds source worktree runtime generations. Before deleting `target/p2b-baseline/`, confirm that `.dev/state.md` of the main checkout and every worktree no longer lists `refactor-task-file-consumers` as an active plan and that no other active plan uses the directory.
+
+After approval and before deleting, confirm that no `cargo`, `rustc`, `gal`, `rust-analyzer` or test binary process is running. Checking cargo alone is not enough, because integration tests in other worktrees use the main checkout `target/gal-test-bin-*` and `gal test-run` runs test binaries in slots directly. After deleting, run `cargo check -p gal-cli --message-format=short` in the main checkout and confirm `target/gal-pipeline/` is unchanged. The next build after deleting `target/debug/` compiles everything again.
 
 ## Attribution
 

@@ -905,6 +905,15 @@ fn read_dep_info(
         if let Some(bare) = stem.strip_prefix("lib") {
             candidates.push(directory.join(format!("{bare}.d")));
         }
+        // Cargo before the `build/<package>/<hash>/` layout puts a build script in
+        // `build/<package>-<hash>/build-script-build` beside `build_script_build-<hash>.d`.
+        if let Some((_, hash)) = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once('-'))
+        {
+            candidates.push(directory.join(format!("{}-{hash}.d", stem.replace('-', "_"))));
+        }
         for candidate in candidates {
             if candidate.is_file() {
                 return std::fs::read_to_string(&candidate)
@@ -2359,6 +2368,28 @@ mod tests {
             "dispatch binary",
         );
         assert!(read_dep_info(&names, Some("dispatch"), Some(&dispatch)).is_err());
+    }
+
+    #[test]
+    fn identity_flat_layout_build_script_reads_its_hashed_dep_info() {
+        let target = TempDir::new().expect("temp dir");
+        let directory = target
+            .path()
+            .join("debug")
+            .join("build")
+            .join("evsolo-97c2634a36fe1386");
+        std::fs::create_dir_all(&directory).expect("dirs");
+        let executable = directory.join("build-script-build");
+        std::fs::write(&executable, "build script").expect("executable");
+        let names = vec![executable.display().to_string()];
+        assert!(read_dep_info(&names, None, None).is_err());
+        std::fs::write(
+            directory.join("build_script_build-97c2634a36fe1386.d"),
+            "build_script_build-97c2634a36fe1386: build.rs\n",
+        )
+        .expect("dep-info");
+        let found = read_dep_info(&names, None, None).expect("found");
+        assert_eq!(found, ["build.rs".to_owned()]);
     }
 
     #[test]

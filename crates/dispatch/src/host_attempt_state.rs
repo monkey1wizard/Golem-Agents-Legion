@@ -60,6 +60,10 @@ pub struct HostAttemptState {
     pub worktree_status_sha256: Option<String>,
     #[serde(default)]
     pub worktree_diff_sha256: Option<String>,
+    /// The receipt format of the binary that opened the attempt. A manifest without it was opened
+    /// before the AUDIT verdict tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_format: Option<u32>,
 }
 
 fn default_model_source() -> String {
@@ -510,6 +514,7 @@ mod tests {
             snapshot_sha256: None,
             worktree_status_sha256: None,
             worktree_diff_sha256: None,
+            receipt_format: None,
         }
     }
 

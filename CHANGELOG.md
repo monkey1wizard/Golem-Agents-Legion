@@ -10,6 +10,32 @@ authoritative record of what changed in each release.
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-03
+
+### Added
+
+- End each pipeline run with one evidence ZIP at `.dev/reports/evidences/<UTC end time>__<plan>__<run-or-entry-ID>.zip`. A run ends at `goal-verified`, at `design-defect`, or when the owner abandons a resumable stop. `gal pipeline-handback-check` publishes and verifies the ZIP, then removes only the records of that run that the ZIP lists.
+- Archive an ended run on request with `gal finalize-check <prompt> --archive --boundary pipeline-terminal`. Pass `--run <run-id>` after an interruption, add `--abandon` when the owner abandons a resumable stop, or pass `--entry-operation <root-op-id>` for a refused preflight chain.
+- Read the run of a pipeline that already archived itself with `gal finalize-check <plan-or-prompt> --retired-run`. The command writes nothing and prints a `run_id:` line or `retired_run: none`.
+- Record each new or changed claim in `README.md` or English `docs/` in a claims table at `.dev/plans/<slug>.claims.md`. `gal test-run` reports a `claims-table` issue for each changed line that the table does not cover, and the finalize review compares only the claims rows that need it.
+- Decide task-stage AUDIT from the task `**Risk**` field. A missing or unknown value requires AUDIT, and so do `security`, `data-migration`, `concurrency`, and `public-api`. `**Risk**: none` skips AUDIT unless a task File is under a Protected Path, Protected Paths cannot be read, a task File names no directory, or `PROSE_AUDIT: required` applies to an English document in the task.
+- Set the capacity of one `gal test-run` run with the `testRun` object in `~/.gal/config/config.json`. `unitCapacity` defaults to `max(min(n, 3), n / 3)` CPU slots for `n` logical CPUs, and `memoryMib` defaults to 512 MiB per slot. The `install-gal` skill can set both values after you consent.
+- Finalize a branch that carries two or more plans together. Git decides the members. The members share one round ledger and one three-round limit, and the review of each member excludes the commits of the other members. `BLOCKER finalize-multi-plan-invalid` stops finalize when the members cannot finalize together.
+- Check that the tested pair is still current before the merge into the integration branch with `gal finalize-check <prompt> --landing-ready`. Use the same `--scope` as the merge step. A stale pair stops with `BLOCKER finalize-landing-stale`.
+
+### Changed
+
+- `gal refining-check` fails for every unchecked task with a missing or unknown `**Risk**` value.
+- In task mode, `gal test-run` selects only the tests whose code reads a changed non-Rust input file, such as a file that `include_str!` reads. A changed input with no test reader is recorded and left to finalize round 1.
+- `gal prompt-check` fails on an execution prompt over 256 KiB. `gal pipeline-preflight` and the converge check stop on an execution prompt over 1 MiB.
+- `gal pipeline-clean <plan-or-prompt>` with two arguments refuses a scope with a bound or unknown run association and prints the required archive commands.
+- The workspace build of `gal test-run` no longer sets a fixed `--jobs` cap.
+
+### Fixed
+
+- The `gal test-run` build key now covers the commit of the build source and its dirty state. A different commit, including one that changes only documents, causes a new build.
+- `gal test-run` selection classifies Markdown under `.claude/` as documentation.
+
 ## [0.3.6] - 2026-11-29
 
 ### Added

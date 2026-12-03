@@ -1693,33 +1693,10 @@ Cite this completed entry run in the receipt instead of rerunning its units.
     if phase == "audit" {
         if let Some(source) = plan_log_source.as_deref() {
             let text = std::fs::read_to_string(source).unwrap_or_default();
-            if let Err(error) = validate_bounded_audit_entry(&workdir, source, &text, &task_id) {
-                eprintln!("gal pipeline: {error}");
+            let opening = close_attempt.is_none() && abandon_attempt.is_none();
+            if let Some(line) = audit_entry_refusal(&workdir, source, &text, &task_id, opening) {
+                eprintln!("{line}");
                 return PhaseExit::failure(ExitCode::Error, PhaseFailure::Refused);
-            }
-            if pipeline::task_spec::acceptance_mode(&text, &task_id)
-                .is_ok_and(|mode| mode.is_none())
-            {
-                if let Err(error) = super::documentation_verification::require_audit_evidence(
-                    &workdir, source, &text, &task_id,
-                ) {
-                    eprintln!(
-                        "{}",
-                        super::documentation_verification::documentation_audit_refusal_line(&error)
-                    );
-                    return PhaseExit::failure(ExitCode::Error, PhaseFailure::Refused);
-                }
-            }
-            if close_attempt.is_none() && abandon_attempt.is_none() {
-                if let Err(reason) =
-                    super::converge_check::consumer_task_evidence(&workdir, source, &text, &task_id)
-                {
-                    eprintln!(
-                        "gal pipeline: AUDIT refused: {}",
-                        super::converge_check::consumer_not_run_summary(&reason)
-                    );
-                    return PhaseExit::failure(ExitCode::Error, PhaseFailure::Refused);
-                }
             }
         }
     }
@@ -2080,6 +2057,7 @@ Cite this completed entry run in the receipt instead of rerunning its units.
                         &derived,
                         args.phase.as_str(),
                         &task_id,
+                        manifest.receipt_format,
                     )
                     .map_err(rejected_host_placement)?;
                     atomic_prompt_write(prompt_path, &rendered)
@@ -2515,6 +2493,7 @@ Cite this completed entry run in the receipt instead of rerunning its units.
                     &derived,
                     args.phase.as_str(),
                     &task_id,
+                    Some(AUDIT_RECEIPT_FORMAT),
                 ) {
                     Ok(r) => r,
                     Err(e) => {
@@ -3109,6 +3088,11 @@ fn prepare_legacy_host_open(
 ) -> Result<(), ExitCode> {
     let documentation_verified = if args.phase == dispatch::stage::Phase::Audit {
         let text = std::fs::read_to_string(prompt_path).unwrap_or_default();
+        let decision = super::converge_check::audit_requirement_for(workdir, &text, task_id);
+        if let Some(reason) = audit_open_refusal(task_id, &decision) {
+            eprintln!("gal pipeline: AUDIT refused: {reason}");
+            return Err(ExitCode::Error);
+        }
         if pipeline::task_spec::acceptance_mode(&text, task_id).is_ok_and(|mode| mode.is_some()) {
             false
         } else {
@@ -3228,6 +3212,7 @@ fn prepare_legacy_host_open(
         snapshot_sha256: Some(snapshot.digest.clone()),
         worktree_status_sha256: None,
         worktree_diff_sha256: None,
+        receipt_format: Some(AUDIT_RECEIPT_FORMAT),
     };
     let coordinator_path = task_scope_dir.parent().unwrap().join("coordinator.json");
     if coordinator_path.is_file() {
@@ -4444,6 +4429,7 @@ fn build_finalize_review_spec(
         String,
         ResolvedContract,
         super::documentation_verification::FinalizeVerificationSelection,
+        Option<super::finalize_check::ReviewClaims>,
     ),
     String,
 > {
@@ -4467,11 +4453,38 @@ fn build_finalize_review_spec(
     } else {
         "No evidence view: this attempt is abandoned.".to_string()
     };
+    // An abandoned attempt places no review, so it reads no claims table.
+    let claims = match selection.head.as_deref().filter(|_| require_view) {
+        Some(head) => {
+            super::finalize_check::review_claims_load(workdir, &pair.prompt, &prompt_text, head)?
+        }
+        None => None,
+    };
+    // The commits of the other plans of the branch. An abandoned attempt places no review.
+    let excluded = if require_view {
+        super::finalize_scope::review_exclusion(workdir, &pair.prompt, &prompt_text)?
+    } else {
+        None
+    };
+    let excluded_line = excluded
+        .map(|commits| {
+            let listed = if commits.is_empty() {
+                "none".to_string()
+            } else {
+                commits.join(" ")
+            };
+            format!("\nExcluded member commits: {listed}\n")
+        })
+        .unwrap_or_default();
+    let claims_instruction = claims
+        .as_ref()
+        .map(super::finalize_check::ReviewClaims::review_claims_instruction)
+        .unwrap_or_default();
     let mut contract_body = command.body.clone();
     let contract_end = "<!-- gal:finalize-review-contract:end -->";
     let range = selection.comparison_range().unwrap_or_else(|| "unavailable: full verification required; establish a fixed base before approving review".into());
     let bound_contract = format!(
-        "\n**Verified review selection.** Review HEAD {}. Compare the fixed Git range `{range}`. Confirm HEAD, its tree, and the common base still match this binding at the start and at the end of the review and before approving it. If any of them moves, stop and request reselection and fresh verification. The integration branch tip may move. Finalize checks it when it merges that branch.\n\nSelection binding: {}\n\n{contract_end}",
+        "\n**Verified review selection.** Review HEAD {}. Compare the fixed Git range `{range}`. Confirm HEAD, its tree, and the common base still match this binding at the start and at the end of the review and before approving it. If any of them moves, stop and request reselection and fresh verification. The integration branch tip may move. Finalize checks it when it merges that branch.\n\nSelection binding: {}\n{claims_instruction}{excluded_line}\n{contract_end}",
         selection.head.as_deref().unwrap_or("unknown"), selection.binding()
     );
     contract_body = contract_body.replacen(contract_end, &bound_contract, 1);
@@ -4496,22 +4509,47 @@ fn build_finalize_review_spec(
         },
     )
     .map_err(|e| format!("finalize-review spec assembly failed: {e}"))?;
-    Ok((spec.markdown, command, selection))
+    Ok((spec.markdown, command, selection, claims))
+}
+
+/// The spec that an in-process review reads. It compares every claims row and carries none.
+fn finalize_review_in_process_spec(
+    spec: &str,
+    claims: Option<&super::finalize_check::ReviewClaims>,
+) -> String {
+    match claims {
+        Some(claims) => spec.replacen(
+            claims.review_claims_instruction().trim(),
+            claims.review_claims_in_process().trim(),
+            1,
+        ),
+        None => spec.to_owned(),
+    }
 }
 
 /// Place a delivered review into the prompt text. The candidate is rendered in memory,
 /// judged by the same evaluator the hygiene check uses with the dispatched
 /// independence rule, and returned only when it passes. The prompt file is untouched.
+/// With a claims table, the receipt must give every requested row a verdict, and the
+/// placed review holds the full claims table.
 fn render_validated_finalize_review(
     prompt_bytes: &[u8],
     receipt_bytes: &[u8],
     repo_root: &Path,
     independence: super::finalize_check::ReviewIndependenceRule,
     selected: &[String],
+    claims: Option<&super::finalize_check::ReviewClaims>,
 ) -> Result<Vec<u8>, String> {
-    let rendered =
-        pipeline::task_spec::render_finalize_review_writeback(prompt_bytes, receipt_bytes)
-            .map_err(|e| format!("rendering finalize review failed: {e}"))?;
+    let payload = match claims {
+        Some(claims) => std::str::from_utf8(receipt_bytes)
+            .map_err(|error| format!("review receipt is not valid UTF-8: {error}"))
+            .and_then(|receipt| claims.review_claims_payload(receipt))
+            .map_err(|error| format!("finalize review claims format error: {error}"))?
+            .into_bytes(),
+        None => receipt_bytes.to_vec(),
+    };
+    let rendered = pipeline::task_spec::render_finalize_review_writeback(prompt_bytes, &payload)
+        .map_err(|e| format!("rendering finalize review failed: {e}"))?;
     let candidate = std::str::from_utf8(&rendered)
         .map_err(|e| format!("rendered prompt is not valid UTF-8: {e}"))?;
     let verdict = super::finalize_check::evaluate_finalize_review_for_selection(
@@ -4596,7 +4634,7 @@ fn run_finalize_review(req: &FinalizeReviewRequest<'_>) -> ExitCode {
     };
     let receipt_text = receipt_rel.to_string_lossy().replace('\\', "/");
     let receipt_file = workdir.join(&receipt_rel);
-    let (spec, command, selection) = match build_finalize_review_spec(
+    let (spec, command, selection, claims) = match build_finalize_review_spec(
         &pair,
         workdir,
         &scope,
@@ -4660,7 +4698,10 @@ fn run_finalize_review(req: &FinalizeReviewRequest<'_>) -> ExitCode {
             eprintln!(
                 "gal pipeline: finalize-review reason=no-routing: the AUDITOR route is absent, so Sequence 1 may run in-process as DEGRADED_SAME_RUNTIME"
             );
-            println!("FINALIZE_REVIEW_INPUT:\n{spec}");
+            println!(
+                "FINALIZE_REVIEW_INPUT:\n{}",
+                finalize_review_in_process_spec(&spec, claims.as_ref())
+            );
             return ExitCode::NotWired;
         };
         let host = pin.host.as_deref().expect("filtered host pin");
@@ -4741,12 +4782,24 @@ fn run_finalize_review(req: &FinalizeReviewRequest<'_>) -> ExitCode {
                         &String::from_utf8_lossy(&original_spec),
                     )
                     .map_err(rejected_host_placement)?;
+                    let snapshot_text = String::from_utf8_lossy(&snapshot);
+                    let claims = match selection.head.as_deref() {
+                        Some(head) => super::finalize_check::review_claims_load(
+                            workdir,
+                            &pair.prompt,
+                            &snapshot_text,
+                            head,
+                        )
+                        .map_err(rejected_host_placement)?,
+                        None => None,
+                    };
                     let rendered = render_validated_finalize_review(
                         &snapshot,
                         bytes,
                         workdir,
                         super::finalize_check::ReviewIndependenceRule::MustBeHostSubagent,
                         &selection.documentation_commands,
+                        claims.as_ref(),
                     )
                     .map_err(rejected_host_placement)?;
                     super::finalize_check::publish_review_approval(
@@ -4758,7 +4811,14 @@ fn run_finalize_review(req: &FinalizeReviewRequest<'_>) -> ExitCode {
                     )
                     .map_err(rejected_host_placement)?;
                     atomic_prompt_write(&pair.prompt, &rendered)
-                        .map_err(|error| uncertain_host_placement(error.to_string()))
+                        .map_err(|error| uncertain_host_placement(error.to_string()))?;
+                    // The ledger moves after the prompt holds the table that it points to.
+                    match &claims {
+                        Some(claims) => claims
+                            .review_claims_record(&String::from_utf8_lossy(&rendered))
+                            .map_err(uncertain_host_placement),
+                        None => Ok(()),
+                    }
                 };
             return close_legacy_host_attempt(
                 workdir,
@@ -4990,7 +5050,10 @@ fn run_finalize_review(req: &FinalizeReviewRequest<'_>) -> ExitCode {
             eprintln!(
                 "gal pipeline: finalize-review reason=no-routing: the AUDITOR route is absent, so Sequence 1 may run in-process as DEGRADED_SAME_RUNTIME"
             );
-            println!("FINALIZE_REVIEW_INPUT:\n{spec}");
+            println!(
+                "FINALIZE_REVIEW_INPUT:\n{}",
+                finalize_review_in_process_spec(&spec, claims.as_ref())
+            );
             return ExitCode::NotWired;
         }
         return fail(format!(
@@ -5090,6 +5153,7 @@ fn run_finalize_review(req: &FinalizeReviewRequest<'_>) -> ExitCode {
         workdir,
         super::finalize_check::ReviewIndependenceRule::MustBeFull,
         &selection.documentation_commands,
+        claims.as_ref(),
     ) {
         Ok(rendered) => rendered,
         Err(msg) => return fail(msg),
@@ -5108,6 +5172,14 @@ fn run_finalize_review(req: &FinalizeReviewRequest<'_>) -> ExitCode {
             "failed to atomically write prompt file '{}': {e}",
             pair.prompt.display()
         ));
+    }
+    // The ledger moves after the prompt holds the table that it points to.
+    if let Some(claims) = &claims {
+        if let Err(e) = claims.review_claims_record(&String::from_utf8_lossy(&rendered)) {
+            return fail(format!(
+                "failed to record the review in the round ledger: {e}"
+            ));
+        }
     }
 
     if let Some(lease) = prompt_lease.0.as_mut() {
@@ -9012,12 +9084,29 @@ pub(super) struct RegressionBudget {
 }
 
 impl RegressionBudget {
-    /// Takes the capacity budget of one engine scope directory, waiting behind any other holder.
-    /// Time spent waiting is added to `wait_ms`. When another holder has the budget, a
-    /// `TEST_RUN_WAIT: capacity budget` line goes to stderr before the wait blocks.
+    /// Sizes the capacity of one engine scope from the machine config and the CPU count, then
+    /// takes it through `engine_budget_acquire_with`. A malformed config is an error, and no
+    /// lock is taken.
     pub(super) fn engine_budget_acquire(
         scope_dir: &Path,
         wait_ms: &std::sync::atomic::AtomicU64,
+    ) -> Result<Self, String> {
+        let config = super::test_run_capacity::load_test_run_config()?;
+        let cpus = std::thread::available_parallelism()
+            .ok()
+            .map(std::num::NonZeroUsize::get);
+        let capacity = super::test_run_capacity::test_run_unit_capacity(cpus, config);
+        Self::engine_budget_acquire_with(scope_dir, wait_ms, capacity)
+    }
+
+    /// Takes the capacity budget of one engine scope directory, waiting behind any other holder.
+    /// Time spent waiting is added to `wait_ms`. When another holder has the budget, a
+    /// `TEST_RUN_WAIT: capacity budget` line goes to stderr before the wait blocks. Each acquire
+    /// reports its capacity and the source of both values on stderr.
+    pub(super) fn engine_budget_acquire_with(
+        scope_dir: &Path,
+        wait_ms: &std::sync::atomic::AtomicU64,
+        capacity: super::test_run_capacity::TestRunCapacity,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(scope_dir).map_err(|e| e.to_string())?;
         let path = scope_dir.join(format!(
@@ -9040,10 +9129,13 @@ impl RegressionBudget {
             started.elapsed().as_millis() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let cpu = std::thread::available_parallelism().map_or(1, |n| n.get().min(3)) as u64;
+        eprintln!(
+            "TEST_RUN_CAPACITY: unit_capacity={} unit_capacity_source={} memory_mib={} memory_mib_source={}",
+            capacity.cpu, capacity.cpu_source, capacity.memory_mib, capacity.memory_source
+        );
         Ok(Self {
-            cpu,
-            memory_mib: 1536,
+            cpu: capacity.cpu,
+            memory_mib: capacity.memory_mib,
             _lease: lease,
         })
     }
@@ -9836,8 +9928,17 @@ fn classify_bounded_phase_receipt(
     Ok(())
 }
 
+/// The receipt format of this binary. Format 2 adds the AUDIT verdict tables.
+pub(crate) const AUDIT_RECEIPT_FORMAT: u32 = 2;
+
+/// Starts the error of an AUDIT receipt whose attempt was opened before the verdict tables.
+pub(crate) const AUDIT_FORMAT_STALE: &str = "AUDIT receipt format predates the verdict tables";
+
 /// Renders one phase write-back. A TEST receipt that reports PASS for a task without engine
-/// evidence is a self-reported result, so it is placed as NotRun with the query reason.
+/// evidence is a self-reported result, so it is placed as NotRun with the query reason. An AUDIT
+/// receipt is checked against its fixed lists when `receipt_format` is at least
+/// `AUDIT_RECEIPT_FORMAT`. An attempt that was opened with an older format, or with none, is not
+/// placed, and its error starts with `AUDIT_FORMAT_STALE` so that no format repair starts.
 pub(super) fn testback_render_writeback(
     root: &Path,
     source: &Path,
@@ -9845,10 +9946,24 @@ pub(super) fn testback_render_writeback(
     receipt: &[u8],
     phase: &str,
     task: &str,
+    receipt_format: Option<u32>,
 ) -> Result<Vec<u8>, String> {
     let render = pipeline::task_spec::render_phase_writeback(prompt_bytes, receipt, phase, task);
     let mut rendered = render.map_err(|e| e.to_string())?;
     let text = std::str::from_utf8(receipt).map_err(|e| e.to_string())?;
+    // Only a receipt that is placed now is checked, so a receipt that an earlier version placed
+    // stays valid when it is read again.
+    if phase.eq_ignore_ascii_case("audit") {
+        if receipt_format.is_none_or(|format| format < AUDIT_RECEIPT_FORMAT) {
+            return Err(format!(
+                "{AUDIT_FORMAT_STALE}: this attempt was opened with receipt format {}, and the current format is {AUDIT_RECEIPT_FORMAT}. The receipt is not placed and no format repair starts. Abandon the attempt and open a new AUDIT attempt",
+                receipt_format.map_or("none".to_owned(), |format| format.to_string())
+            ));
+        }
+        let prompt = std::str::from_utf8(prompt_bytes).map_err(|e| e.to_string())?;
+        let scope = super::converge_check::audit_scope_for(root, prompt)?;
+        pipeline::task_spec::check_audit_scope(text, &scope).map_err(|e| e.to_string())?;
+    }
     if !phase.eq_ignore_ascii_case("test") || pipeline::task_spec::test_verdict(text).is_err() {
         return Ok(rendered);
     }
@@ -9880,6 +9995,56 @@ pub(super) fn testback_render_writeback(
         super::converge_check::consumer_not_run_summary(&reason)
     );
     Ok(rendered)
+}
+
+/// Why a task that needs no AUDIT cannot open a new AUDIT attempt.
+pub(crate) fn audit_open_refusal(
+    task: &str,
+    decision: &pipeline::task_spec::AuditRequirement,
+) -> Option<String> {
+    (!decision.required).then(|| format!("AUDIT is not required for {task}: {}", decision.reason))
+}
+
+/// The refusal line of the AUDIT entry, if any. Only a new attempt is refused
+/// for a task that needs no AUDIT. Closing or abandoning an open attempt is not.
+fn audit_entry_refusal(
+    root: &Path,
+    source: &Path,
+    prompt: &str,
+    task: &str,
+    opening: bool,
+) -> Option<String> {
+    let decision = super::converge_check::audit_requirement_for(root, prompt, task);
+    if opening {
+        if let Some(reason) = audit_open_refusal(task, &decision) {
+            return Some(format!("gal pipeline: AUDIT refused: {reason}"));
+        }
+    }
+    if let Err(error) = validate_bounded_audit_entry(root, source, prompt, task) {
+        return Some(format!("gal pipeline: {error}"));
+    }
+    if decision.required
+        && pipeline::task_spec::acceptance_mode(prompt, task).is_ok_and(|mode| mode.is_none())
+    {
+        if let Err(error) =
+            super::documentation_verification::require_audit_evidence(root, source, prompt, task)
+        {
+            return Some(
+                super::documentation_verification::documentation_audit_refusal_line(&error),
+            );
+        }
+    }
+    if opening {
+        if let Err(reason) =
+            super::converge_check::consumer_task_evidence(root, source, prompt, task)
+        {
+            return Some(format!(
+                "gal pipeline: AUDIT refused: {}",
+                super::converge_check::consumer_not_run_summary(&reason)
+            ));
+        }
+    }
+    None
 }
 
 fn validate_bounded_audit_entry(
@@ -10237,6 +10402,10 @@ fn engine_retry_previous(
     let previous = PathBuf::from(pointer["run"].as_str()?);
     let record = read(&workdir.join(&previous))?;
     let base = record["head"].as_str()?.to_owned();
+    // A run that stopped before its selection leaves failures that no failures run can decide.
+    if super::test_engine_selection::previous_record_incomplete(workdir, &record) {
+        return None;
+    }
     let same = record["task"] == task && pointer["head"] == base.as_str() && base != commit;
     let decided = record["issues"].as_array()?.iter().all(|issue| {
         !matches!(
@@ -11419,6 +11588,150 @@ mod tests {
             .unwrap_err();
             assert_eq!(std::fs::read(&self.prompt).unwrap(), before);
             error
+        }
+    }
+
+    /// A repository with committed Protected Paths and an active task that
+    /// declares `Risk: none` only when `risk` is set.
+    fn uad_repo(risk: bool) -> (tempfile::TempDir, PathBuf, String, String) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        audit_drift_unit_git(root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join(".dev/plans")).unwrap();
+        std::fs::write(
+            root.join(".dev/project.md"),
+            "## Protected Paths\n\n- `plugins/`\n",
+        )
+        .unwrap();
+        audit_drift_unit_git(root, &["add", "-f", ".dev/project.md"]);
+        audit_drift_unit_git(root, &["commit", "-q", "-m", "base"]);
+        let base = audit_drift_unit_git(root, &["rev-parse", "HEAD"]);
+        // The common base resolves: HEAD is the tip of main, so refs/gal/last-good decides.
+        audit_drift_unit_git(root, &["branch", "-M", "main"]);
+        audit_drift_unit_git(root, &["update-ref", "refs/gal/last-good", &base]);
+        let task = tid(1);
+        let risk = if risk { "  - **Risk**: none\n" } else { "" };
+        let text = format!("# Plan\n\n## Tasks\n\n- [ ] {task} — Fixture\n{risk}  - **Files**: `src/data.txt`\n\n## Status\n\nCurrent Task: {task}\nTask Base Commit: {base}\n");
+        let prompt = root.join(".dev/plans/uad.prompt.md");
+        std::fs::write(&prompt, &text).unwrap();
+        (dir, prompt, text, task)
+    }
+
+    #[test]
+    fn unified_audit_dispatch_entry_refuses_only_new_attempts_that_need_no_audit() {
+        let (dir, prompt, text, task) = uad_repo(true);
+        let refused = audit_entry_refusal(dir.path(), &prompt, &text, &task, true).unwrap();
+        assert!(
+            refused.contains(&format!("AUDIT is not required for {task}: risk-none")),
+            "{refused}"
+        );
+        // An open attempt can still be closed or abandoned.
+        assert_eq!(
+            audit_entry_refusal(dir.path(), &prompt, &text, &task, false),
+            None
+        );
+
+        let (dir, prompt, text, task) = uad_repo(false);
+        let opening = audit_entry_refusal(dir.path(), &prompt, &text, &task, true);
+        assert!(
+            !opening.unwrap_or_default().contains("not required"),
+            "a task without Risk still needs AUDIT"
+        );
+        assert_eq!(
+            audit_entry_refusal(dir.path(), &prompt, &text, &task, false),
+            None
+        );
+    }
+
+    #[test]
+    fn unified_audit_dispatch_legacy_host_open_refuses_an_unrequired_audit() {
+        let open = |risk: bool| {
+            let (dir, prompt, text, task) = uad_repo(risk);
+            let scope = dir.path().join(".dev/pipeline/uad").join(&task);
+            let mut args = dispatch::cli::parse_args(&[
+                "--phase".into(),
+                "audit".into(),
+                "--task".into(),
+                task.clone(),
+                "--workdir".into(),
+                dir.path().display().to_string(),
+            ])
+            .unwrap();
+            let snapshot = PromptSnapshot {
+                digest: String::new(),
+                backup: scope.join("audit.prompt.bak"),
+                bytes: text.into_bytes(),
+            };
+            let result = prepare_legacy_host_open(
+                &mut args,
+                dir.path(),
+                &scope,
+                &prompt,
+                &task,
+                "codex",
+                "run".into(),
+                "1-1",
+                &snapshot,
+                "spec",
+                None,
+                None,
+                None,
+                None,
+            );
+            assert!(!scope.join("host-attempts").exists());
+            result
+        };
+        assert_eq!(open(true), Err(ExitCode::Error));
+        assert_ne!(open(false), Err(ExitCode::Error));
+    }
+
+    #[test]
+    fn unified_audit_dispatch_checkpoint_replay_follows_the_task_decision() {
+        use pipeline::coordinator::{CheckpointKind, CheckpointReceipt, CoordinatorState};
+        for (risk, phase) in [(true, "converge"), (false, "audit")] {
+            let (dir, _prompt, text, task) = uad_repo(risk);
+            let mut state = CoordinatorState::new_legacy("uad", "prompt", task, "test");
+            state.activate_codex_stop_v1("activation".into()).unwrap();
+            state
+                .guarded_entry(
+                    super::super::pipeline_driver::coordinator_execution_binding(
+                        "uad",
+                        &std::fs::canonicalize(dir.path()).unwrap(),
+                        &std::env::current_exe().unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            state
+                .checkpoint(
+                    "checkpoint".into(),
+                    CheckpointKind::DocumentationVerification,
+                    Some("commit".into()),
+                )
+                .unwrap();
+            let checkpoint = state.checkpoint.as_ref().unwrap();
+            let receipt = CheckpointReceipt {
+                receipt_id: "receipt".into(),
+                checkpoint_id: checkpoint.checkpoint_id.clone(),
+                revision: checkpoint.revision,
+                prompt_sha256: checkpoint.prompt_sha256.clone(),
+                execution_binding_sha256: checkpoint.execution_binding_sha256.clone(),
+                commit: checkpoint.commit.clone(),
+                accepted: true,
+            };
+            // The original transition and the handback replay share this call.
+            let mut replayed = state.clone();
+            for target in [&mut state, &mut replayed] {
+                super::super::documentation_verification::consume_audit_checkpoint(
+                    target,
+                    dir.path(),
+                    &text,
+                    receipt.clone(),
+                )
+                .unwrap();
+                assert_eq!(target.phase, phase);
+            }
+            assert_eq!(state, replayed);
         }
     }
 
@@ -12625,6 +12938,75 @@ mod tests {
     }
 
     #[test]
+    fn test_engine_phase_retry_pointer_skips_a_record_without_a_selection_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let task = format!("{}-{:02}", 'T', 1);
+        let config = root.join(".dev/pipeline/empty-config");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "").unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "tested"]);
+        let tested = git(&["rev-parse", "HEAD"]);
+        let next = "f".repeat(40);
+        let source = pointer_fixture_prompt(root, &task, &next);
+        let directory =
+            root.join(super::resolve_receipt_path(Some(&source), Some(&task), "").unwrap());
+        std::fs::create_dir_all(&directory).unwrap();
+        let record_path = root.join(".dev/pipeline/fixture/test-runs/r1/run.json");
+        std::fs::create_dir_all(record_path.parent().unwrap()).unwrap();
+        let unit = serde_json::json!({"id":"unit-001","kind":"test","package":"regression-fixture",
+            "selector":"--lib","filter":null,"harness":[],"command":"cargo test -p regression-fixture --lib",
+            "bound_commit":null,"reason":"earlier"});
+        let record = serde_json::json!({"schema_version":1,"mode":"task","task":task,
+            "prompt":source.display().to_string(),"head":tested,"selection":[unit],
+            "units":[{"unit_id":"unit-001","status":"failed"}],
+            "issues":[{"kind":"case-failed","unit_id":"unit-001"}]});
+        let pointer = serde_json::json!({"run":record_path,"head":tested,"build_id":"b"});
+        std::fs::write(directory.join("test-run.current.json"), pointer.to_string()).unwrap();
+        let retry = |stages: Option<serde_json::Value>| {
+            let mut record = record.clone();
+            if let Some(stages) = stages {
+                record["stages"] = stages;
+            }
+            std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+            super::engine_retry_previous(root, &directory, &source, &task, &next)
+        };
+        let expected = Some(super::EngineRetry {
+            previous: record_path.clone(),
+            base: tested.clone(),
+        });
+        // A record without a stages field counts as complete.
+        assert_eq!(retry(None), expected);
+        assert_eq!(
+            retry(Some(
+                serde_json::json!([{"name":"entry"},{"name":"precheck"},{"name":"selection"}])
+            )),
+            expected
+        );
+        // A run that stopped before its selection leaves failures that no failures run can decide.
+        assert_eq!(
+            retry(Some(
+                serde_json::json!([{"name":"entry"},{"name":"precheck"}])
+            )),
+            None
+        );
+        assert_eq!(retry(Some(serde_json::json!([]))), None);
+    }
+
+    #[test]
     fn test_engine_phase_retry_pointer_names_a_record_that_failures_mode_can_decide() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -13068,6 +13450,7 @@ mod tests {
                     snapshot_sha256: None,
                     worktree_status_sha256: None,
                     worktree_diff_sha256: None,
+                    receipt_format: None,
                 }
             }
 
@@ -13088,14 +13471,23 @@ mod tests {
             }
 
             fn unpublished_attempt(&self) -> String {
+                self.unpublished_attempt_for(dispatch::stage::Phase::Implement)
+            }
+
+            fn unpublished_attempt_for(&self, phase: dispatch::stage::Phase) -> String {
                 let attempt = format!("host_{}_456", std::process::id());
                 let worktree = recorded_form(self.root.path());
                 let prompt = recorded_form(&self.prompt);
                 let task = tid(1);
                 let scope = self.task_scope(&task);
-                let receipt = scope.join(format!("{task}-implement.receipt.md"));
-                let mut state =
-                    self.state(&attempt, &task, "implement", "codex", "legacy_interactive");
+                let receipt = scope.join(format!("{task}-{}.receipt.md", phase.as_str()));
+                let mut state = self.state(
+                    &attempt,
+                    &task,
+                    phase.as_str(),
+                    "codex",
+                    "legacy_interactive",
+                );
                 state.worktree = worktree.clone();
                 state.prompt = prompt.clone();
                 state.receipt_path = Some(receipt);
@@ -13106,12 +13498,25 @@ mod tests {
                 let mut args = dispatch::cli::DispatchArgs::default();
                 args.workdir = worktree;
                 args.task = task;
+                args.phase = phase;
                 args.pinned_mode = Some(dispatch::stage::DispatchMode::HostSubagent);
                 args.pinned_host = Some("codex".into());
+                // An AUDIT attempt needs accepted earlier evidence for its model tier.
+                let earlier = dispatch::model_tier::PrerequisiteEvidence {
+                    accepted: true,
+                    mode: "routed".into(),
+                    tier: None,
+                };
                 args.host_attempt = Some(dispatch::cli::HostAttemptOpenOptions {
                     state: Some(state),
                     prompt_snapshot: Some(std::fs::read(prompt).unwrap()),
                     task_scope_dir: Some(scope),
+                    task_signals: Some(dispatch::model_tier::TaskSignals {
+                        phase,
+                        prior_failed_attempts: 0,
+                        implement: Some(earlier.clone()),
+                        test: Some(earlier),
+                    }),
                     ..Default::default()
                 });
                 let outcome = dispatch::run::run_dispatch(&args, spec);
@@ -13508,6 +13913,49 @@ mod tests {
         }
 
         #[test]
+        fn unified_audit_dispatch_abandons_an_open_audit_attempt_that_is_not_required() {
+            let f = Fixture::new(Some(("codex", "host-subagent")));
+            let task = tid(1);
+            std::fs::write(
+                f.root.path().join(".dev/project.md"),
+                "## Protected Paths\n\n- `plugins/`\n",
+            )
+            .unwrap();
+            let git = |args: &[&str]| {
+                let output = Command::new("git")
+                    .current_dir(f.root.path())
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "git {args:?}");
+                String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            };
+            git(&["add", "-f", ".dev/project.md"]);
+            git(&["commit", "-q", "-m", "protected"]);
+            let base = git(&["rev-parse", "HEAD"]);
+            std::fs::write(
+                &f.prompt,
+                format!("# Plan\n\n## Tasks\n\n- [ ] {task} — Fixture\n  - **Risk**: none\n  - **Files**: `src/host.txt`\n\n## Status\n\nCurrent Task: {task}\nTask Base Commit: {base}\n"),
+            )
+            .unwrap();
+            let attempt = f.unpublished_attempt_for(dispatch::stage::Phase::Audit);
+            let abandon = cmd_pipeline(&[
+                "pipeline".into(),
+                f.prompt.display().to_string(),
+                "--phase".into(),
+                "audit".into(),
+                "--workdir".into(),
+                f.root.path().display().to_string(),
+                "--task".into(),
+                task,
+                "--abandon".into(),
+                attempt.clone(),
+            ]);
+            assert_eq!(abandon, ExitCode::Success);
+            assert_eq!(owned_attempt_leases(&f, &attempt), 0);
+        }
+
+        #[test]
         fn pipeline_host_abandon_unpublished_refuses_override_and_wrong_identity() {
             let f = Fixture::new(Some(("codex", "host-subagent")));
             let attempt = f.unpublished_attempt();
@@ -13782,6 +14230,56 @@ Task block removed.
             );
             let after = f.protected_attempt_bytes(&manifest);
             assert_eq!(after, before);
+        }
+
+        #[test]
+        fn unified_audit_scope_an_opened_attempt_stores_the_receipt_format_for_the_close() {
+            // The open path is the same for every phase, and an AUDIT attempt needs accepted
+            // implement and test evidence, so a real open of an implement attempt stands in.
+            let f = Fixture::new(Some(("codex", "host-subagent")));
+            let manifest = f.opened_manifest();
+            assert_eq!(manifest.receipt_format, Some(AUDIT_RECEIPT_FORMAT));
+            let stored = std::fs::read_to_string(
+                f.task_scope(&tid(1))
+                    .join("host-attempts")
+                    .join(format!("{}.json", manifest.attempt_id)),
+            )
+            .unwrap();
+            assert!(stored.contains("\"receipt_format\":2"), "{stored}");
+
+            // The close reads the manifest again and places with the stored format.
+            let prompt = format!(
+                "{}\n## Review Results\n\n",
+                std::fs::read_to_string(&f.prompt).unwrap()
+            );
+            let receipt = format!(
+                "### [{}] 2026-12-02\n\n<!-- AUDIT_REVIEW: CLEAR -->\n",
+                tid(1)
+            );
+            let place = |format: Option<u32>| {
+                testback_render_writeback(
+                    f.root.path(),
+                    &f.prompt,
+                    prompt.as_bytes(),
+                    receipt.as_bytes(),
+                    "audit",
+                    &tid(1),
+                    format,
+                )
+                .unwrap_err()
+            };
+            // The stored format runs the scope check, which finds no task commit in this fixture.
+            let error = place(manifest.receipt_format);
+            assert!(error.contains("Task Base Commit"), "{error}");
+            assert!(!error.starts_with(AUDIT_FORMAT_STALE), "{error}");
+
+            // A manifest that an earlier binary wrote has no format and is not placed.
+            let mut old = serde_json::to_value(&manifest).unwrap();
+            old.as_object_mut().unwrap().remove("receipt_format");
+            let old: dispatch::host_attempt_state::HostAttemptState =
+                serde_json::from_value(old).unwrap();
+            assert_eq!(old.receipt_format, None);
+            assert!(place(old.receipt_format).starts_with(AUDIT_FORMAT_STALE));
         }
 
         #[test]
@@ -17050,6 +17548,11 @@ Task block removed.
         assert!(!phases
             .iter()
             .any(|phase| matches!(*phase, "human" | "live")));
+        let (_dir, prompt, text, task) = uad_repo(true);
+        assert_eq!(
+            crate::commands::converge_check::dispatch_phases_for(&prompt, &text, &task),
+            ["implement", "test"]
+        );
 
         let audit = crate::commands::converge_check::classify_phase(&[], true, false);
         assert!(matches!(
@@ -18409,6 +18912,140 @@ mod finalize_review_tests {
         format!("T-{n:02}")
     }
 
+    #[test]
+    fn unified_review_dispatch_lists_the_rows_to_compare_and_places_the_full_table() {
+        let f = ReviewFixture::new();
+        f.route_auditor_to_fake();
+        let first = f.unified_review_claims("// one\n");
+        let before = f.prompt_bytes();
+        // A review without one requested row is a format error and changes nothing.
+        f.executor_writes(&unified_review_verdicts(&[("C1", "PASS", &first)]));
+        assert_ne!(f.run(), ExitCode::Success);
+        assert_eq!(f.prompt_bytes(), before);
+        assert!(f.unified_review_ledger().is_empty());
+
+        f.executor_writes(&unified_review_verdicts(&[
+            ("C1", "PASS", &first),
+            ("C2", "FAIL", &first),
+        ]));
+        assert_eq!(f.run(), ExitCode::Success);
+        let placed = f.prompt_string();
+        assert!(
+            placed.contains("| ID | Claim | Code | Proof | Verdict | Commit |")
+                && !placed.contains("| ID | Verdict | Commit |"),
+            "{placed}"
+        );
+        let rounds = f.unified_review_ledger();
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        assert_eq!(
+            rounds[0]["review"],
+            serde_json::json!({"verdict":"REVISE","unresolved":["C2"],"head":first})
+        );
+
+        let second = f.unified_review_claims("// two\n");
+        f.executor_writes(&unified_review_verdicts(&[("C2", "PASS", &second)]));
+        assert_eq!(f.run(), ExitCode::Success);
+        let spec = std::fs::read_to_string(f.captured_spec()).unwrap();
+        assert!(
+            spec.contains("| C2 |") && !spec.contains("| C1 |"),
+            "{spec}"
+        );
+        let placed = f.prompt_string();
+        assert!(
+            placed.contains(&format!("| PASS | {first} |"))
+                && placed.contains(&format!("| PASS | {second} |")),
+            "{placed}"
+        );
+        let rounds = f.unified_review_ledger();
+        assert_eq!(rounds.len(), 2, "{rounds:?}");
+        assert_eq!(rounds[1]["head"], second.as_str());
+        assert_eq!(rounds[1]["review"]["verdict"], "PASS");
+
+        // The spec of an in-process review lists every row and asks for the full table.
+        f.review_fixture_write_view();
+        let pair = PlanPair {
+            prompt: f.prompt(),
+            source: f.source(),
+        };
+        let (spec, _, _, claims) =
+            build_finalize_review_spec(&pair, &f.workdir(), PLAN, "receipt.md", true).unwrap();
+        assert!(spec.contains("No claims row needs comparison"), "{spec}");
+        let spec = finalize_review_in_process_spec(&spec, claims.as_ref());
+        assert!(
+            spec.contains("| C1 |")
+                && spec.contains("| C2 |")
+                && spec.contains("Nothing is carried forward")
+                && !spec.contains("| ID | Verdict | Commit |"),
+            "{spec}"
+        );
+    }
+
+    #[test]
+    fn unified_review_host_close_validates_and_records_the_claims_rows() {
+        let f = ReviewFixture::new();
+        let head = f.unified_review_claims("// one\n");
+        let state = f.open_host();
+        let session = f.host_session(&state);
+        let verdicts = unified_review_verdicts(&[("C1", "PASS", &head), ("C2", "PASS", &head)])
+            .replace(
+                "Review Independence: full",
+                "Review Independence: DEGRADED_HOST_SUBAGENT",
+            );
+        std::fs::write(f.receipt(), verdicts).unwrap();
+        assert_eq!(
+            f.run_with(
+                &f.prompt(),
+                &["--close", &state.attempt_id, "--session", &session],
+            ),
+            ExitCode::Success
+        );
+        assert!(f
+            .prompt_string()
+            .contains("| ID | Claim | Code | Proof | Verdict | Commit |"));
+        assert_eq!(f.unified_review_ledger()[0]["review"]["verdict"], "PASS");
+    }
+
+    impl ReviewFixture {
+        /// Commits a claims table of two rows and `code` as the file that the first row
+        /// cites. Returns the new HEAD.
+        fn unified_review_claims(&self, code: &str) -> String {
+            let work = self.workdir();
+            std::fs::write(
+                work.join(format!(".dev/plans/{PLAN}.claims.md")),
+                "| ID | Document | Claim | Code | Proof |\n| --- | --- | --- | --- | --- |\n\
+                 | C1 | README.md:1-1 | One. | one.txt | rationale: r |\n\
+                 | C2 | README.md:2-2 | Two. | two.txt | rationale: r |\n",
+            )
+            .unwrap();
+            // The gate of this fixture runs no test command, so a review opens the round.
+            std::fs::write(
+                work.join(".dev/project.md"),
+                "# Project\n\n<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"git --version\"]}\n```\n",
+            )
+            .unwrap();
+            git_in(&work, &["add", "-f", ".dev/project.md"]);
+            std::fs::write(work.join("one.txt"), "fixed\n").unwrap();
+            std::fs::write(work.join("two.txt"), code).unwrap();
+            git_in(&work, &["add", ".dev/plans", "one.txt", "two.txt"]);
+            git_in(&work, &["commit", "-q", "--allow-empty", "-m", "claims"]);
+            git_capture_in(&work, &["rev-parse", "HEAD"])
+        }
+
+        fn unified_review_ledger(&self) -> Vec<serde_json::Value> {
+            super::super::finalize_scope::rounds_ledger_values(&self.workdir(), &self.prompt())
+                .unwrap()
+        }
+    }
+
+    /// A complete review with the claims verdict rows `(ID, Verdict, Commit)`.
+    fn unified_review_verdicts(rows: &[(&str, &str, &str)]) -> String {
+        let mut table = String::from("| ID | Verdict | Commit |\n| --- | --- | --- |\n");
+        for (id, verdict, commit) in rows {
+            table.push_str(&format!("| {id} | {verdict} | {commit} |\n"));
+        }
+        review_body("claims", "full").replace("Findings:", &format!("\n{table}\nFindings:"))
+    }
+
     static DOUBLE_DIR: OnceLock<TempDir> = OnceLock::new();
 
     fn mock_double_dir() -> &'static Path {
@@ -19759,5 +20396,338 @@ fn main() {
         assert_eq!(first.key.run_id, second.key.run_id);
         assert_ne!(first.facts.commit, second.facts.commit);
         assert_ne!(first.facts.prompt_sha256, second.facts.prompt_sha256);
+    }
+
+    // Review exclusion of a branch with two or more plans.
+
+    impl ReviewFixture {
+        /// Names the landing branch `main`, which the plans of this fixture declare by default.
+        fn exclusion_main(&self) {
+            git_in(&self.workdir(), &["branch", "-M", "main"]);
+        }
+
+        /// Starts the branch `name` at `main` and checks it out.
+        fn exclusion_branch(&self, name: &str) {
+            let work = self.workdir();
+            git_in(&work, &["checkout", "-q", "main"]);
+            git_in(&work, &["checkout", "-q", "-b", name]);
+        }
+
+        fn exclusion_commit(&self, message: &str) -> String {
+            let work = self.workdir();
+            git_in(&work, &["commit", "-q", "--allow-empty", "-m", message]);
+            git_capture_in(&work, &["rev-parse", "HEAD"])
+        }
+
+        /// Writes the plan `slug` with one checked task for each `(task, note)` and commits it.
+        fn exclusion_plan(&self, slug: &str, notes: &[(&str, &str)]) -> String {
+            let work = self.workdir();
+            let lines: Vec<String> = notes
+                .iter()
+                .map(|(task, sha)| format!("- [x] {task} — done. *({sha})*"))
+                .collect();
+            std::fs::write(
+                work.join(format!(".dev/plans/{slug}.md")),
+                source_plan_text(),
+            )
+            .unwrap();
+            std::fs::write(
+                work.join(format!(".dev/plans/{slug}.prompt.md")),
+                prompt_text().replace(
+                    &format!("- [x] {} — finished work", tid(1)),
+                    &lines.join("\n"),
+                ),
+            )
+            .unwrap();
+            git_in(&work, &["add", ".dev/plans"]);
+            self.exclusion_commit(&format!("record {slug}"))
+        }
+
+        fn exclusion_merge(&self, branch: &str) {
+            git_in(
+                &self.workdir(),
+                &[
+                    "merge",
+                    "--no-ff",
+                    "-q",
+                    "-m",
+                    &format!("merge {branch}"),
+                    branch,
+                ],
+            );
+        }
+
+        /// Starts the branch `feature` at `main` and merges the member branches into it.
+        fn exclusion_integrate(&self, branches: &[&str]) {
+            self.exclusion_branch("feature");
+            for branch in branches {
+                self.exclusion_merge(branch);
+            }
+        }
+
+        /// The plans `alpha` and `beta`, each developed on its own branch from `main` with one task
+        /// commit and one record commit, and merged into `feature`. Returns the commits of alpha
+        /// and of beta, each as the task commit followed by the record commit.
+        fn exclusion_two_plans(&self) -> (Vec<String>, Vec<String>) {
+            self.exclusion_main();
+            self.exclusion_branch("alpha-work");
+            let task = self.exclusion_commit("alpha task");
+            let record = self.exclusion_plan("alpha", &[(&tid(1), &task)]);
+            let alpha = vec![task, record];
+            self.exclusion_branch("beta-work");
+            let task = self.exclusion_commit("beta task");
+            let record = self.exclusion_plan("beta", &[(&tid(1), &task)]);
+            let beta = vec![task, record];
+            self.exclusion_integrate(&["alpha-work", "beta-work"]);
+            (alpha, beta)
+        }
+
+        /// The review spec of the plan `slug`, built as the dispatcher builds it.
+        fn exclusion_spec(&self, slug: &str) -> Result<String, String> {
+            let work = self.workdir();
+            let pair = PlanPair {
+                prompt: work.join(format!(".dev/plans/{slug}.prompt.md")),
+                source: work.join(format!(".dev/plans/{slug}.md")),
+            };
+            let text = std::fs::read_to_string(&pair.prompt).unwrap();
+            // The gate writes the view, which is untracked here, so the second pass sees it.
+            for _ in 0..2 {
+                if let Ok(selection) = super::super::documentation_verification::select_finalize(
+                    &work,
+                    &pair.prompt,
+                    &text,
+                ) {
+                    super::super::finalize_check::review_evidence_view_write(
+                        &work,
+                        &pair.prompt,
+                        &selection,
+                        &[],
+                    )
+                    .expect("fixture evidence view");
+                }
+            }
+            build_finalize_review_spec(&pair, &work, slug, "receipt.md", true)
+                .map(|(spec, ..)| spec)
+        }
+
+        /// The commits that the review spec of `slug` excludes, sorted.
+        fn exclusion_excluded(&self, slug: &str) -> Vec<String> {
+            let spec = self.exclusion_spec(slug).unwrap();
+            let line = spec
+                .lines()
+                .find_map(|line| line.strip_prefix("Excluded member commits: "))
+                .unwrap_or_else(|| panic!("no Excluded member commits line: {spec}"));
+            line.split_whitespace()
+                .filter(|word| *word != "none")
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    fn sorted(commits: &[&Vec<String>]) -> Vec<String> {
+        let mut all: Vec<String> = commits
+            .iter()
+            .flat_map(|part| part.iter().cloned())
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn spec_line(spec: &str, prefix: &str) -> String {
+        spec.lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix} line: {spec}"))
+            .to_owned()
+    }
+
+    #[test]
+    fn finalize_review_exclusion_holds_other_member_commits() {
+        let f = ReviewFixture::new();
+        let (alpha, beta) = f.exclusion_two_plans();
+        assert_eq!(f.exclusion_excluded("alpha"), sorted(&[&beta]));
+        assert_eq!(f.exclusion_excluded("beta"), sorted(&[&alpha]));
+    }
+
+    #[test]
+    fn finalize_review_exclusion_tail_fix_belongs_to_its_member() {
+        let f = ReviewFixture::new();
+        f.exclusion_main();
+        f.exclusion_branch("alpha-work");
+        let task = f.exclusion_commit("alpha task");
+        let record = f.exclusion_plan("alpha", &[(&tid(1), &task)]);
+        // A fix after the last note, before alpha merges into the landing branch.
+        let fix = f.exclusion_commit("alpha fix");
+        let alpha = vec![task, record, fix];
+        f.exclusion_branch("beta-work");
+        let task = f.exclusion_commit("beta task");
+        let record = f.exclusion_plan("beta", &[(&tid(1), &task)]);
+        let beta = vec![task, record];
+        f.exclusion_integrate(&["alpha-work", "beta-work"]);
+        // The fix is a commit of alpha only, so beta leaves it to alpha and alpha reviews it.
+        assert_eq!(f.exclusion_excluded("beta"), sorted(&[&alpha]));
+        assert_eq!(f.exclusion_excluded("alpha"), sorted(&[&beta]));
+    }
+
+    #[test]
+    fn finalize_review_exclusion_commit_after_both_merges_is_reviewed_by_both() {
+        let f = ReviewFixture::new();
+        let (alpha, beta) = f.exclusion_two_plans();
+        // A commit on the integration branch after both merges has both notes as ancestors.
+        let integration = f.exclusion_commit("integration fix");
+        for (target, other) in [("alpha", &beta), ("beta", &alpha)] {
+            let excluded = f.exclusion_excluded(target);
+            assert_eq!(excluded, sorted(&[other]), "{target}");
+            assert!(!excluded.contains(&integration), "{target}");
+        }
+    }
+
+    #[test]
+    fn finalize_review_exclusion_out_of_order_tasks() {
+        let f = ReviewFixture::new();
+        f.exclusion_main();
+        // The second task commit sits on a side branch, so it is not an ancestor of the first.
+        f.exclusion_branch("side");
+        let later = f.exclusion_commit("alpha side task");
+        f.exclusion_branch("alpha-work");
+        let earlier = f.exclusion_commit("alpha task");
+        f.exclusion_merge("side");
+        // The last task line of the document names the commit that precedes the other one.
+        let record = f.exclusion_plan("alpha", &[(&tid(1), &later), (&tid(2), &earlier)]);
+        f.exclusion_branch("beta-work");
+        let task = f.exclusion_commit("beta task");
+        f.exclusion_plan("beta", &[(&tid(1), &task)]);
+        f.exclusion_integrate(&["alpha-work", "beta-work"]);
+        let excluded = f.exclusion_excluded("beta");
+        for commit in [&later, &earlier, &record] {
+            assert!(excluded.contains(commit), "{commit}: {excluded:?}");
+        }
+    }
+
+    #[test]
+    fn finalize_review_exclusion_keeps_merge_commits() {
+        let f = ReviewFixture::new();
+        f.exclusion_main();
+        f.exclusion_branch("side");
+        f.exclusion_commit("alpha side task");
+        f.exclusion_branch("alpha-work");
+        let task = f.exclusion_commit("alpha task");
+        f.exclusion_merge("side");
+        // A note after the merge reaches the merge commit, so only --no-merges keeps it out.
+        let after = f.exclusion_commit("alpha task after the merge");
+        f.exclusion_plan("alpha", &[(&tid(1), &task), (&tid(2), &after)]);
+        f.exclusion_branch("beta-work");
+        let task = f.exclusion_commit("beta task");
+        f.exclusion_plan("beta", &[(&tid(1), &task)]);
+        f.exclusion_integrate(&["alpha-work", "beta-work"]);
+        let merges: Vec<String> = git_capture_in(&f.workdir(), &["rev-list", "--merges", "HEAD"])
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        // The merge inside alpha-work and the two merges into the integration branch.
+        assert_eq!(merges.len(), 3, "{merges:?}");
+        for target in ["alpha", "beta"] {
+            let excluded = f.exclusion_excluded(target);
+            assert!(!excluded.is_empty(), "{target}");
+            assert!(
+                merges.iter().all(|merge| !excluded.contains(merge)),
+                "{target}: {excluded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn finalize_review_exclusion_unrelated_landing_keeps_the_spec() {
+        let f = ReviewFixture::new();
+        f.exclusion_two_plans();
+        let before = f.exclusion_spec("alpha").unwrap();
+        // A commit that has nothing to do with the plans lands on the landing branch.
+        let work = f.workdir();
+        git_in(&work, &["checkout", "-q", "main"]);
+        f.exclusion_commit("unrelated work");
+        git_in(&work, &["checkout", "-q", "feature"]);
+        let after = f.exclusion_spec("alpha").unwrap();
+        for prefix in ["Excluded member commits: ", "Selection binding: "] {
+            assert_eq!(spec_line(&before, prefix), spec_line(&after, prefix));
+        }
+    }
+
+    #[test]
+    fn finalize_review_exclusion_member_commit_landing_refuses_placement() {
+        let f = ReviewFixture::new();
+        f.exclusion_two_plans();
+        let before = f.exclusion_spec("beta").unwrap();
+        let work = f.workdir();
+        // The commits of alpha land on the landing branch while the review runs.
+        git_in(&work, &["checkout", "-q", "main"]);
+        f.exclusion_merge("alpha-work");
+        git_in(&work, &["checkout", "-q", "feature"]);
+        let after = f.exclusion_spec("beta").unwrap();
+        // Placement compares the Selection binding line of the dispatched spec with a new one and
+        // refuses when they differ, so the moved common base is what stops the old review.
+        assert_ne!(
+            spec_line(&before, "Selection binding: "),
+            spec_line(&after, "Selection binding: ")
+        );
+        // Alpha landed, so beta is the only plan of the branch and its spec has no line.
+        assert!(!after.contains("Excluded member commits:"), "{after}");
+    }
+
+    #[test]
+    fn finalize_review_exclusion_interleaved_history_stops() {
+        let f = ReviewFixture::new();
+        f.exclusion_main();
+        f.exclusion_branch("alpha-work");
+        let task = f.exclusion_commit("alpha task");
+        f.exclusion_plan("alpha", &[(&tid(1), &task)]);
+        // Beta is stacked on alpha, so its note commit has the note of alpha as an ancestor.
+        git_in(&f.workdir(), &["checkout", "-q", "-b", "beta-work"]);
+        let task = f.exclusion_commit("beta task");
+        f.exclusion_plan("beta", &[(&tid(1), &task)]);
+        f.exclusion_integrate(&["alpha-work", "beta-work"]);
+        for slug in ["alpha", "beta"] {
+            let error = f.exclusion_spec(slug).unwrap_err();
+            assert!(
+                error.contains("BLOCKER finalize-multi-plan-invalid")
+                    && error.contains("interleave"),
+                "{slug}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn finalize_review_exclusion_landed_note_claims_no_tail_commit() {
+        let f = ReviewFixture::new();
+        f.exclusion_main();
+        // One task of alpha has already landed, so its note is an ancestor of the whole branch.
+        let landed = f.exclusion_commit("alpha task that landed");
+        f.exclusion_branch("alpha-work");
+        let open = f.exclusion_commit("alpha open task");
+        let record = f.exclusion_plan("alpha", &[(&tid(1), &landed), (&tid(2), &open)]);
+        let alpha = vec![open, record];
+        f.exclusion_branch("beta-work");
+        let task = f.exclusion_commit("beta task");
+        let record = f.exclusion_plan("beta", &[(&tid(1), &task)]);
+        let fix = f.exclusion_commit("beta fix");
+        let beta = vec![task, record, fix];
+        // A commit on the integration branch before any merge has no open note as an ancestor.
+        f.exclusion_branch("feature");
+        let before_merges = f.exclusion_commit("integration work before the merges");
+        f.exclusion_merge("alpha-work");
+        f.exclusion_merge("beta-work");
+        // The landed note must not make alpha claim the fix of beta or the commit before the merges.
+        let for_alpha = f.exclusion_excluded("alpha");
+        assert_eq!(for_alpha, sorted(&[&beta]));
+        assert!(!for_alpha.contains(&before_merges));
+        // No member claims that commit, so beta reviews it too.
+        let for_beta = f.exclusion_excluded("beta");
+        assert_eq!(for_beta, sorted(&[&alpha]));
+        assert!(!for_beta.contains(&before_merges));
+    }
+
+    #[test]
+    fn finalize_review_exclusion_single_plan_has_no_line() {
+        let f = ReviewFixture::new();
+        let spec = f.exclusion_spec(PLAN).unwrap();
+        assert!(!spec.contains("Excluded member commits:"), "{spec}");
     }
 }

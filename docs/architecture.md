@@ -250,9 +250,9 @@ Task progress across the prompt, source plan, and `.dev/state.md` uses a durable
 
 A run with a prompt uses two build slots under the plan pipeline directory, `cargo-target-base` and `cargo-target-head`. A slot path that would be too long moves under the system temporary directory. Later runs of the same plan can reuse a build that a slot holds under the same build key. A routed pipeline TESTER on a local executor points `CARGO_TARGET_DIR` at the slot that `test-slot.current.json` names, or at slot 0 when that file is missing. A remote pipeline TEST dispatch gets a `CARGO_TARGET_DIR` prefix for slot 0 under the remote workdir.
 
-The capacity budget is a lock file named `regression-capacity-<digest>.lock`. For a run with a prompt, the file is in the plan pipeline directory. A run takes the slot locks in slot-number order and then takes the budget.
+The capacity budget is a lock file named `regression-capacity-<digest>.lock`. For a run with a prompt, the file is in the plan pipeline directory. A run takes the slot locks in slot-number order and then takes the budget. The number of CPU slots in the budget is `testRun.unitCapacity` from the machine config. Without that field, it is `max(min(n, 3), n / 3)` for `n` logical CPUs, and 1 when the CPU count is unavailable. The memory size is `testRun.memoryMib`, or 512 MiB per CPU slot without that field.
 
-Moving finalize and quickfix onto the engine belongs to the plan `feat-finalize-test-rounds`. Until that plan lands, those two flows keep their current test execution.
+A run with a prompt records each failure of the claims check as a `claims-table` issue.
 
 ## Data Transformation Pipeline
 
@@ -373,6 +373,10 @@ Agent personas fall into two structural classes based on invocation capabilities
   - **Projection constraints**: The projection engine (`update_skills` in `crates/projection/src/lib.rs`, using `ORCHESTRATED_ONLY_GOLEM_NAMES`) is strictly forbidden from creating projection files (`*.agent.md` or `*.toml`) for these four roles.
   - **Fail-closed security**: A direct invocation (e.g., `/gal tester` or `$tester`) returns `COMMAND: error`. Its `ACTION:` line names the role as orchestrated-only and points to `/gal pipeline` or `/gal research`. These roles execute only as headless subprocesses launched by orchestrators like `/gal pipeline`.
 
+The `golem-auditor` task audit opens only when the AUDIT decision of the task requires it.
+
+The ORCHESTRATOR does no semantic code review.
+
 ## System Boundaries and Integrations
 
 ### Generic Invocation
@@ -466,6 +470,8 @@ Canonical documentation is written in English at standard file paths. Translated
 Translations cover a closed set of published documents: `README`, `SECURITY`, `CONTRIBUTING`, `architecture`, `configuration`, `workflows`, `projection`, `integrations`, and `setup`. Decision records in `docs/adr/` are English-only and have no translation tree. The English naming authority is represented in locales via `terminology.<lang>.md` presentation profiles rather than full-text translations.
 
 Translations alter prose only. Commands, code, paths, config keys, and identifiers remain untranslated. Relative links are recalculated relative to locale directory depths.
+
+English `docs/` is the only documentation baseline that blocks landing and release. Plan Requirements and Acceptance do not require synced translations.
 
 ### Translation Freshness Tracking
 

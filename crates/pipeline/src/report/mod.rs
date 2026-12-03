@@ -19,6 +19,6 @@ pub use metrics::{
     MoneyEfficiency, RecoveryStatus, RunAggregate,
 };
 pub use store::{
-    freeze_inputs, EvidenceMembership, EvidenceStore, FreezeError, FrozenInputs, MissingReference,
-    ScopedEvidence,
+    freeze_inputs, freeze_inputs_at, EvidenceMembership, EvidenceStore, FreezeError, FrozenInputs,
+    MissingReference, ScopedEvidence,
 };

@@ -22,6 +22,9 @@ fn select_impact_issues(
     cargo_test_commands::select_cargo_impact(base, final_graph, changes).issues
 }
 
+#[path = "common/mod.rs"]
+mod common;
+
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, thread, time::Instant};
 use tempfile::TempDir;
@@ -854,129 +857,173 @@ fn task_commit_drift_is_accepted_only_at_test_when_task_files_are_unchanged() {
     }
 }
 
-#[test]
-fn legacy_routed_test_host_open_is_single_use_and_requires_matching_evidence() {
+fn check_legacy_routed_test_host_open(
+    terminal: &str,
+    same_head: bool,
+    host: &str,
+    guarded: bool,
+    dirty: bool,
+    handoff: bool,
+    opens: bool,
+) {
     use std::process::Command;
-    for (terminal, same_head, host, guarded, dirty, handoff, opens) in [
-        ("timeout-midrun", true, "codex", false, false, false, true),
-        ("workdir-changed", true, "codex", false, false, false, true),
-        ("failed", true, "codex", false, false, false, false),
-        ("timeout-midrun", false, "codex", false, false, false, false),
-        ("timeout-midrun", true, "none", false, false, false, false),
-        ("timeout-midrun", true, "codex", true, false, false, false),
-        ("workdir-changed", true, "codex", false, true, false, false),
-        ("timeout-midrun", true, "codex", false, false, true, false),
-    ] {
-        let repo = TempDir::new().unwrap();
-        let home = TempDir::new().unwrap();
-        let root = repo.path();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .current_dir(root)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "test@example.invalid"]);
-        git(&["config", "user.name", "test"]);
-        fs::write(root.join(".gitignore"), ".dev/pipeline/\ntarget/\n").unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
-        )
-        .unwrap();
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join("src/lib.rs"), "").unwrap();
-        let lock = Command::new("cargo")
+    let repo = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let root = repo.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
             .current_dir(root)
-            .args(["generate-lockfile", "--offline"])
+            .args(args)
             .output()
             .unwrap();
-        assert!(lock.status.success(), "{lock:?}");
-        let agents = root.join("plugins/gal-core/agents");
-        fs::create_dir_all(&agents).unwrap();
-        fs::write(
-            agents.join("golem-tester.agent.md"),
-            "---\nname: golem-tester\n---\n",
-        )
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["config", "user.name", "test"]);
+    fs::write(root.join(".gitignore"), ".dev/pipeline/\ntarget/\n").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname=\"fixture\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "").unwrap();
+    let lock = Command::new("cargo")
+        .current_dir(root)
+        .args(["generate-lockfile", "--offline"])
+        .output()
         .unwrap();
-        git(&["add", "."]);
-        git(&["-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
-        let base = git(&["rev-parse", "HEAD"]);
-        fs::write(
-            root.join("src/lib.rs"),
-            format!("#[test]\n{} fixture_case() {{}}\n", "fn"),
-        )
-        .unwrap();
-        git(&["add", "."]);
-        git(&["-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]);
-        let head = git(&["rev-parse", "HEAD"]);
-        let short = git(&["rev-parse", "--short", "HEAD"]);
-        let task_id = format!("T-{:02}", 1);
-        let prompt = root.join(".dev/plans/example.prompt.md");
-        fs::create_dir_all(prompt.parent().unwrap()).unwrap();
-        fs::write(&prompt, format!("# Plan\n\n## Tasks\n\n- [ ] {task_id} — Test fixture.\n  - **Files**: `example.txt`\n  - Change: Verify behavior.\n  - Acceptance: Pass.\n\n## Status\n\nTask Base Commit: {base}\nTask Final Commit: {head}\n\n## Test Results\n\n## Review Results\n")).unwrap();
-        if handoff {
-            let body = fs::read_to_string(&prompt).unwrap().replace("## Test Results", &format!("### Handoff Notes\n\n#### Retry Handoff — {task_id} / IMPLEMENT\n- Status: OPEN\n- Problem: repair\n- Next human step: repair\n\n## Test Results"));
-            fs::write(&prompt, body).unwrap();
-        }
-        if dirty {
-            fs::write(root.join("unrestored.txt"), "changed").unwrap();
-        }
-        let scope = root.join(".dev/pipeline/example");
-        let task = scope.join(&task_id);
-        fs::create_dir_all(&task).unwrap();
-        let pin = format!(
-            "run_id: run-1\nhost: {host}\ndispatch_mode: routed\nexecution_binding_sha256: {}\n",
-            "a".repeat(64)
-        );
-        fs::write(scope.join("preflight.receipt.md"), &pin).unwrap();
-        fs::write(task.join("implement.log"), format!("GAL-DISPATCH-LOG v1\ntimestamp_start: 2026-01-01T00:00:00.000Z\nexecutor: agy\nphase: implement\ntask_id: {task_id}\nterminal_state: completed\ntier: standard\n---STDOUT---\n")).unwrap();
-        fs::write(task.join("test.log"), format!("GAL-DISPATCH-LOG v1\ntimestamp_start: 2026-01-02T00:00:00.000Z\nexecutor: agy\nphase: test\ntask_id: {task_id}\ngit_head: {}\nterminal_state: {terminal}\n---STDOUT---\n", if same_head { &short } else { "badhead" })).unwrap();
-        if guarded {
-            fs::write(scope.join("coordinator.json"), "{}\n").unwrap();
-        }
-        let run = || {
-            Command::new(env!("CARGO_BIN_EXE_gal"))
-                .current_dir(root)
-                .args([
-                    "pipeline",
-                    ".dev/plans/example.prompt.md",
-                    "--task",
-                    &task_id,
-                    "--phase",
-                    "test",
-                    "--dispatch",
-                    "host-subagent",
-                ])
-                .env("HOME", home.path())
-                .env("USERPROFILE", home.path())
-                .output()
-                .unwrap()
-        };
-        let first = run();
-        assert_eq!(
-            first.status.success(),
-            opens,
-            "terminal={terminal}, same_head={same_head}, host={host}, guarded={guarded}, dirty={dirty}, handoff={handoff}: {}",
-            String::from_utf8_lossy(&first.stderr)
-        );
-        assert_eq!(
-            fs::read_to_string(scope.join("preflight.receipt.md")).unwrap(),
-            pin
-        );
-        if opens {
-            let second = run();
-            assert!(!second.status.success(), "second host OPEN succeeded");
-        }
+    assert!(lock.status.success(), "{lock:?}");
+    let agents = root.join("plugins/gal-core/agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(
+        agents.join("golem-tester.agent.md"),
+        "---\nname: golem-tester\n---\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    fs::write(
+        root.join("src/lib.rs"),
+        format!("#[test]\n{} fixture_case() {{}}\n", "fn"),
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let short = git(&["rev-parse", "--short", "HEAD"]);
+    let task_id = format!("T-{:02}", 1);
+    let prompt = root.join(".dev/plans/example.prompt.md");
+    fs::create_dir_all(prompt.parent().unwrap()).unwrap();
+    fs::write(&prompt, format!("# Plan\n\n## Tasks\n\n- [ ] {task_id} — Test fixture.\n  - **Files**: `example.txt`\n  - Change: Verify behavior.\n  - Acceptance: Pass.\n\n## Status\n\nTask Base Commit: {base}\nTask Final Commit: {head}\n\n## Test Results\n\n## Review Results\n")).unwrap();
+    if handoff {
+        let body = fs::read_to_string(&prompt).unwrap().replace("## Test Results", &format!("### Handoff Notes\n\n#### Retry Handoff — {task_id} / IMPLEMENT\n- Status: OPEN\n- Problem: repair\n- Next human step: repair\n\n## Test Results"));
+        fs::write(&prompt, body).unwrap();
     }
+    if dirty {
+        fs::write(root.join("unrestored.txt"), "changed").unwrap();
+    }
+    let scope = root.join(".dev/pipeline/example");
+    let task = scope.join(&task_id);
+    fs::create_dir_all(&task).unwrap();
+    let pin = format!(
+        "run_id: run-1\nhost: {host}\ndispatch_mode: routed\nexecution_binding_sha256: {}\n",
+        "a".repeat(64)
+    );
+    fs::write(scope.join("preflight.receipt.md"), &pin).unwrap();
+    fs::write(task.join("implement.log"), format!("GAL-DISPATCH-LOG v1\ntimestamp_start: 2026-01-01T00:00:00.000Z\nexecutor: agy\nphase: implement\ntask_id: {task_id}\nterminal_state: completed\ntier: standard\n---STDOUT---\n")).unwrap();
+    fs::write(task.join("test.log"), format!("GAL-DISPATCH-LOG v1\ntimestamp_start: 2026-01-02T00:00:00.000Z\nexecutor: agy\nphase: test\ntask_id: {task_id}\ngit_head: {}\nterminal_state: {terminal}\n---STDOUT---\n", if same_head { &short } else { "badhead" })).unwrap();
+    if guarded {
+        fs::write(scope.join("coordinator.json"), "{}\n").unwrap();
+    }
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_gal"))
+            .current_dir(root)
+            .args([
+                "pipeline",
+                ".dev/plans/example.prompt.md",
+                "--task",
+                &task_id,
+                "--phase",
+                "test",
+                "--dispatch",
+                "host-subagent",
+            ])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    assert_eq!(
+        first.status.success(),
+        opens,
+        "terminal={terminal}, same_head={same_head}, host={host}, guarded={guarded}, dirty={dirty}, handoff={handoff}: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(scope.join("preflight.receipt.md")).unwrap(),
+        pin
+    );
+    if opens {
+        let second = run();
+        assert!(!second.status.success(), "second host OPEN succeeded");
+    }
+}
+
+#[test]
+fn legacy_routed_test_host_open_timeout_opens_once() {
+    check_legacy_routed_test_host_open("timeout-midrun", true, "codex", false, false, false, true);
+}
+
+#[test]
+fn legacy_routed_test_host_open_workdir_changed_opens_once() {
+    check_legacy_routed_test_host_open("workdir-changed", true, "codex", false, false, false, true);
+}
+
+#[test]
+fn legacy_routed_test_host_open_failed_is_refused() {
+    check_legacy_routed_test_host_open("failed", true, "codex", false, false, false, false);
+}
+
+#[test]
+fn legacy_routed_test_host_open_other_head_is_refused() {
+    check_legacy_routed_test_host_open(
+        "timeout-midrun",
+        false,
+        "codex",
+        false,
+        false,
+        false,
+        false,
+    );
+}
+
+#[test]
+fn legacy_routed_test_host_open_without_host_is_refused() {
+    check_legacy_routed_test_host_open("timeout-midrun", true, "none", false, false, false, false);
+}
+
+#[test]
+fn legacy_routed_test_host_open_guarded_is_refused() {
+    check_legacy_routed_test_host_open("timeout-midrun", true, "codex", true, false, false, false);
+}
+
+#[test]
+fn legacy_routed_test_host_open_dirty_workdir_is_refused() {
+    check_legacy_routed_test_host_open("workdir-changed", true, "codex", false, true, false, false);
+}
+
+#[test]
+fn legacy_routed_test_host_open_open_handoff_is_refused() {
+    check_legacy_routed_test_host_open("timeout-midrun", true, "codex", false, false, true, false);
 }
 
 const FIXTURE_PACKAGE_CASE: &str = "cargo test -p fixture --lib tests::kept -- --exact";
@@ -3129,7 +3176,7 @@ fn test_run_selection_failures_mode_keeps_previous_failures_and_fix_diff_units()
 }
 
 #[test]
-fn test_run_selection_failures_mode_reports_invalid_and_deleted_previous_failures() {
+fn test_run_selection_failures_mode_reports_deleted_previous_failures() {
     let (fixture, _base) = selection_repo();
     let root = fixture.path();
     let before = precheck_git(root, &["rev-parse", "HEAD"]);
@@ -3145,15 +3192,113 @@ fn test_run_selection_failures_mode_reports_invalid_and_deleted_previous_failure
     let details = selection_details(&record);
     assert_eq!(details.len(), 1, "{details:?}");
     assert!(details[0].contains("deleted or renamed"), "{details:?}");
-    fs::write(&deleted, "{\"schema_version\": 9}").unwrap();
-    let (code, record) = selection_failures_run(root, deleted.to_str().unwrap(), &before, &head);
-    assert_ne!(code, Some(0));
-    assert!(selection_details(&record)
-        .iter()
-        .any(|detail| detail.contains("schema_version")));
-    let (code, record) = selection_failures_run(root, "missing/run.json", &before, &head);
-    assert_ne!(code, Some(0));
-    assert!(selection_details(&record)[0].contains("unreadable"));
+}
+
+/// Runs failures mode that has to be refused. Returns the stderr text. The run exits with the usage
+/// code, prints no record and leaves no new run directory.
+fn failures_refused(root: &Path, previous: &str, base: &str, head: &str) -> String {
+    let runs = root.join(".dev/pipeline/test-runs");
+    let count = || fs::read_dir(&runs).map_or(0, Iterator::count);
+    let before = count();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gal"))
+        .current_dir(root)
+        .args([
+            "test-run",
+            "--mode",
+            "failures",
+            "--previous",
+            previous,
+            "--base",
+            base,
+            "--head",
+            head,
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(64), "{stdout} {stderr}");
+    assert!(!stdout.contains("TEST_RUN: "), "{stdout}");
+    assert_eq!(count(), before, "no new run directory: {stderr}");
+    stderr
+}
+
+/// A repository with a fix commit, and a record that ended at the commit before it.
+fn failures_refusal_repo() -> (TempDir, String, String, std::path::PathBuf) {
+    let (fixture, _base) = selection_repo();
+    let root = fixture.path();
+    let before = precheck_git(root, &["rev-parse", "HEAD"]);
+    fs::write(
+        root.join("src/c.rs"),
+        SELECTION_MODULE_C.replace("    3\n", "    4\n"),
+    )
+    .unwrap();
+    let head = precheck_commit(root, "fix");
+    let previous = selection_failures_record(root, &before, "a::");
+    (fixture, before, head, previous)
+}
+
+#[test]
+fn test_run_failures_refuses_a_base_other_than_the_recorded_head() {
+    let (fixture, before, head, previous) = failures_refusal_repo();
+    let root = fixture.path();
+    let stderr = failures_refused(root, previous.to_str().unwrap(), &head, &head);
+    assert!(stderr.contains(&before), "{stderr}");
+    assert!(stderr.contains("--base"), "{stderr}");
+    // The recorded head as the base runs.
+    let (code, _) = selection_failures_run(root, previous.to_str().unwrap(), &before, &head);
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn test_run_failures_refuses_a_base_that_is_no_commit() {
+    let (fixture, _before, head, previous) = failures_refusal_repo();
+    let root = fixture.path();
+    let unknown_id = "1".repeat(40);
+    for base in ["no-such-revision", "HEAD:src/lib.rs", unknown_id.as_str()] {
+        let stderr = failures_refused(root, previous.to_str().unwrap(), base, &head);
+        assert!(stderr.contains("is no commit"), "{base}: {stderr}");
+    }
+}
+
+#[test]
+fn test_run_failures_refuses_an_unreadable_or_invalid_record() {
+    let (fixture, before, head, previous) = failures_refusal_repo();
+    let root = fixture.path();
+    let stderr = failures_refused(root, "missing/run.json", &before, &head);
+    assert!(stderr.contains("unreadable"), "{stderr}");
+    for invalid in ["{", "[]", "7"] {
+        fs::write(&previous, invalid).unwrap();
+        let stderr = failures_refused(root, previous.to_str().unwrap(), &before, &head);
+        assert!(stderr.contains("cannot be used"), "{invalid}: {stderr}");
+    }
+}
+
+#[test]
+fn test_run_failures_refuses_a_record_without_head() {
+    let (fixture, before, head, previous) = failures_refusal_repo();
+    let root = fixture.path();
+    for record in ["{\"schema_version\": 9}", "{\"head\": null}"] {
+        fs::write(&previous, record).unwrap();
+        let stderr = failures_refused(root, previous.to_str().unwrap(), &before, &head);
+        assert!(stderr.contains("has no head"), "{record}: {stderr}");
+    }
+}
+
+#[test]
+fn test_run_failures_refuses_an_incomplete_record() {
+    let (fixture, before, head, previous) = failures_refusal_repo();
+    let root = fixture.path();
+    let record = serde_json::json!({
+        "schema_version": 1, "head": before, "prompt": null, "selection": [], "units": [],
+        "issues": [], "stages": [{"name": "entry"}, {"name": "precheck"}],
+    });
+    fs::write(&previous, record.to_string()).unwrap();
+    let stderr = failures_refused(root, previous.to_str().unwrap(), &before, &head);
+    assert!(stderr.contains("incomplete"), "{stderr}");
+    assert!(stderr.contains("task mode"), "{stderr}");
+    assert!(stderr.contains("affected mode"), "{stderr}");
+    assert!(!stderr.contains("  "), "no double space: {stderr}");
 }
 
 #[test]
@@ -3284,58 +3429,6 @@ fn test_run_redecide_a_build_failure_without_a_unit_builds_the_head_again() {
         .collect();
     assert_eq!(kinds, ["build-failed"], "{record}");
     assert!(record.get("notes").is_none(), "{record}");
-}
-
-#[test]
-fn test_run_redecide_an_incomplete_selection_keeps_the_wider_base_in_the_next_round() {
-    let (fixture, base) = shared_build_repo();
-    let root = fixture.path();
-    let change = |path: &str, text: String| {
-        fs::write(root.join(path), text).unwrap();
-        precheck_commit(root, path)
-    };
-    let first = change("src/a.rs", SELECTION_MODULE_A.replace("    1\n", "    2\n"));
-    let second = change("src/c.rs", SELECTION_MODULE_C.replace("    3\n", "    4\n"));
-    let third = change("src/b.rs", SELECTION_MODULE_B.replace("() + 1", "() + 2"));
-    // Each round runs with its head checked out.
-    precheck_git(root, &["checkout", "-q", &second]);
-    let previous = ".dev/pipeline/test-runs/earlier/run.json";
-    // The unit id that matches nothing keeps the first round incomplete as well.
-    ledger_write(
-        root,
-        previous,
-        &serde_json::json!({
-            "schema_version": 1, "head": first, "prompt": null, "selection_base": base,
-            "selection": [], "units": [{"unit_id": "unit-009", "status": "failed"}],
-            "issues": [{"kind": "scope-gap", "unit_id": null, "path": null}],
-        })
-        .to_string(),
-    );
-    let (code, one) = selection_failures_run(root, previous, &first, &second);
-    assert_eq!(code, Some(1), "{one}");
-    assert_eq!(selection_details(&one).len(), 1, "{one}");
-    assert_eq!(one["selection_base"], base.as_str());
-    assert_eq!(one["base"], first.as_str());
-    let all = [
-        "cargo test -p fixture --lib a::",
-        "cargo test -p fixture --lib b::",
-        "cargo test -p fixture --lib c::",
-    ];
-    // The module `b` calls into `a`, so the diff from the wider base reaches all three.
-    let mut commands = selection_commands(&one);
-    commands.sort();
-    assert_eq!(commands, all);
-    let next = format!(
-        ".dev/pipeline/test-runs/{}/run.json",
-        one["run_id"].as_str().unwrap()
-    );
-    precheck_git(root, &["checkout", "-q", &third]);
-    let (code, two) = selection_failures_run(root, &next, &second, &third);
-    assert_eq!(code, Some(0), "{two}");
-    assert_eq!(two["selection_base"], base.as_str());
-    let mut commands = selection_commands(&two);
-    commands.sort();
-    assert_eq!(commands, all);
 }
 
 #[test]
@@ -3592,7 +3685,7 @@ fn test_run_compile_tree_snapshot_tree_passed_as_the_head_gives_no_gap() {
 }
 
 #[test]
-fn test_run_compile_tree_failures_run_reruns_what_a_precheck_stopped_run_selected() {
+fn test_run_compile_tree_failures_refuses_a_precheck_stopped_record() {
     let fixture = CompileTreeFixture::compile_tree_new();
     let base = fixture.compile_tree_git(&["rev-parse", "HEAD"]);
     fixture.compile_tree_change_c("4");
@@ -3625,26 +3718,13 @@ fn test_run_compile_tree_failures_run_reruns_what_a_precheck_stopped_run_selecte
         ".dev/pipeline/test-runs/{}/run.json",
         stopped["run_id"].as_str().unwrap()
     );
-    let (code, next) = fixture.compile_tree_run(&[
-        "--mode",
-        "failures",
-        "--previous",
-        &previous,
-        "--base",
-        &stopped_head,
-        "--head",
-        &fixed,
-    ]);
-    assert_eq!(code, Some(0), "{next}");
-    // The unit that the stopped run selected runs again, from the base of that run.
-    let commands = selection_commands(&next);
-    assert!(commands.contains(&selected[0]), "{next}");
-    assert_eq!(next["selection_base"], base.as_str());
-    let units = units_non_list(&next);
-    assert!(
-        !units.is_empty() && units.iter().all(|unit| unit["status"] == "passed"),
-        "{next}"
-    );
+    // The record is incomplete, because of the scope gap that names no path. Failures mode
+    // refuses it and points to the other modes.
+    let stderr = failures_refused(&fixture.root, &previous, &stopped_head, &fixed);
+    assert!(stderr.contains("incomplete"), "{stderr}");
+    assert!(stderr.contains("task mode"), "{stderr}");
+    assert!(stderr.contains("affected mode"), "{stderr}");
+    assert!(!stderr.contains("  "), "no double space: {stderr}");
 }
 
 const SHARED_BUILD_ACCEPT_A: &str =
@@ -3844,6 +3924,96 @@ fn test_run_shared_build_waits_for_a_holder_with_another_key() {
     );
 }
 
+/// Runs the shared-build selection with a private user home. `config` is the text of the
+/// machine config in that home, and `None` leaves the home without one.
+fn capacity_config_run(config: Option<&str>) -> (TempDir, TempDir, std::process::Output) {
+    let (fixture, base) = shared_build_repo();
+    selection_prompt(fixture.path(), &base, &base, SHARED_BUILD_ACCEPT_A);
+    let home = TempDir::new().unwrap();
+    if let Some(text) = config {
+        let directory = home.path().join(".gal").join("config");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("config.json"), text).unwrap();
+    }
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gal"))
+        .current_dir(fixture.path())
+        .arg("test-run")
+        .args(shared_build_args())
+        .envs(consumer_toolchain_env())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .unwrap();
+    (fixture, home, output)
+}
+
+/// Asserts a passed run whose every acquire reported `slots` and `memory_mib` from `source`.
+fn capacity_assert_lines(output: &std::process::Output, slots: u64, memory_mib: u64, source: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stdout}{stderr}");
+    let reported: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("TEST_RUN_CAPACITY:"))
+        .collect();
+    let expected = format!(
+        "TEST_RUN_CAPACITY: unit_capacity={slots} unit_capacity_source={source} memory_mib={memory_mib} memory_mib_source={source}"
+    );
+    assert!(!reported.is_empty(), "{stderr}");
+    assert!(reported.iter().all(|line| *line == expected), "{stderr}");
+    let scheduled: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("REGRESSION CAPACITY:"))
+        .collect();
+    let expected = format!(
+        "REGRESSION CAPACITY: slots={slots} estimated_cpu={slots} estimated_memory_mib={memory_mib} heavy=1"
+    );
+    assert!(!scheduled.is_empty(), "{stdout}");
+    assert!(scheduled.iter().all(|line| *line == expected), "{stdout}");
+}
+
+#[test]
+fn test_run_capacity_without_config_follows_the_cpu_formula() {
+    let slots = thread::available_parallelism().map_or(1, |n| n.get().min(3).max(n.get() / 3));
+    let slots = slots as u64;
+    let (_fixture, _home, output) = capacity_config_run(None);
+    capacity_assert_lines(&output, slots, slots * 512, "auto");
+}
+
+#[test]
+fn test_run_capacity_uses_both_configured_values() {
+    let (_fixture, _home, output) =
+        capacity_config_run(Some(r#"{"testRun":{"unitCapacity":2,"memoryMib":1024}}"#));
+    capacity_assert_lines(&output, 2, 1024, "config");
+}
+
+#[test]
+fn test_run_capacity_malformed_config_fails_the_run() {
+    let (_fixture, home, output) = capacity_config_run(Some(r#"{"testRun":{"unitCapacity":0}}"#));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(test_run_record_path(&output)).unwrap()).unwrap();
+    let path = home.path().join(".gal").join("config").join("config.json");
+    let expected = format!(
+        "{}: testRun.unitCapacity must be a positive integer, got 0",
+        path.display()
+    );
+    // The record escapes backslashes, so compare against the JSON form of the text.
+    let expected = serde_json::to_string(&expected).unwrap();
+    assert!(
+        record.to_string().contains(expected.trim_matches('"')),
+        "{record}"
+    );
+    assert!(
+        record["units"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|unit| unit["status"] != "passed"),
+        "{record}"
+    );
+}
+
 #[test]
 fn test_run_shared_build_next_task_baseline_reuses_the_previous_build() {
     let (fixture, base) = shared_build_repo();
@@ -3884,6 +4054,443 @@ fn test_run_shared_build_next_task_baseline_reuses_the_previous_build() {
     assert!(units
         .iter()
         .any(|unit| unit["build_id"] == next["build_id"] && unit["unit_id"] != baseline["id"]));
+}
+
+const CLAUDE_MARKDOWN_PATH: &str = ".claude/skills/demo/SKILL.md";
+
+/// The shared-build fixture with a documentation check that reads README.md only.
+fn claude_markdown_repo() -> (TempDir, String) {
+    let (fixture, _base) = shared_build_repo();
+    let root = fixture.path();
+    build_stamp_prepare_affected(root);
+    let base = precheck_commit(root, "affected targets");
+    // The documentation check is trusted only against a recorded common base.
+    precheck_git(root, &["update-ref", "refs/gal/last-good", &base]);
+    (fixture, base)
+}
+
+/// Commits a source change together with the Markdown under .claude/.
+fn claude_markdown_commit_beside_source(root: &Path) -> String {
+    fs::write(
+        root.join("src/a.rs"),
+        SELECTION_MODULE_A.replace("    1\n", "    2\n"),
+    )
+    .unwrap();
+    ledger_write(root, CLAUDE_MARKDOWN_PATH, "text\n");
+    precheck_commit(root, "source and claude markdown")
+}
+
+/// The run reached selection and reports nothing that marks a path as unknown to selection.
+fn claude_markdown_expect_a_known_path(record: &serde_json::Value) {
+    assert!(
+        precheck_stage_names(record)
+            .iter()
+            .any(|name| *name == "selection"),
+        "{record}"
+    );
+    assert!(
+        precheck_issues(record)
+            .iter()
+            .all(|(kind, _)| kind != "unclassified-path"),
+        "{record}"
+    );
+    let uncovered = format!("ledger: no selected test covers the change of {CLAUDE_MARKDOWN_PATH}");
+    assert!(
+        selection_details(record).iter().all(|detail| {
+            !detail.contains("ledger: no Cargo target owns") && !detail.contains(&uncovered)
+        }),
+        "{record}"
+    );
+}
+
+/// The run passed, and the path has the documentation note as its only note.
+fn claude_markdown_expect_the_note(code: Option<i32>, record: &serde_json::Value) {
+    assert_eq!(code, Some(0), "{record}");
+    claude_markdown_expect_a_known_path(record);
+    assert!(precheck_issues(record).is_empty(), "{record}");
+    let notes: Vec<_> = ledger_notes(record)
+        .into_iter()
+        .filter(|(path, _)| path == CLAUDE_MARKDOWN_PATH)
+        .map(|(_, detail)| detail)
+        .collect();
+    assert_eq!(
+        notes,
+        [format!(
+            "ledger: no documentation check and no test reads {CLAUDE_MARKDOWN_PATH}"
+        )],
+        "{record}"
+    );
+    assert!(!units_non_list(record).is_empty(), "{record}");
+}
+
+#[test]
+fn test_run_claude_markdown_beside_other_units_gets_the_documentation_note() {
+    let (fixture, base) = claude_markdown_repo();
+    let root = fixture.path();
+    let head = claude_markdown_commit_beside_source(root);
+    selection_prompt(root, &base, &head, SHARED_BUILD_ACCEPT_A);
+    let (code, record) = precheck_run(root, &shared_build_args());
+    claude_markdown_expect_the_note(code, &record);
+}
+
+#[test]
+fn test_run_claude_markdown_affected_run_gets_the_documentation_note() {
+    let (fixture, base) = claude_markdown_repo();
+    let root = fixture.path();
+    let head = claude_markdown_commit_beside_source(root);
+    let (code, record) = precheck_run(
+        root,
+        &["--mode", "affected", "--base", &base, "--head", &head],
+    );
+    claude_markdown_expect_the_note(code, &record);
+}
+
+#[test]
+fn test_run_claude_markdown_failures_run_gets_the_documentation_note() {
+    let (fixture, base) = claude_markdown_repo();
+    let root = fixture.path();
+    // The previous run ends before the Markdown exists, so it cannot carry the path over.
+    fs::write(
+        root.join("src/b.rs"),
+        SELECTION_MODULE_B.replace("() + 1", "() + 2"),
+    )
+    .unwrap();
+    let middle = precheck_commit(root, "earlier source change");
+    let (code, previous) = precheck_run(
+        root,
+        &["--mode", "affected", "--base", &base, "--head", &middle],
+    );
+    assert_eq!(code, Some(0), "{:?}", selection_details(&previous));
+    let head = claude_markdown_commit_beside_source(root);
+    let previous = format!(
+        ".dev/pipeline/test-runs/{}/run.json",
+        previous["run_id"].as_str().unwrap()
+    );
+    let (code, record) = precheck_run(
+        root,
+        &[
+            "--mode",
+            "failures",
+            "--previous",
+            &previous,
+            "--base",
+            &middle,
+            "--head",
+            &head,
+        ],
+    );
+    claude_markdown_expect_the_note(code, &record);
+}
+
+#[test]
+fn test_run_claude_markdown_alone_gets_the_doc_units_scope_gap() {
+    let (fixture, base) = claude_markdown_repo();
+    let root = fixture.path();
+    let gap_of = |base: &str, path: &str| {
+        ledger_write(root, path, "text\n");
+        let head = precheck_commit(root, "one document");
+        let (code, record) = precheck_run(
+            root,
+            &["--mode", "affected", "--base", base, "--head", &head],
+        );
+        assert_eq!(code, Some(1), "{record}");
+        let gaps: Vec<_> = selection_details(&record)
+            .into_iter()
+            .filter(|detail| detail.starts_with("no-code-tests "))
+            .collect();
+        (head, gaps, record)
+    };
+    let (head, claude, record) = gap_of(&base, CLAUDE_MARKDOWN_PATH);
+    claude_markdown_expect_a_known_path(&record);
+    let (_, dev, _) = gap_of(&head, ".dev/research/note.md");
+    assert_eq!(
+        claude,
+        ["no-code-tests includes a path outside trusted documentation checks"],
+        "{record}"
+    );
+    assert_eq!(claude, dev);
+}
+
+/// Every unit other than a listing ran on the recorded build and passed, and no unit lost the
+/// record of the build stage.
+fn build_stamp_expect_units_on_the_recorded_build(record: &serde_json::Value) {
+    let units = units_non_list(record);
+    assert!(!units.is_empty(), "{record}");
+    assert!(
+        units
+            .iter()
+            .all(|unit| unit["status"] == "passed" && unit["build_id"] == record["build_id"]),
+        "{record}"
+    );
+    assert!(
+        selection_details(record)
+            .iter()
+            .all(|detail| !detail.contains("the build record is no longer available")),
+        "{record}"
+    );
+}
+
+#[test]
+fn test_run_build_key_docs_only_commit_builds_again_and_a_rerun_reuses() {
+    let (fixture, base) = shared_build_repo();
+    let root = fixture.path();
+    selection_prompt(root, &base, &base, SHARED_BUILD_ACCEPT_A);
+    let (code, first) = precheck_run(root, &shared_build_args());
+    assert_eq!(code, Some(0), "{:?}", selection_details(&first));
+    // The state file reaches no compiler, so both commits have the same compile tree.
+    fs::write(root.join(".dev/state.md"), "state\n").unwrap();
+    let head = precheck_commit(root, "documents only");
+    selection_prompt(root, &head, &head, SHARED_BUILD_ACCEPT_A);
+    let (code, second) = precheck_run(root, &shared_build_args());
+    assert_eq!(code, Some(0), "{:?}", selection_details(&second));
+    assert_eq!(second["build_reused"], false, "{second}");
+    assert_ne!(second["build_key"], first["build_key"]);
+    assert_ne!(second["build_id"], first["build_id"]);
+    build_stamp_expect_units_on_the_recorded_build(&second);
+    let (code, third) = precheck_run(root, &shared_build_args());
+    assert_eq!(code, Some(0), "{:?}", selection_details(&third));
+    assert_eq!(third["build_reused"], true, "{third}");
+    assert_eq!(third["build_key"], second["build_key"]);
+    assert_eq!(third["build_id"], second["build_id"]);
+}
+
+#[test]
+fn test_run_build_key_commit_of_a_working_copy_change_builds_again() {
+    let (fixture, _base) = shared_build_repo();
+    let root = fixture.path();
+    build_stamp_prepare_affected(root);
+    let base = precheck_commit(root, "affected targets");
+    // The documentation check is trusted only against a recorded common base.
+    precheck_git(root, &["update-ref", "refs/gal/last-good", &base]);
+    fs::write(
+        root.join("src/a.rs"),
+        SELECTION_MODULE_A.replace("    1\n", "    2\n"),
+    )
+    .unwrap();
+    let head = precheck_commit(root, "source change");
+    fs::write(root.join(".dev/state.md"), "state\n").unwrap();
+    let (code, working) = precheck_run(
+        root,
+        &["--mode", "affected", "--base", &base, "--head", &head],
+    );
+    assert_eq!(code, Some(0), "{:?}", selection_details(&working));
+    assert_eq!(working["build_reused"], false, "{working}");
+    build_stamp_expect_units_on_the_recorded_build(&working);
+    let committed_head = precheck_commit(root, "the same documents");
+    let (code, committed) = precheck_run(
+        root,
+        &[
+            "--mode",
+            "affected",
+            "--base",
+            &base,
+            "--head",
+            &committed_head,
+        ],
+    );
+    assert_eq!(code, Some(0), "{:?}", selection_details(&committed));
+    assert_eq!(committed["build_reused"], false, "{committed}");
+    assert_ne!(committed["build_key"], working["build_key"]);
+    assert_ne!(committed["build_id"], working["build_id"]);
+}
+
+#[test]
+fn test_run_build_key_baseline_units_run_on_the_build_stage_build() {
+    let (fixture, base) = shared_build_repo();
+    let root = fixture.path();
+    selection_prompt(
+        root,
+        &base,
+        &base,
+        "  - **Baseline**: `cargo test -p fixture --lib a::tests::a_case -- --exact`\n  - **Acceptance**: `cargo test -p fixture --lib b::tests::b_case -- --exact`",
+    );
+    let (code, record) = precheck_run(root, &shared_build_args());
+    assert_eq!(code, Some(0), "{:?}", selection_details(&record));
+    assert!(
+        record["selection"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|unit| unit["kind"] == "baseline"),
+        "{record}"
+    );
+    build_stamp_expect_units_on_the_recorded_build(&record);
+}
+
+/// A build script that stamps the checked-out commit and watches the git paths that move with it.
+/// The keyword is filled in later so fixture text never repeats it.
+const BUILD_STAMP_SCRIPT: &str = r#"KEYWORD ENTRY() {
+    let stamp_git = |args: &[&str]| {
+        let output = std::process::Command::new("git").args(args).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let reference = stamp_git(&["symbolic-ref", "-q", "HEAD"]);
+    for name in ["HEAD", reference.as_str(), "packed-refs"] {
+        if name.is_empty() {
+            continue;
+        }
+        let path = stamp_git(&["rev-parse", "--path-format=absolute", "--git-path", name]);
+        if std::path::Path::new(&path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    println!("cargo:rustc-env=FIXTURE_STAMP={}", stamp_git(&["rev-parse", "HEAD"]));
+}
+"#;
+
+const BUILD_STAMP_CASE: &str = "stamp::tests::stamp_case";
+
+/// Gives the bin target one case, because an affected run takes every target of a changed package.
+/// Also declares a documentation check that git alone can run, so a change that no check reads is
+/// only noted. The caller commits both files.
+fn build_stamp_prepare_affected(root: &Path) {
+    fs::write(
+        root.join("src/main.rs"),
+        format!(
+            "{} {}() {{}}\n\n{UNITS_FAILING_MODULE_PREFIX}{}}}\n",
+            "fn",
+            "main",
+            shared_build_item("bin_case", "")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join(".dev/project.md"),
+        "<!-- gal:authoritative-check -->\n```json\n{\"documentation\":{\"paths\":[\"README.md\"],\"command\":[\"git --version\"]}}\n```\n",
+    )
+    .unwrap();
+}
+
+/// The shared-build fixture with a stamping build script and one case that prints the stamp.
+fn build_stamp_repo() -> (TempDir, String) {
+    let (fixture, _base) = shared_build_repo();
+    let root = fixture.path();
+    build_stamp_prepare_affected(root);
+    fs::write(
+        root.join("build.rs"),
+        BUILD_STAMP_SCRIPT
+            .replace("KEYWORD", "fn")
+            .replace("ENTRY", "main"),
+    )
+    .unwrap();
+    let printing = "\n        println!(\"stamp={}\", env!(\"FIXTURE_STAMP\"));\n    ";
+    fs::write(
+        root.join("src/stamp.rs"),
+        format!(
+            "{UNITS_FAILING_MODULE_PREFIX}{}}}\n",
+            shared_build_item("stamp_case", printing)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "mod a;\nmod b;\nmod c;\nmod stamp;\n",
+    )
+    .unwrap();
+    let base = precheck_commit(root, "stamping build script");
+    // The documentation check is trusted only against a recorded common base.
+    precheck_git(root, &["update-ref", "refs/gal/last-good", &base]);
+    (fixture, base)
+}
+
+/// The stamp that the test binary of one recorded build prints. `scope` holds the slot dirs.
+fn build_stamp_printed(scope: &Path, build_id: &serde_json::Value) -> String {
+    assert!(build_id.is_string(), "{build_id}");
+    let build = ["cargo-target-base", "cargo-target-head"]
+        .iter()
+        .filter_map(|slot| fs::read_to_string(scope.join(slot).join("gal-build-record.json")).ok())
+        .map(|text| serde_json::from_str::<serde_json::Value>(&text).unwrap())
+        .find(|build| build["build_id"] == *build_id)
+        .unwrap_or_else(|| panic!("no slot holds build {build_id}"));
+    let binary = build["binaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|binary| binary["test"] == true && binary["kind"] == "lib")
+        .expect("a lib test binary");
+    let output = std::process::Command::new(binary["path"].as_str().unwrap())
+        .args([BUILD_STAMP_CASE, "--exact", "--nocapture"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (_, after) = stdout
+        .split_once("stamp=")
+        .unwrap_or_else(|| panic!("no stamp in {stdout}"));
+    after.split_whitespace().next().unwrap().to_owned()
+}
+
+#[test]
+fn test_run_build_key_baseline_checkout_stamps_the_base_commit() {
+    let (fixture, base) = build_stamp_repo();
+    let root = fixture.path();
+    // Both commits have the same compile tree, and no earlier run built the base commit.
+    fs::write(root.join(".dev/state.md"), "state\n").unwrap();
+    let head = precheck_commit(root, "documents only");
+    selection_prompt(
+        root,
+        &base,
+        &head,
+        &format!(
+            "  - **Baseline**: `cargo test -p fixture --lib {BUILD_STAMP_CASE} -- --exact`\n  - **Acceptance**: `cargo test -p fixture --lib {BUILD_STAMP_CASE} -- --exact`"
+        ),
+    );
+    let (code, record) = precheck_run(root, &shared_build_args());
+    assert_eq!(code, Some(0), "{:?}", selection_details(&record));
+    let baseline = record["selection"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|unit| unit["kind"] == "baseline")
+        .expect("a baseline unit");
+    let ran = units_non_list(&record)
+        .into_iter()
+        .find(|unit| unit["unit_id"] == baseline["id"])
+        .expect("the baseline unit ran");
+    assert_eq!(ran["status"], "passed", "{record}");
+    assert_ne!(ran["build_id"], record["build_id"], "{record}");
+    let scope = root.join(".dev/pipeline/alpha");
+    assert_eq!(build_stamp_printed(&scope, &ran["build_id"]), base);
+    assert_eq!(build_stamp_printed(&scope, &record["build_id"]), head);
+}
+
+#[test]
+fn test_run_build_key_head_option_stamps_the_head_commit() {
+    let (fixture, base) = build_stamp_repo();
+    let root = fixture.path();
+    fs::write(
+        root.join("src/a.rs"),
+        SELECTION_MODULE_A.replace("    1\n", "    2\n"),
+    )
+    .unwrap();
+    let head = precheck_commit(root, "source change");
+    fs::write(root.join(".dev/state.md"), "state\n").unwrap();
+    let workspace_head = precheck_commit(root, "one document more");
+    let scope = root.join(".dev/pipeline/test-runs");
+    // The workspace commit is built first, so a build shared across commits would serve the head.
+    let (code, earlier) = precheck_run(
+        root,
+        &[
+            "--mode",
+            "affected",
+            "--base",
+            &base,
+            "--head",
+            &workspace_head,
+        ],
+    );
+    assert_eq!(code, Some(0), "{:?}", selection_details(&earlier));
+    assert_eq!(
+        build_stamp_printed(&scope, &earlier["build_id"]),
+        workspace_head
+    );
+    let (code, record) = precheck_run(
+        root,
+        &["--mode", "affected", "--base", &base, "--head", &head],
+    );
+    assert_eq!(code, Some(0), "{:?}", selection_details(&record));
+    build_stamp_expect_units_on_the_recorded_build(&record);
+    assert_eq!(build_stamp_printed(&scope, &record["build_id"]), head);
 }
 
 fn build_recovery_broken_source() -> String {
@@ -4787,7 +5394,8 @@ fn build_inputs_root_file_change(root: &Path, file: &str) -> String {
     build_inputs_change(root, true)
 }
 
-/// Asserts that both modes build and then keep `file` unclassified.
+/// Asserts that both modes build. The affected mode keeps `file` unclassified. The task mode
+/// leaves a root Cargo file to the first finalize round, which selects in the affected mode.
 fn build_inputs_assert_root_file_stays_unclassified(file: &str) {
     for affected in [true, false] {
         let (fixture, base) = build_inputs_repo(false);
@@ -4798,29 +5406,29 @@ fn build_inputs_assert_root_file_stays_unclassified(file: &str) {
         } else {
             build_inputs_task_run(root, &base, &head)
         };
-        assert_ne!(code, Some(0), "affected={affected} {record}");
+        assert_eq!(code != Some(0), affected, "affected={affected} {record}");
         assert!(
             precheck_stage_names(&record).contains(&"build".to_owned()),
             "{record}"
         );
         let issues = precheck_issues(&record);
-        let unclassified: Vec<_> = issues
-            .iter()
-            .filter(|(kind, _)| kind == "unclassified-path")
-            .collect();
-        assert_eq!(
-            unclassified,
-            [&("unclassified-path".to_owned(), Some(file.to_owned()))],
-            "affected={affected} {record}"
-        );
         if affected {
-            assert_eq!(issues.len(), 1, "{record}");
+            assert_eq!(
+                issues,
+                [("unclassified-path".to_owned(), Some(file.to_owned()))],
+                "{record}"
+            );
             assert_eq!(
                 selection_commands(&record),
                 ["cargo test -p app --lib", "cargo test -p scripted --lib"]
             );
         } else {
+            assert!(issues.is_empty(), "{record}");
             assert_eq!(selection_commands(&record), [BUILD_INPUTS_COMMAND]);
+            let mut notes = ledger_notes(&record);
+            notes.retain(|(path, _)| path == file);
+            assert_eq!(notes.len(), 1, "{record}");
+            assert!(notes[0].1.starts_with("finalize:"), "{record}");
         }
     }
 }
@@ -5899,7 +6507,25 @@ fn test_run_ledger_task_run_notes_what_no_unit_covers_and_exits_zero() {
     );
     ledger_write(root, "core/src/a.rs", &ledger_source("alpha", 2, "a_case"));
     ledger_write(root, "docs/guide.md", "guide\n");
-    ledger_git(root, &config, &["add", "-A", "--", "core", "docs"]);
+    // The claims table of the plan registers the changed line of the document.
+    ledger_write(
+        root,
+        ".dev/plans/alpha.claims.md",
+        "| ID | Document | Claim | Code | Proof |\n|---|---|---|---|---|\n\
+         | C1 | docs/guide.md:1-1 | guide | core/src/a.rs | rationale: fixture |\n",
+    );
+    ledger_git(
+        root,
+        &config,
+        &[
+            "add",
+            "-A",
+            "--",
+            "core",
+            "docs",
+            ".dev/plans/alpha.claims.md",
+        ],
+    );
     ledger_git(
         root,
         &config,
@@ -8217,6 +8843,31 @@ fn @MAIN@() {
     if receipt.contains("-audit.receipt.md") {
         body = body.replace("Verdict: PASS", "<!-- AUDIT_REVIEW: CLEAR -->");
         body = body.replace("TESTER", "AUDITOR");
+        // An AUDIT receipt lists a PASS row for every file the task changed.
+        let prompt_text = input
+            .lines()
+            .find_map(|line| line.strip_prefix("Source prompt: "))
+            .and_then(|prompt| std::fs::read_to_string(prompt.trim()).ok())
+            .unwrap_or_default();
+        let commit = |label: &str| {
+            prompt_text
+                .lines()
+                .rev()
+                .find_map(|line| line.trim_end().strip_prefix(label))
+                .map(|value| value.trim().to_owned())
+                .filter(|value| value.len() >= 7 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        };
+        if let (Some(base), Some(last)) = (commit("Task Base Commit:"), commit("Task Final Commit:")) {
+            let listing = std::process::Command::new("git")
+                .args(["diff", "--name-only", "-z", "--no-renames", &base, &last])
+                .output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                .unwrap_or_default();
+            body.push_str("\n| File | Verdict | Note |\n| --- | --- | --- |\n");
+            for file in listing.split('\0').filter(|name| !name.is_empty()) {
+                body.push_str(&format!("| {file} | PASS | fixture |\n"));
+            }
+        }
     }
     std::fs::create_dir_all(std::path::Path::new(receipt).parent().unwrap()).unwrap();
     std::fs::write(receipt, body).unwrap();
@@ -9326,9 +9977,133 @@ fn evidence_only_final_commit_yields_to_a_named_head() {
     assert_eq!(equery_record(&output)["head"], head.as_str());
 }
 
+// The adopt chain holds the steps that each need the one before: prepare, TEST, AUDIT, seal and
+// the converge check of the sealed recovery.
 #[test]
 fn interrupted_implementation_adoption() {
     check_implementation_recovery("interrupted_implementation_adoption", false, &["adopt"]);
+}
+
+// Each `adopt:` scenario checks one branch apart from the others, so each test stays well under
+// the limit of one test unit. A branch whose step must leave the state usable also runs the later
+// steps that prove it.
+#[test]
+fn interrupted_implementation_adopt_candidate_receipt_verifies() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_candidate_receipt_verifies",
+        false,
+        &["adopt:candidate-receipt"],
+    );
+}
+
+#[test]
+fn interrupted_implementation_adopt_prepare_again_succeeds() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_prepare_again_succeeds",
+        false,
+        &["adopt:prepare-again"],
+    );
+}
+
+#[test]
+fn interrupted_implementation_adopt_converge_before_seal_is_refused() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_converge_before_seal_is_refused",
+        false,
+        &["adopt:converge-before-seal"],
+    );
+}
+
+#[test]
+fn interrupted_implementation_adopt_handback_before_seal_has_no_witness() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_handback_before_seal_has_no_witness",
+        false,
+        &["adopt:handback-before-seal"],
+    );
+}
+
+#[test]
+fn interrupted_implementation_adopt_test_reuse_and_seal_before_audit() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_test_reuse_and_seal_before_audit",
+        false,
+        &["adopt:test-reuse"],
+    );
+}
+
+#[test]
+fn interrupted_implementation_adopt_audit_reuse() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_audit_reuse",
+        false,
+        &["adopt:audit-reuse"],
+    );
+}
+
+#[test]
+fn interrupted_implementation_adopt_seal_again_keeps_the_receipt() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_seal_again_keeps_the_receipt",
+        false,
+        &["adopt:seal-again"],
+    );
+}
+
+#[test]
+fn interrupted_implementation_adopt_dirty_tree_refuses_test() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_dirty_tree_refuses_test",
+        false,
+        &["adopt:dirty-tree"],
+    );
+}
+
+#[test]
+fn interrupted_implementation_adopt_head_drift_refuses_test() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_head_drift_refuses_test",
+        false,
+        &["adopt:head-drift"],
+    );
+}
+
+#[test]
+fn interrupted_implementation_adopt_handback_after_seal() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_handback_after_seal",
+        false,
+        &["adopt:handback-after-seal"],
+    );
+}
+
+#[test]
+fn interrupted_implementation_adopt_contract_change_drops_the_recovery() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_contract_change_drops_the_recovery",
+        false,
+        &["adopt:contract-change"],
+    );
+}
+
+// These two scenarios hold rejection checks of the adopt fixture. They run apart from the adopt
+// chain, so each test stays well under the limit of one test unit.
+#[test]
+fn interrupted_implementation_adopt_preconditions() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_preconditions",
+        false,
+        &["adopt-preconditions"],
+    );
+}
+
+#[test]
+fn interrupted_implementation_adopt_rejections() {
+    check_implementation_recovery(
+        "interrupted_implementation_adopt_rejections",
+        false,
+        &["adopt-rejections"],
+    );
 }
 
 // The rejection scenarios run in groups, so each test stays well under the 300 s limit
@@ -9456,15 +10231,20 @@ fn check_implementation_recovery(case: &str, supersession: bool, scenarios: &[&s
     let old_executable_sha = hash(&historical_build);
 
     let run_scenario = |scenario: &str| {
-        let versioned = matches!(
-            scenario,
-            "adopt"
-                | "placement-failed"
-                | "wrong-selection"
-                | "wrong-acceptance"
-                | "wrong-criterion"
-                | "supersession"
-        );
+        let branch = scenario.strip_prefix("adopt:");
+        let adopted = scenario == "adopt" || branch.is_some();
+        let versioned = branch.is_some()
+            || matches!(
+                scenario,
+                "adopt"
+                    | "adopt-preconditions"
+                    | "adopt-rejections"
+                    | "placement-failed"
+                    | "wrong-selection"
+                    | "wrong-acceptance"
+                    | "wrong-criterion"
+                    | "supersession"
+            );
         let repo = TempDir::new().unwrap();
         let root = repo.path().canonicalize().unwrap();
         let executable = place_generation(&root, &built, &executable_sha);
@@ -9611,7 +10391,7 @@ fn check_implementation_recovery(case: &str, supersession: bool, scenarios: &[&s
         fs::write(root.join(prompt_path), &committed_prompt).unwrap();
         fs::write(root.join(".dev/state.md"), "Retained workflow state.\n").unwrap();
         git(&["add", prompt_path, ".dev/state.md"]);
-        let alternate_commits = if scenario == "adopt" {
+        let alternate_commits = if scenario == "adopt-preconditions" {
             git(&["switch", "-qc", "excluded"]);
             git(&["commit", "-qm", "workflow only"]);
             let workflow_only = git(&["rev-parse", "HEAD"]);
@@ -9889,7 +10669,17 @@ fn check_implementation_recovery(case: &str, supersession: bool, scenarios: &[&s
             fs::read_to_string(receipt).unwrap()
         };
         let recovery = evidence.join("implementation-recovery");
-        if scenario == "adopt" {
+        let assert_history_retained = || {
+            for (path, bytes) in &original_logs {
+                assert_eq!(&fs::read(path).unwrap(), bytes);
+            }
+            assert_eq!(
+                store.read(run, "old-transition").unwrap().content["detail"]["receipt_text"],
+                old_pin
+            );
+            assert_eq!(fs::read_to_string(&pin_path).unwrap(), new_pin);
+        };
+        if scenario == "adopt-preconditions" {
             fs::write(&pin_path, &old_pin).unwrap();
             let historical = evidence.join("historical-preflight.receipt.md");
             fs::write(&historical, &old_pin).unwrap();
@@ -9928,6 +10718,9 @@ fn check_implementation_recovery(case: &str, supersession: bool, scenarios: &[&s
             fs::write(root.join(prompt_path), &prompt).unwrap();
             authorize(&final_commit);
         }
+        if scenario == "adopt-preconditions" {
+            return;
+        }
         expect(converge(Some(prepare)), true);
         let candidate_receipt = fs::read_to_string(recovery.join("candidate.receipt.md")).unwrap();
         assert!(candidate_receipt.contains("outcome: verification-pending"));
@@ -9950,6 +10743,33 @@ fn check_implementation_recovery(case: &str, supersession: bool, scenarios: &[&s
         assert_eq!(sources["final_commit"], final_commit);
         assert_eq!(sources["delta"].as_array().unwrap().len(), 1);
         assert_eq!(sources["delta"][0]["path"], "docs/product.txt");
+        if scenario == "adopt-rejections" {
+            expect(
+                cli(
+                    &[
+                        "pipeline",
+                        prompt_path,
+                        "--task",
+                        &task,
+                        "--phase",
+                        "test",
+                        "--dispatch",
+                        "host-subagent",
+                    ],
+                    "",
+                    "",
+                ),
+                false,
+            );
+            assert!(!fixture_spec.exists());
+            let denied = expect(phase("audit", ""), false);
+            assert!(
+                denied.contains("missing versioned TEST receipt before AUDIT"),
+                "{denied}"
+            );
+            expect(converge(Some(seal)), false);
+            return;
+        }
         if scenario == "supersession" {
             let implement = |mode| {
                 let receipt = if mode == "receipt-only" {
@@ -9995,9 +10815,14 @@ fn check_implementation_recovery(case: &str, supersession: bool, scenarios: &[&s
                 ("test", "Verdict: PASS\nEvidence: Fixture verified."),
                 ("audit", "<!-- AUDIT_REVIEW: CLEAR -->"),
             ] {
+                let tables = if name == "audit" {
+                    common::audit_receipt_tables(&root, &root.join(prompt_path))
+                } else {
+                    String::new()
+                };
                 fs::write(
                     &fixture_receipt,
-                    format!("### [{task}] 2026-11-19\n{receipt}\n"),
+                    format!("### [{task}] 2026-11-19\n{receipt}\n{tables}"),
                 )
                 .unwrap();
                 let output = expect(phase(name, ""), true);
@@ -10090,35 +10915,42 @@ fn check_implementation_recovery(case: &str, supersession: bool, scenarios: &[&s
             assert!(denied.contains("AUDIT refused: TEST is NotRun"), "{denied}");
             assert!(!fixture_spec.exists());
         }
-        if scenario == "adopt" {
+        if branch == Some("candidate-receipt") {
             verify_receipt(&recovery.join("candidate.receipt.md"));
+            assert_history_retained();
+            return;
+        }
+        if branch == Some("prepare-again") {
+            let candidate_bytes = fs::read(recovery.join("candidate.json")).unwrap();
+            let candidate_text = fs::read(recovery.join("candidate.receipt.md")).unwrap();
             expect(converge(Some(prepare)), true);
-            assert!(!expect(converge(None), false).contains("recovered-in-conversation"));
-            assert!(handback(false).contains("no-writeback-without-witness"));
-            expect(
-                cli(
-                    &[
-                        "pipeline",
-                        prompt_path,
-                        "--task",
-                        &task,
-                        "--phase",
-                        "test",
-                        "--dispatch",
-                        "host-subagent",
-                    ],
-                    "",
-                    "",
-                ),
-                false,
+            assert_eq!(
+                fs::read(recovery.join("candidate.json")).unwrap(),
+                candidate_bytes
             );
-            assert!(!fixture_spec.exists());
-            let denied = expect(phase("audit", ""), false);
+            assert_eq!(
+                fs::read(recovery.join("candidate.receipt.md")).unwrap(),
+                candidate_text
+            );
+            assert_history_retained();
+            return;
+        }
+        // These two refusals continue to the seal below, which proves that they block nothing.
+        if branch == Some("converge-before-seal") {
+            expect(converge(None), false);
+            let refused =
+                fs::read_to_string(evidence.join(format!("{task}-converge-check.receipt.md")))
+                    .unwrap();
             assert!(
-                denied.contains("missing versioned TEST receipt before AUDIT"),
-                "{denied}"
+                refused.contains(&format!(
+                    "| phase-implement | fail | — | latest attempt '0000000003-000000000-000000-{task}-implement-codex.log' is 'no-writeback': phase exited cleanly but changed nothing in the assigned workdir |"
+                )),
+                "{refused}"
             );
-            expect(converge(Some(seal)), false);
+            assert!(!refused.contains("recovered-in-conversation"), "{refused}");
+        }
+        if branch == Some("handback-before-seal") {
+            assert!(handback(false).contains("no-writeback-without-witness"));
         }
 
         fs::write(
@@ -10173,10 +11005,18 @@ fn check_implementation_recovery(case: &str, supersession: bool, scenarios: &[&s
         {
             binding[index] = "0".repeat(binding[index].len());
         }
-        if scenario == "adopt" {
+        if branch == Some("test-reuse") {
             assert!(expect(phase("test", ""), true)
                 .contains("Reused implementation recovery test evidence"));
-            expect(converge(Some(seal)), false);
+            let refused = expect(converge(Some(seal)), false);
+            assert!(
+                refused.contains(
+                    "implementation recovery refused: implementation recovery requires normal TEST PASS and AUDIT adoption APPROVE"
+                ),
+                "{refused}"
+            );
+            assert!(!recovery.join("recovery.receipt.md").exists());
+            assert_history_retained();
         }
         let finding = if scenario == "missing" {
             String::new()
@@ -10190,11 +11030,15 @@ fn check_implementation_recovery(case: &str, supersession: bool, scenarios: &[&s
         };
         fs::write(
             &fixture_receipt,
-            format!("### [{task}] 2026-11-19\n<!-- AUDIT_REVIEW: CLEAR -->\n{finding}"),
+            format!(
+                "### [{task}] 2026-11-19\n<!-- AUDIT_REVIEW: CLEAR -->\n{finding}{}",
+                common::audit_receipt_tables(&root, &root.join(prompt_path))
+            ),
         )
         .unwrap();
-        let audited = expect(phase("audit", scenario), scenario == "adopt");
-        if scenario != "adopt" {
+        let audit_mode = if adopted { "adopt" } else { scenario };
+        let audited = expect(phase("audit", audit_mode), adopted);
+        if !adopted {
             let error = if scenario == "placement-failed" {
                 "recovery verification prompt changed before receipt placement"
             } else {
@@ -10223,7 +11067,7 @@ fn check_implementation_recovery(case: &str, supersession: bool, scenarios: &[&s
                     .filter(|record| record.phase == phase
                         && record.source_kind == "implementation-recovery-placement")
                     .count(),
-                usize::from(phase == "test" || scenario == "adopt")
+                usize::from(phase == "test" || adopted)
             );
             if let Some(placement) = frozen.records.iter().find(|record| {
                 record.phase == phase && record.source_kind == "implementation-recovery-placement"
@@ -10267,74 +11111,146 @@ fn check_implementation_recovery(case: &str, supersession: bool, scenarios: &[&s
                 );
             }
         }
-        if scenario == "adopt" {
+        // The checks above show that the reused TEST and the refused seal added no record.
+        if branch == Some("test-reuse") {
+            assert!(fs::read_to_string(root.join(prompt_path))
+                .unwrap()
+                .contains("Test Retry Count: 1\nReview Retry Count: 1"));
+            assert_history_retained();
+            return;
+        }
+        if branch == Some("audit-reuse") {
             assert!(expect(phase("audit", ""), true)
                 .contains("Reused implementation recovery audit evidence"));
-            expect(converge(Some(seal)), true);
-            let receipt = fs::read_to_string(recovery.join("recovery.receipt.md")).unwrap();
-            assert!(receipt.contains("mode: owner-adopted-current-content"));
-            verify_receipt(&recovery.join("recovery.receipt.md"));
-            assert_ne!(receipt, candidate_receipt);
-            expect(converge(Some(seal)), true);
-            assert_eq!(
-                fs::read_to_string(recovery.join("recovery.receipt.md")).unwrap(),
-                receipt
+        }
+        if !adopted {
+            expect(converge(Some(seal)), false);
+            assert!(!recovery.join("recovery.receipt.md").exists());
+            assert!(!fs::read_to_string(root.join(prompt_path))
+                .unwrap()
+                .contains("AUDIT_REVIEW: CLEAR"));
+            assert_history_retained();
+            return;
+        }
+        expect(converge(Some(seal)), true);
+        let receipt = fs::read_to_string(recovery.join("recovery.receipt.md")).unwrap();
+        assert!(receipt.contains("mode: owner-adopted-current-content"));
+        assert_ne!(receipt, candidate_receipt);
+        let active = fs::read_to_string(root.join(prompt_path)).unwrap();
+        assert!(active.contains("Test Retry Count: 1\nReview Retry Count: 1"));
+        let checked = active
+            .replace(&format!("Current Task: {task}"), "Current Task: —")
+            .replace(
+                &format!("- [ ] {task} — Retain fixture."),
+                &format!("- [x] {task} — Retain fixture. *({final_commit})*"),
             );
-            let active = fs::read_to_string(root.join(prompt_path)).unwrap();
-            assert!(active.contains("Test Retry Count: 1\nReview Retry Count: 1"));
-            fs::write(root.join("docs/product.txt"), "dirty\n").unwrap();
-            expect(phase("test", ""), false);
-            fs::write(root.join("docs/product.txt"), "retained\n").unwrap();
-            let checked = active
-                .replace(&format!("Current Task: {task}"), "Current Task: —")
-                .replace(
-                    &format!("- [ ] {task} — Retain fixture."),
-                    &format!("- [x] {task} — Retain fixture. *({final_commit})*"),
-                );
+        let later_change = || {
             fs::write(root.join("docs/product.txt"), "next task\n").unwrap();
             git(&["add", "docs/product.txt"]);
             git(&["commit", "-qm", "later change"]);
-            let drift = expect(phase("test", ""), false);
-            assert!(drift.contains("Task Final Commit"), "{drift}");
+        };
+        let check_off = || {
             fs::write(root.join(prompt_path), &checked).unwrap();
             fs::write(root.join(source_path), &checked).unwrap();
+        };
+        let converge_recovered = || {
+            check_off();
             expect(converge(None), true);
             assert!(
                 fs::read_to_string(evidence.join(format!("{task}-converge-check.receipt.md")))
                     .unwrap()
                     .contains("recovered-in-conversation")
             );
-            let retained = handback(false);
-            assert!(retained.contains("decision: continue"), "{retained}");
-            assert!(
-                !retained.contains("host_dispatch_evidence: fail"),
-                "{retained}"
-            );
-            let stopped = handback(true);
-            assert!(stopped.contains("decision: stop-at"), "{stopped}");
-            assert!(
-                !stopped.contains("host_dispatch_evidence: fail"),
-                "{stopped}"
-            );
-            let changed_contract =
-                checked.replace("Retain the committed file.", "Change the task contract.");
-            fs::write(root.join(prompt_path), &changed_contract).unwrap();
-            assert!(!expect(converge(None), false).contains("recovered-in-conversation"));
-        } else {
-            expect(converge(Some(seal)), false);
-            assert!(!recovery.join("recovery.receipt.md").exists());
-            assert!(!fs::read_to_string(root.join(prompt_path))
-                .unwrap()
-                .contains("AUDIT_REVIEW: CLEAR"));
+        };
+        match branch {
+            None => {
+                verify_receipt(&recovery.join("recovery.receipt.md"));
+                converge_recovered();
+            }
+            Some("converge-before-seal" | "handback-before-seal") => {}
+            Some("audit-reuse") => verify_receipt(&recovery.join("recovery.receipt.md")),
+            Some("seal-again") => {
+                expect(converge(Some(seal)), true);
+                assert_eq!(
+                    fs::read_to_string(recovery.join("recovery.receipt.md")).unwrap(),
+                    receipt
+                );
+                assert!(fs::read_to_string(root.join(prompt_path))
+                    .unwrap()
+                    .contains("Test Retry Count: 1\nReview Retry Count: 1"));
+                converge_recovered();
+            }
+            Some("dirty-tree") => {
+                fs::write(root.join("docs/product.txt"), "dirty\n").unwrap();
+                let refused = expect(phase("test", ""), false);
+                assert!(
+                    refused.contains("recovery requires clean product files: docs/product.txt"),
+                    "{refused}"
+                );
+                fs::write(root.join("docs/product.txt"), "retained\n").unwrap();
+                converge_recovered();
+            }
+            // A commit after the Task Final Commit refuses another TEST, and the sealed recovery
+            // still converges the checked task.
+            Some("head-drift") => {
+                later_change();
+                let drift = expect(phase("test", ""), false);
+                assert!(
+                    drift.contains("Task Final Commit drift touches recovered task files"),
+                    "{drift}"
+                );
+                converge_recovered();
+            }
+            Some("handback-after-seal") => {
+                later_change();
+                // The refused TEST must leave the handback decisions unchanged.
+                let drift = expect(phase("test", ""), false);
+                assert!(
+                    drift.contains("Task Final Commit drift touches recovered task files"),
+                    "{drift}"
+                );
+                check_off();
+                expect(converge(None), true);
+                let retained = handback(false);
+                assert!(retained.contains("decision: continue"), "{retained}");
+                assert!(
+                    !retained.contains("host_dispatch_evidence: fail"),
+                    "{retained}"
+                );
+                let stopped = handback(true);
+                assert!(stopped.contains("decision: stop-at"), "{stopped}");
+                assert!(
+                    !stopped.contains("host_dispatch_evidence: fail"),
+                    "{stopped}"
+                );
+            }
+            Some("contract-change") => {
+                later_change();
+                converge_recovered();
+                let changed_contract =
+                    checked.replace("Retain the committed file.", "Change the task contract.");
+                fs::write(root.join(prompt_path), &changed_contract).unwrap();
+                expect(converge(None), false);
+                let refused =
+                    fs::read_to_string(evidence.join(format!("{task}-converge-check.receipt.md")))
+                        .unwrap();
+                assert!(
+                    refused.contains(
+                        "| phase-implement | fail | — | implementation recovery source evidence changed |"
+                    ),
+                    "{refused}"
+                );
+                assert!(
+                    refused.contains(
+                        "TEST is NotRun: the task-level evidence query did not pass: contract-changed |"
+                    ),
+                    "{refused}"
+                );
+                assert!(!refused.contains("recovered-in-conversation"), "{refused}");
+            }
+            Some(other) => panic!("unknown adopt branch {other}"),
         }
-        for (path, bytes) in original_logs {
-            assert_eq!(fs::read(path).unwrap(), bytes);
-        }
-        assert_eq!(
-            store.read(run, "old-transition").unwrap().content["detail"]["receipt_text"],
-            old_pin
-        );
-        assert_eq!(fs::read_to_string(&pin_path).unwrap(), new_pin);
+        assert_history_retained();
     };
     if supersession {
         run_scenario("supersession");

@@ -258,7 +258,7 @@ ID を持つ合格した単位は、git common directory の下にある共有�
 
 prompt を指定した実行は、プランのパイプラインディレクトリの下にある二つのビルドスロット `cargo-target-base` と `cargo-target-head` を使う。長すぎるスロットパスは、システムの一時ディレクトリの下に移る。同じプランの後続の実行は、同じビルドキーでスロットが保持するビルドを再利用できる。ローカル executor の routed パイプライン TESTER は、`CARGO_TARGET_DIR` を `test-slot.current.json` が示すスロットに向け、そのファイルがない場合はスロット 0 に向ける。リモートのパイプライン TEST dispatch は、リモート作業ディレクトリ配下のスロット 0 を指す `CARGO_TARGET_DIR` プレフィックスを受け取る。
 
-容量予算は、`regression-capacity-<digest>.lock` という名前のロックファイルである。prompt を指定した実行では、このファイルはプランのパイプラインディレクトリにある。実行は、スロット番号の順にスロットロックを取得し、その後に予算を取得する。
+容量予算は、`regression-capacity-<digest>.lock` という名前のロックファイルである。prompt を指定した実行では、このファイルはプランのパイプラインディレクトリにある。実行は、スロット番号の順にスロットロックを取得し、その後に予算を取得する。予算の CPU スロット数は、マシン設定の `testRun.unitCapacity` である。このフィールドがない場合、論理 CPU 数 `n` に対して `max(min(n, 3), n / 3)` となり、CPU 数を取得できないときは 1 となる。メモリーの大きさは `testRun.memoryMib` であり、このフィールドがない場合は CPU スロットごとに 512 MiB となる。
 
 finalize と quickfix をエンジンへ移す作業は、プラン `feat-finalize-test-rounds` に属する。そのプランが反映されるまで、この二つのフローは現在のテスト実行方式を維持する。
 

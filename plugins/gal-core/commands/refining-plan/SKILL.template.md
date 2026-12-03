@@ -178,6 +178,7 @@ This is ATDD / Specification-by-Example / BDD ("define acceptance first, code la
 Each `T-NN` task must be a self-contained execution unit that includes:
 
 - exact target file path(s)
+- a `**Risk**` field on every new task, placed after `**Verification Impact**`. Decide the value from the task content: `none`, or a comma list of `security`, `data-migration`, `concurrency`, and `public-api`. `gal refining-check` fails the `task-risk` row when an unchecked task lacks the field or holds any other value
 - the concrete change to make in those files
 - an in-place acceptance check that can be run locally against that task
 - the focused probe and evidence shape that prove the task really passed

@@ -117,6 +117,7 @@ The `Criteria` column carries single-line JSON declarations produced during refi
 
 - [ ] T-NN — [Task description]
   - **Verification Impact**: `{"contract_docs":false,"code_logic":true,"cli_surface":false,"cross_boundary":false}`
+  - **Risk**: [none, or a comma list of security, data-migration, concurrency, public-api]
   - **Files**:
     - `[path/to/file]`
   - **Change**:
@@ -126,7 +127,7 @@ The `Criteria` column carries single-line JSON declarations produced during refi
     - **Kept**: [Behavior or structure preserved]
   - **Acceptance Contract**: {"version":1,"mode":"final-only"}
   - **Baseline**: [Existing bounded command only when baseline evidence is required]
-  - **Acceptance**: [Observable pass/fail condition and bounded command]
+  - **Acceptance**: [Observable pass/fail condition and bounded command. A documentation task references the judgment review protocol in workflows/coding.md and defines no steward comparison clause of its own]
 
 <!-- Each task's Change and Acceptance answer applicable questions in conventions/task-quality.md. Use Change for requirement or dependency pointers and follow its two-way traceability and OA/PC rules. -->
 

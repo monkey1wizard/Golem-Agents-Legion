@@ -19,6 +19,7 @@ Apply the shared [`adversarial-review`](../skills/adversarial-review/SKILL.md) m
 - flag **brand/name residue** (class #3 from `golem-architect`'s Degradation & Residue dimension): old product/feature/entity names embedded in doc prose, error messages, or doc-facing strings after a rename or refactor. This is a doc-structure finding, not a code audit.
 - keep `docs/` and `.dev/plans/` structurally healthy: naming compliance, no orphan or duplicate plan documents, well-formed source-plan documents
 - keep figures and flowcharts in sync with the contracts they illustrate (figure/text sync)
+- register each new or changed documentation claim in the claims table at doc-sync. Do not compare claims with code. That comparison follows the [judgment review protocol](../workflows/coding.md#check-classification-and-judgment-review-protocol)
 
 **Charter boundary — what is NOT yours:**
 - `.dev/state.md` / `.dev/plans` execution-state convergence (the three-surface task-state agreement) belongs to **ORCHESTRATOR**, not steward.

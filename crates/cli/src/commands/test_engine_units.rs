@@ -13,9 +13,9 @@ use super::test_engine::{
     StageRecord, UnitResult,
 };
 use super::test_engine_build::{
-    ebuild_acquire_slots, ebuild_compile_tree, ebuild_key_digest, ebuild_key_env,
-    ebuild_run_process, ebuild_schedule_jobs, ebuild_slot_dirs, AcquireFailure, BuildFailure,
-    BuildKeyParts, JobSpec, ProcessResult, TreeSource,
+    ebuild_acquire_slots, ebuild_compile_tree, ebuild_key_env, ebuild_run_process,
+    ebuild_schedule_jobs, ebuild_slot_dirs, ebuild_version_key, ebuild_workspace_is_dirty,
+    AcquireFailure, BuildFailure, JobSpec, ProcessResult, TreeSource, VersionKeyInput,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -780,6 +780,7 @@ fn unitrun_prepare(
     if !wanted.is_empty() {
         let working_copy = request.working_copy;
         let process_env = ebuild_key_env(std::env::vars());
+        let workspace_dirty = ebuild_workspace_is_dirty(root);
         let mut versions: Vec<VersionInput> = Vec::new();
         let mut labels: Vec<String> = Vec::new();
         for unit in wanted {
@@ -803,12 +804,16 @@ fn unitrun_prepare(
                     return prepared;
                 }
             };
-            let key = ebuild_key_digest(&BuildKeyParts {
+            let key = ebuild_version_key(VersionKeyInput {
+                label: &label,
+                commit: &commit,
+                workspace_head: &root_head,
+                workspace_dirty,
                 tree,
-                target_triple: request.target_triple.to_owned(),
-                toolchain: request.toolchain.to_owned(),
-                profile: "test".to_owned(),
-                env: process_env.clone(),
+                target_triple: request.target_triple,
+                toolchain: request.toolchain,
+                profile: "test",
+                env: &process_env,
             });
             let source_dir = if label == "working-copy" || (commit == root_head && !working_copy) {
                 root.to_path_buf()

@@ -1,11 +1,11 @@
 ---
 name: gal-pipeline
-description: "GAL pipeline ($gal-pipeline / /gal pipeline / 跑 pipeline / 實作 / implement / run the pipeline). Entry Latch: run gal pipeline-preflight receipt BEFORE any implementation edit. Iterates T-NN tasks: task check -> implement -> commit -> test -> audit -> converge."
+description: "GAL pipeline ($gal-pipeline / /gal pipeline / 跑 pipeline / 實作 / implement / run the pipeline). Entry Latch: run gal pipeline-preflight receipt BEFORE any implementation edit. Iterates T-NN tasks: task check -> implement -> commit -> test -> audit when required -> converge."
 ---
 
 # /gal-pipeline
 
-Run the blocking `T-NN` tasks in order: task check, implementation, commit, test, audit, and convergence. After all tasks pass, the ORCHESTRATOR runs the in-process goal-backward verification. A fresh, verified `goal-verified` receipt then enters `/gal finalize` as the last node, after the Owner Acceptance check. Use the active execution prompt, not provider-local memory.
+Run the blocking `T-NN` tasks in order: task check, implementation, commit, test, audit when the [AUDIT decision](../../workflows/coding.md#audit-decision) requires it, and convergence. Judgment checks follow the [judgment review protocol](../../workflows/coding.md#check-classification-and-judgment-review-protocol). After all tasks pass, the ORCHESTRATOR runs the in-process goal-backward verification. A fresh, verified `goal-verified` receipt then enters `/gal finalize` as the last node, after the Owner Acceptance check. Use the active execution prompt, not provider-local memory.
 
 Follow the [bounded acceptance contract](../../workflows/coding.md#bounded-acceptance-contract). Plan TP first, implement first, then verify. Use final-only by default. Reuse valid results and add tests or rerun only for concrete coverage gaps. Differential retains the existing red-proof rules. Unversioned prompts retain their prior semantics until explicit migration.
 
@@ -42,7 +42,7 @@ The authoritative tuple is exactly `(decision, reason, voluntary_response_author
 
 ```text
 decision: continue | goal-verified | human-required | retry-ceiling | stop-at | design-defect | format-repair | gal-defect
-reason: none | security-protected-path | goal-gaps-blocked | head-drift | boundary-scope-decision | convergence-human-repair | same-premise-gate-repair | format-repair-exhausted | executor-failure
+reason: none | security-protected-path | goal-gaps-blocked | head-drift | boundary-scope-decision | convergence-human-repair | prompt-size-exceeded | same-premise-gate-repair | format-repair-exhausted | executor-failure
 voluntary_response_authorized: true | false
 continue_action: executable only under decision: continue; literal none for terminal decisions
 ```
@@ -72,6 +72,19 @@ The pipeline usage operation that preflight opens ends at most once, and GAL end
 - A refusal before the opening point opens nothing. A refusal after that point keeps the new operation open and keeps archive blocked, unless the driver ends it because the coordinator shows `Complete` or changed to a terminal `Blocked` reason. Examples are a preflight binding refusal during entry, a host resume refused while it closes or attaches the attempt, a failed coordinator write, and a preflight that fails after it opened the operation, including its unresolved host attempt refusal.
 - If opening fails at a guarded entry, a checkpoint receipt, an operation recovery, or a host resume, that run refuses. If opening fails inside preflight, preflight reports the failure and continues. A run also continues without a new operation when usage capture is unavailable, when its run association is unknown or absent, or when the run never had a pipeline operation.
 - If an end cannot be persisted, GAL reports the error and archive keeps refusing the open writer. A host-mode `gal-defect` stop can leave an open host attempt. Archive waits for it only while `coordinator.json` keeps `active_attempt` or `active_attempt_id`, or while a prompt writer lease for the plan exists. An unterminated implement, test, or audit attempt with neither can be archived when its recorded files are present.
+
+### Pipeline Termination Archive
+
+A run truly ends at `goal-verified`, at `design-defect`, or when the owner abandons a resumable stop. `human-required`, `retry-ceiling`, `stop-at`, `gal-defect`, and `format-repair` are resumable: keep the run records and archive nothing.
+
+- The handback check that produces `goal-verified` or `design-defect` writes its receipt, saves the terminal record, publishes one ZIP in the primary checkout at `.dev/reports/evidences/<UTC end time>__<plan>__<run-or-entry-ID>.zip`, removes this run's records under `.dev/pipeline/`, and prints `evidence_zip`. A guarded driver at either end saves the terminal record only when the handback receipt of the same decision is already written. Otherwise it prints `terminal_record: deferred to pipeline-handback-check` with the run ID, and the handback check saves it. The handback check is still required.
+- After that first call, run the same handback check again and read the decision from this second call. For `goal-verified` it writes the archived receipt to the receipt path again, and `doctor --verify-receipt` verifies it against the ZIP. For `design-defect` it only prints the archived receipt, which authorizes nothing: read the fields from that output.
+- Cleanup removes only unchanged files that the verified ZIP lists. It keeps plans, prompts, outputs outside `.dev/pipeline/`, lock nodes, and paths that a newer run may have reused, and reports each as `cleanup_incomplete`. Report those lines.
+- An archive failure keeps the decision and exit code. It prints the run ID and a retry command. Report both, and run the retry command when its cause is repaired. A retry reuses the ZIP name and end time and never resumes the run.
+- Retry after an interruption with `gal finalize-check <prompt> --archive --boundary pipeline-terminal --run <run-id>`. It accepts only a run that has a terminal record.
+- Only the owner abandons a resumable stop. After that decision, run `gal finalize-check <prompt> --archive --boundary pipeline-terminal --run <run-id> --abandon`.
+- When preflight still refuses after the bounded repair rounds are spent, or a precondition refusal ends the work, archive that chain with `gal finalize-check <prompt> --archive --boundary pipeline-terminal --entry-operation <root-op-id>`. Do not archive while a repair round remains.
+- An older `gal` treats the unknown `pipeline-terminal` closure as closing the whole worktree (fail-closed).
 
 Runtime cutoff is recovery-only: write or refresh `Interrupted Phase`, leave a rerunnable resume marker, and never authorize final output or schedule a wake-up. The binary owns dispatch markers, attempt logs, terminal states, and other internals; see `docs/workflows.md` and `docs/architecture.md`.
 
@@ -108,7 +121,7 @@ Dispatch evidence uses `v1` for the existing invocation and marker format. Keep 
 
 The coordinator's `next_action` is typed by `kind` and `binding`. Actions are `start_task` and `resume_task` with `task_id` and `phase`; `await_orchestrator` with `checkpoint_id`; `recover_attempt` with `attempt_id`; `retry_task` with `task_id`, `phase`, and `attempt`; `complete`; or `blocked` with `reason`. Execute only the single action returned by the current gate. A handback result binds `typed_action` to `coordinator_revision` and `coordinator_commit`; stale or mismatched bindings do not authorize continuation.
 
-The guarded driver stops at semantic checkpoints for ORCHESTRATOR judgment. A task-quality checkpoint must receive a valid, current receipt before work begins. Boundary and convergence checks must pass before verified progress is projected. After the final task converges, the `goal_backward` checkpoint waits for the ORCHESTRATOR's in-process verification. These gates do not delegate verification or transfer loop ownership: the host remains responsible for each next action and each phase dispatch.
+The guarded driver stops at the checkpoints that wait for an ORCHESTRATOR decision. A task-quality checkpoint must receive a valid, current receipt before work begins. Boundary and convergence checks must pass before verified progress is projected. After the final task converges, the `goal_backward` checkpoint waits for the ORCHESTRATOR's in-process verification. These gates do not delegate verification or transfer loop ownership: the host remains responsible for each next action and each phase dispatch.
 
 ## Runtime Preflight
 
@@ -159,7 +172,7 @@ Headless permission-bypass flags grant the secondary CLI full filesystem and ter
 
 ### Interrupted implementation adoption
 
-Use [Interrupted Implementation Adoption](../../workflows/coding.md#interrupted-implementation-adoption) when the current standalone routed IMPLEMENT has an adjacent timeout and no-writeback retry. Record the owner's authorization for the retained content and exact committed task delta before preparing a candidate. Verify the candidate receipt, then run normal routed TEST and AUDIT. Seal only after the AUDITOR approves the bound delta and both receipts have been placed successfully.
+Use [Interrupted Implementation Adoption](../../workflows/coding.md#interrupted-implementation-adoption) when the current standalone routed IMPLEMENT has an adjacent timeout and no-writeback retry. Record the owner's authorization for the retained content and exact committed task delta before preparing a candidate. Verify the candidate receipt, then run normal routed TEST, and AUDIT when the [AUDIT decision](../../workflows/coding.md#audit-decision) requires it. Seal only after every owed receipt has been placed successfully and, when AUDIT is required, the AUDITOR approves the bound delta.
 
 Continue with the normal convergence and handback checks. Reuse valid TEST and AUDIT evidence. Keep the original attempt logs, receipt, and retry counts. Keep the original branch and worktree through the remaining recovery work.
 
@@ -248,7 +261,7 @@ Before regression, dispatch, or retry, the TEST entry selects verification using
 
 For an eligible unversioned task, the entry emits `DOCUMENTATION_ACTION` and retains `documentation-action.json` under the plan's pipeline directory. The orchestrator runs every selected command for every covered check at the bound commit. Write `orchestrator-receipt.json` with the emitted checkpoint's `checkpoint_id`, `revision`, `prompt_sha256`, `execution_binding_sha256`, and `commit`, plus a unique `receipt_id` and `accepted: true`. Add a `documentation` object containing the emitted `selection` unchanged and a `checks` array. Each check contains `check_id`, the exact argument array in `command`, integer `exit_code`, captured `output`, and its `output_sha256`. Include every selected command for every check exactly once. Preserve failed results as well as successful results.
 
-In guarded mode, submit the receipt through `--submit-checkpoint-receipt`. In legacy interactive mode, repeat the direct TEST entry to validate it. A passed checkpoint advances to normal AUDIT without suite regression or TESTER dispatch. Missing, failed, stale, foreign, or replayed evidence cannot advance. Failed checks retain immutable evidence and remain at documentation verification. Run the checks again and submit a fresh receipt after repairing a failure. Converge, handback, terminal reverify, and goal verification revalidate the consumed evidence and its task commit. Do not create a TESTER receipt for this route. Report capture with `source_kind: orchestrator-check` remains evidence registration and grants no workflow authority.
+In guarded mode, submit the receipt through `--submit-checkpoint-receipt`. In legacy interactive mode, repeat the direct TEST entry to validate it. The checkpoint also runs the [claims check](../../workflows/coding.md#claims-table-and-claims-check). A passed checkpoint advances without suite regression or TESTER dispatch, to AUDIT when the [AUDIT decision](../../workflows/coding.md#audit-decision) requires it and otherwise to `### 2g`. Missing, failed, stale, foreign, or replayed evidence cannot advance. Failed checks retain immutable evidence and remain at documentation verification. Run the checks again and submit a fresh receipt after repairing a failure. Converge, handback, terminal reverify, and goal verification revalidate the consumed evidence and its task commit. Do not create a TESTER receipt for this route. Report capture with `source_kind: orchestrator-check` remains evidence registration and grants no workflow authority.
 
 For versioned tasks, ORCHESTRATOR selects declared bounded acceptance units through the plan-bound `gal pipeline` TEST entry, including trusted non-Cargo commands. All acceptance runs through gal test-run, with one compile per commit per platform, 300 seconds per unit, and one complete problem list. Unversioned tasks retain the legacy regression or documentation route. The entry records or reuses task, commit, command, duration, exit code, and output before TESTER dispatch. Preserve an unfinished record and investigate before continuing. Reconcile regression evidence with the TESTER subsection in `## Test Results`.
 
@@ -262,13 +275,15 @@ Before dispatch, the TEST entry accepts `Task Final Commit` drift only when the 
 
 ### 2f — Audit (AUDITOR model — independent audit)
 
+Run this phase only when the [AUDIT decision](../../workflows/coding.md#audit-decision) requires it for the task. Otherwise go to `### 2g`. The convergence and handback receipts record the decision and its reason. The AUDITOR follows the [judgment review protocol](../../workflows/coding.md#check-classification-and-judgment-review-protocol).
+
 Apply the source-plan comparison before forming any retry instruction for an AUDIT redispatch or implement fix.
 
 Apply the evidence identity rule to `Task Final Commit`. If input coverage of every unit in the range is established and evidence identity is unchanged, AUDIT accepts the original result, updates `Task Final Commit`, and records one Deviation. Otherwise, AUDIT fails and lists each unit and its reason. Require unchanged HEAD around dispatch, and a task-scoped receipt subsection placed under `## Review Results`. For `legacy_interactive`, read the AUDITOR receipt's `Verdict` field and `AUDIT_REVIEW` marker. When a `legacy_interactive` routed AUDIT attempt ends `workdir-changed`, apply the routed workdir-change trigger of the boundary repair round in `### 2d`. For other modes, write `Human Handback — boundary-scope-decision`. An AUDIT dispatch that ends in an executor failure follows the same-role redispatch rule, not the ordinary `implement` rule. Reconcile the verdict and evidence. APPROVE with no BLOCKING advances. A blocking result retries implement fix mode below the ceiling. Security or Protected Path findings, high or critical findings, and retry ceiling stop immediately.
 
 ### 2g — Mark Task Complete And Converge State
 
-Update the source plan, execution prompt, and `.dev/state.md` only after implement, test, and audit pass. Mark `T-NN` checked, record the final commit, clear the cursor, re-read all three surfaces, and require `gal boundary-check <prompt> --task T-NN --boundary-kind state-recording` followed by `gal pipeline-converge-check <prompt> --task T-NN`. Both binary gates must pass. Then run `pipeline-handback-check` and execute its one literal action.
+Update the source plan, execution prompt, and `.dev/state.md` only after implement and test pass, and after audit passes when the task requires it. Mark `T-NN` checked, record the final commit, clear the cursor, re-read all three surfaces, and require `gal boundary-check <prompt> --task T-NN --boundary-kind state-recording` followed by `gal pipeline-converge-check <prompt> --task T-NN`. Both binary gates must pass. Then run `pipeline-handback-check` and execute its one literal action.
 
 ### Usage Capture
 
@@ -276,7 +291,7 @@ The pipeline captures usage automatically after each attempt terminal path, incl
 
 ## Step 3 — Orchestrator Goal-Backward Verification
 
-After all tasks converge, consume `run-goal-backward-verification` in-process. Run terminal reverify, hash its receipt into the goal record, verify Truths, Files/Components, and Wiring. Goal verification reuses the TESTER evidence for the same HEAD, runs no tests or builds, and reports a gap when that evidence is missing. Write a bound `VERIFIED` goal record. The record requires continuous non-empty `must_have_1` through `must_have_N` fields. `Workflow` is advisory prompt metadata. The checker validates freshness and state consistency only. It never performs semantic verification.
+After all tasks converge, consume `run-goal-backward-verification` in-process. Run terminal reverify, hash its receipt into the goal record, verify Truths, Files/Components, and Wiring. Goal verification reuses the TESTER evidence for the same HEAD, runs no tests or builds, and reports a gap when that evidence is missing. Stay inside the [ORCHESTRATOR scope](../../workflows/coding.md#orchestrator-scope). Write a bound `VERIFIED` goal record. The record requires continuous non-empty `must_have_1` through `must_have_N` fields. `Workflow` is advisory prompt metadata. The checker validates freshness and state consistency only. It never performs semantic verification.
 
 For `GAPS_FOUND`, write exactly one `Human Handback — goal-gaps-blocked` block before hashing the prompt or writing the goal record. For `BLOCKED`, write the typed handback. Fill `What to check`, `Expected result`, and `Pass/fail rule` in every handback block. Run the checker and follow its receipt.
 
@@ -288,7 +303,7 @@ On `goal-verified`, enter finalize as the last node. Enter only when the receipt
 
 1. Follow `plugins/gal-core/commands/gal-finalize/SKILL.template.md` Step 1, beginning with its Owner Acceptance check. Pipeline startup is never acceptance evidence.
 2. When Owner Acceptance rows are outstanding, show them verbatim, write `Interrupted Phase — finalize / ACCEPTANCE`, and stop. Return the exact rows, what to check, the expected result, the pass/fail rule, and the `/gal finalize` resume command.
-3. When no row is outstanding, run the finalize procedure through Sequence 6 under the finalize skill's gates, review stops, conflict rules, custody rules, hygiene gates, and no-push rule. Only Sequence 1 runs in an independent executor, through `gal pipeline <execution-prompt> --phase finalize-review`. The orchestrator keeps doc-sync, Git operations, and lifecycle authority.
+3. When no row is outstanding, run the finalize procedure, whose review covers the whole branch also for tasks without AUDIT, through Sequence 6 under the finalize skill's gates, review stops, conflict rules, custody rules, hygiene gates, and no-push rule. Only Sequence 1 runs in an independent executor, through `gal pipeline <execution-prompt> --phase finalize-review`. The orchestrator keeps doc-sync, Git operations, and lifecycle authority.
 4. Report `LANDED` only with the finalize report's evidence. Otherwise report the exact stop and the `/gal finalize` resume action.
 
 Other terminal decisions are unchanged: `human-required`, `retry-ceiling`, and `stop-at` return their handback without entering finalize. `design-defect`, `format-repair`, and `gal-defect` complete the eight handback decisions. On `format-repair:<phase>`, the orchestrator may use only the existing `gal format-repair` budget. On `format-repair-exhausted:<phase>` or `executor-failure:<phase>`, stop and report `gal-defect`. When the guarded coordinator carries a persisted design stop, preserve its bound `typed_action`, revision, and commit. The legacy receipt uses `reason: same-premise-gate-repair`. Both profiles stop dispatch and return to source planning. The design stop never authorizes finalize. Existing security, Protected Path, boundary-scope, high or critical audit, retry-ceiling, stop-at, and goal-verified precedence remains in force. Goal-backward verification remains an ORCHESTRATOR-owned in-process action.
@@ -318,6 +333,7 @@ Autonomy waives no human-required stop. Runtime cutoff and ordinary progress are
 | 2d task boundary check reads `fail` | Run the boundary repair round once — follow its outcomes |
 | 2d task boundary check reads `not-run`, or the committed-range or 2g boundary check reads `fail` or `not-run` | STOP immediately — follow the phase protocol |
 | An ordinary `implement` dispatch ends without `completed` and leaves working-tree changes | STOP the phase — keep the output in place and re-dispatch once. If it again ends without `completed`, hand back via `Human Handback — convergence-human-repair` |
+| `gal pipeline-converge-check` reports `prompt-size-exceeded`: the execution prompt is over the runtime limit of 1048576 bytes | STOP — human required. Hand back via `Human Handback — prompt-size-exceeded` with producer `PIPELINE` and phase `CONVERGE`. The owner shrinks the prompt. A guarded `--resume --phase converge` reaches this stop when `prompt-size` is the only failed preflight row |
 | A fix, TEST, or AUDIT dispatch ends in an executor failure | The driver dispatches the same role again at most twice, then stops as `executor-failure:<phase>`. A `workdir-changed` result keeps its current route |
 | `stop-at T-NN` reached and re-proven by the checker | STOP — return the receipt-backed decision |
 | Runtime step or turn limit interrupts a phase | RECOVER — write/refresh `Interrupted Phase — T-NN / PHASE` |

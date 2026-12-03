@@ -6,7 +6,11 @@ Plan the TP before implementation, implement the behavior, then verify the TP. N
 
 Select `Baseline` and `Acceptance` separately. Reuse valid immutable results across TEST, TESTER, AUDIT and later gates. A new task or consumer does not itself invalidate a baseline. Run only uncovered or invalidated obligations. A new independent probe, base checkout, red-proof or complete suite is not required for final-only. Independent review still evaluates behavior and evidence.
 
-TESTER runs only the scope that `gal test-run --mode task` selects for the current task. No other scope grants a command, and a whole-crate acceptance command is not a valid selection. An unresolved caller scope is recorded as a scope-gap, and it never widens the selection. Unknown ownership, syntax, harness, capacity or cleanup is a scope-gap, and it never widens the selection. Each schedulable unit stays within 300 seconds, excluding the shared compile. Compile the shared Cargo inputs once per commit per platform. Report one complete problem list per run, not one failure at a time.
+TESTER runs only the scope that `gal test-run --mode task` selects for the current task. No other scope grants a command, and a whole-crate acceptance command is not a valid selection. The only selection widening exception is the cited test of a claims table row, defined in the [judgment review protocol](#check-classification-and-judgment-review-protocol). An unresolved caller scope is recorded as a scope-gap, and it never widens the selection. Unknown ownership, syntax, harness, capacity or cleanup is a scope-gap, and it never widens the selection. Each schedulable unit stays within 300 seconds, excluding the shared compile. Compile the shared Cargo inputs once per commit per platform. Report one complete problem list per run, not one failure at a time.
+
+A manual TP must not start its own complete or affected-suite run. When a TP needs whole-suite evidence, it uses the first finalize round of the plan, which selects the complete or affected suite once. Later rounds rerun only the previous failures and the tests the fix affects.
+
+Finalize-stage tests run only through `gal finalize-check`. An affected or failures result from a direct `gal test-run` call is not a finalize round and is not finalize test evidence.
 
 Build shared Cargo inputs once, list the selected artifacts, and run exact cases with `--test-threads=1`. Each schedulable unit includes setup, child processes and cleanup within 300 seconds. Reserve cleanup time. Use bounded parallel execution only when resource independence is declared and verified. Unknown ownership, syntax, harness, capacity or cleanup is a named scope-gap. Zero completed cases and exit 0 alone do not prove acceptance.
 
@@ -17,6 +21,84 @@ The initial bounded runtime supports final-only execution. Versioned differentia
 Only the current task's `Acceptance` field authorizes Cargo commands. `Change`, `Criteria`, the Verification Map, and other tasks grant none. Acceptance must name a target selector and an exact filter. The runtime reads every complete command in document order and validates the whole group against the finite `cargo test` grammar in [docs/workflows.md](../../../docs/workflows.md#task-grounding-parsing-and-recovery) before it starts any command. It keeps the complete argv in source order and drops only an exact repeat. An unknown flag, a missing value, a mixed or missing scope, quoting, shell syntax, or `--no-run` rejects the group, and nothing launches. A legacy regression runs each declared argv in order and has no unit deadline. TESTER dispatches only after every required regression succeeds. A versioned task runs bounded units under the 300-second rule above. The two contracts stay distinct, and neither one widens the other.
 
 For versioned TEST, the runtime binds the immutable selection to the attempt spec. The tester copies its `Bounded Selection` field into the receipt unchanged. TEST close validates that binding and the original operation records without running tests again. AUDIT resolves the same immutable selection from the placed receipt. Missing, altered, incomplete, or mismatched results fail validation.
+
+## Check Classification and Judgment Review Protocol
+
+This section is the only definition of the judgment review protocol. Other contracts and plan Acceptance reference it and define no comparison clauses of their own.
+
+### Two Kinds of Check
+
+- A **mechanical check** has a fixed result and runs as a test engine unit. Cargo tests, the writing lint, and the claims check are mechanical checks.
+- A **judgment check** is decided by a review agent, and its result is not fixed. Doc-to-code semantic comparison, AUDIT, prose-audit, and finalize review are judgment checks. Every judgment check follows this section.
+- An author's review of their own messages and drafts is a writing duty. It is not a pipeline check, and this section does not cover it.
+
+### Claims Table and Claims Check
+
+When a task diff changes `README.md` or English `docs/`, the implementer creates or updates the claims table `.dev/plans/<slug>.claims.md` and lists it in the task Files. English `docs/` never includes `docs/i18n/`. Finalize deletes the table with the plan files.
+
+The table holds one row for each new or changed claim, with the columns `ID`, `Document`, `Claim`, `Code`, and `Proof`. `Document` is a path with a line range. A rewritten or weakened claim keeps its ID. A claim about commands, flags, output, paths, or other executable behavior cites a named test as `test: <package> <full test path>`. A TP ID is never proof. Design rationale, architecture explanation, and term definitions use `rationale: <one-sentence reason>`. A rationale row has no proof check, and it is still compared by a judgment check.
+
+The claims check is mechanical and lists every failure at once:
+
+- **Location**: the Claim text of each row appears in its Document line range. When lines move, update the range.
+- **Coverage**: each new or changed line of `README.md` and of a Markdown file under English `docs/` falls in the range of a row. Blank lines, headings, table separator lines, and code fence marker lines need no row.
+- **Proof**: each test row cites an existing test that passed in this run or has a result that is still valid under the reuse rules of the [bounded acceptance contract](#bounded-acceptance-contract). Each rationale row has a reason.
+
+A test engine run of a plan checks the claims table. TEST covers the task diff, and finalize covers the branch diff. When a cited test has no reusable result, the engine adds that case to the selection. This is the only exception to the rule that a selection is never widened. An added case keeps the 300-second unit limit. The run record marks each row as run now or reused.
+
+The documentation checkpoint of an unversioned documentation task runs the same check. It runs no Cargo test, so a test row passes only with a reusable result. A document edit cannot repair a row without such a result.
+
+### Fixed Lists and Verdicts
+
+- The input of a judgment check is a fixed list, and the review agent does not choose the items. Doc comparison takes the claims table. AUDIT and finalize review take the change scope. prose-audit takes the changed document lines of the diff.
+- The agent gives a verdict for every row. A report that misses a row is a format error, neither PASS nor FAIL. It is resent to the same role under [Failure Kinds and Same-Role Recovery](#failure-kinds-and-same-role-recovery) without consuming an attempt, inside the existing format-repair budget. When the budget is spent, stop under the existing rules.
+- The `gal` binary checks an AUDIT receipt against its fixed list when it places the receipt. The file table covers every file of the task diff. With `PROSE_AUDIT: required`, the table of changed line runs covers every run of consecutive changed lines of English documents. A missing, extra, or repeated item, or a `FAIL` row beside `CLEAR`, is a format error that lists every difference. A receipt that was placed earlier is not checked again. An attempt that an older binary opened has no receipt format in its manifest, so its receipt stops at the placement with an error that starts with `AUDIT receipt format predates the verdict tables`. No format repair starts, and the attempt is abandoned and opened again.
+- Doc comparison also judges the proof class of a row. A behavior claim that is filed as `rationale` is FAIL.
+- Findings keep stable IDs. From the second round, the review starts with the repair diff and the consumers that it affects, and it checks every unresolved finding again.
+
+### Report Completeness and Rounds
+
+- A report lists every mismatch at once.
+- On a mismatch, pipeline and finalize do not stop for a human. They repair every mismatch in the same round and then check again. A documentation mismatch is repaired by deleting or weakening the flagged claim, never by adding a rule or a detail.
+- The existing immediate stops remain, including security findings, Protected Path findings, and high and critical findings.
+- A judgment check has at most three rounds and no new counter. Task-stage AUDIT uses `Review Retry Count`. Finalize judgment checks share the finalize round ledger with the tests. The ledger records the review result, and a rerun that a review triggers counts as a round even when no test is selected.
+- After three rounds the work stops as `human-required`, whatever the remaining severity, and the stop lists every unresolved test and review row.
+- A code change, a scope change, or a gate relaxation that needs the owner still stops.
+
+### Carry-Forward of Verdicts
+
+Each row keeps its verdict and the commit at which it was compared. A retry compares only the rows whose claim or code changed, or whose cited code or test changed since that commit. The `gal` binary carries the other verdicts forward, and the review agent receives only the rows that need comparison. The ban on reading earlier verdicts as finalize review input is unchanged.
+
+For the claims rows of a finalize review:
+
+- The review spec lists a row when its Claim, Code, or Proof text differs from the earlier record, when a file that Code names or a test file that Proof cites changed since the HEAD of the last recorded review, when the test file of a test row is unknown, or when its earlier verdict is not `PASS`. Code names a file by its path or the end of its path.
+- Without a recorded review HEAD, the spec lists every row.
+- The spec also lists a row whose Code names no tracked file of the reviewed HEAD, because no later change of a file can select that row.
+- The reviewer returns the table `| ID | Verdict | Commit |` for the listed rows. Verdict is `PASS` or `FAIL`, and Commit is the reviewed HEAD.
+- The binary replaces that table with the full table `| ID | Claim | Code | Proof | Verdict | Commit |`. It records `REVISE` and the unresolved row IDs when a row is not `PASS` or the review does not approve landing, and `PASS` otherwise.
+- The in-process `DEGRADED_SAME_RUNTIME` review compares every row. It carries nothing forward and writes no ledger record, so the next round compares every row again.
+- A review of a HEAD that has no round in the ledger opens that round only when the finalize gate records no round for that HEAD, because it runs no test command there or its selection is empty. The `gal` binary refuses any other review of such a HEAD before it places the review. Run full-mode `gal finalize-check` at that HEAD, then repeat the review.
+- The `gal` binary also refuses a review that needs a new round when the ledger already holds three rounds.
+
+### AUDIT Decision
+
+AUDIT is not a step of every task. One decision, based on the task's `**Risk**` field, applies to every phase list, AUDIT entry, transition, convergence, handback, and recovery. AUDIT is required when any of these conditions holds:
+
+- The task has no `**Risk**` field.
+- `**Risk**` lists `security`, `data-migration`, `concurrency`, `public-api`, or any other value. `none` stands alone, and with another value it counts as unknown.
+- The task Files cannot be read, or the Protected Paths cannot be read from the committed `.dev/project.md`. The Protected Paths are the union of those at the Task Base Commit and at the merge base of HEAD and the integration branch. After the task closes, the first parent of the commit note replaces the Task Base Commit. When the merge base is HEAD itself, `refs/gal/last-good` replaces it. A commit that cannot be resolved requires AUDIT.
+- A task File and a Protected Path contain each other, or a task File names no directory.
+- The prompt header holds `PROSE_AUDIT: required` and the task Files include `README.md` or an English `docs/` path.
+
+Otherwise `**Risk**: none` dispatches no AUDIT. Convergence and handback receipts record the decision and its reason, so a skipped AUDIT is not missing evidence. An open AUDIT attempt can still close or be abandoned. Finalize review still reviews the whole branch. A task without AUDIT that keeps failing stops at the `Test Retry Count` ceiling.
+
+### ORCHESTRATOR Scope
+
+The ORCHESTRATOR dispatches, advances state, checks contract boundaries, controls rounds, and checks evidence binding. It does no semantic code review. Goal-backward verification uses TESTER and review-agent evidence without line-by-line code judgment. Correctness, architecture fit, and code quality belong to finalize review and to task-stage AUDIT when it is required. Finalize doc-sync only registers claims, and finalize review compares the new or changed claims. The only exception is the `DEGRADED_SAME_RUNTIME` finalize review, which applies when no AUDITOR route exists and stays until finalize review has a host-subagent entry.
+
+### Documentation Baseline
+
+English `docs/` is the only documentation baseline that blocks landing and release. Plan Requirements and Acceptance do not require `docs/i18n/` to be synced. Translations are a separate batch after release. `gal translation-freshness` stays report-only, and a changed translation still passes the writing checks.
 
 ## Writing quality
 
@@ -47,9 +129,9 @@ Not every change needs the same amount of planning. GAL uses command choice, not
 
 | Situation | Recommended Flow | Architect | Notes |
 | --- | --- | --- | --- |
-| Obvious local fix | Direct implement, optional orchestrator task check, optional `golem-tester`, optional `golem-auditor` | Optional consult | Use when scope and impact are already clear |
-| Scoped feature or known-cause bug | `/planning` -> optional `/refining-plan` -> `/plan-to-prompt` -> implement -> orchestrator task check -> `golem-tester` -> `golem-auditor` -> `/gal finalize` | Optional consult | Use when the source plan is straightforward and does not need architectural challenge |
-| Structural, cross-cutting, or uncertain change | `/planning` -> `/deep-planning` -> optional `/refining-plan` -> `/plan-to-prompt` -> implement -> orchestrator task check -> `golem-tester` -> `golem-auditor` -> `/gal finalize` | Required in `/deep-planning` | Use when the plan touches shared structure, dependencies, public interfaces, or protected paths |
+| Obvious local fix | Direct implement, optional `golem-tester`, optional `golem-auditor` | Optional consult | Use when scope and impact are already clear |
+| Scoped feature or known-cause bug | `/planning` -> optional `/refining-plan` -> `/plan-to-prompt` -> implement -> `golem-tester` -> `golem-auditor` when [required](#audit-decision) -> `/gal finalize` | Optional consult | Use when the source plan is straightforward and does not need architectural challenge |
+| Structural, cross-cutting, or uncertain change | `/planning` -> `/deep-planning` -> optional `/refining-plan` -> `/plan-to-prompt` -> implement -> `golem-tester` -> `golem-auditor` when [required](#audit-decision) -> `/gal finalize` | Required in `/deep-planning` | Use when the plan touches shared structure, dependencies, public interfaces, or protected paths |
 
 If implementation uncovers architectural uncertainty, stop and return to `/deep-planning` before continuing. After planning-stage changes, update `## Tasks` and `## Test Plan` and rerun the applicable readiness checks before regenerating the execution prompt with `/plan-to-prompt`.
 
@@ -64,7 +146,7 @@ GAL's coding flow is expressed as write-back command phases.
 | **Draft plan** | No active plan, or an existing plan needs reset | `/planning`, `/deep-planning`, optional `/refining-plan`, `/plan-to-prompt` | `.dev/plans/<slug>.md`, `.dev/plans/<slug>.prompt.md`, `.dev/state.md` active plan row |
 | **Planning reviews** | Source plan exists, buildability not yet locked | Business, design, and engineering review lanes via collaborative tools or fallback golems | `## Open Questions`, `## Tasks`, `## Review Results`, `## Test Plan` |
 | **Implementation** | Tasks exist and work remains | Manual execution or `/gal pipeline` | `## Status`, `## Tasks`, `.dev/state.md` for repo continuity, `.dev/plans/<slug>.prompt.md` for mutable execution state, code changes |
-| **Review-stage audits** | Implementation reached a meaningful checkpoint | orchestrator task check, `golem-tester`, `golem-auditor`, conditional `golem-designer` | `## Analyze`, `## Review Results`, `## Test Results` |
+| **Review-stage audits** | Implementation reached a meaningful checkpoint | `golem-tester`, `golem-auditor` when required, conditional `golem-designer` | `## Analyze`, `## Review Results`, `## Test Results` |
 | **Wrap-up or landing** | Work is paused or ready to land | `/gal wrap-up`, `/gal finalize` | `### Handoff Notes`, `.dev/state.md`, active `.dev/plans/<slug>.prompt.md` |
 
 The `Workflow:` field inside `## Status` is a **plan phase marker**, not a dispatcher-owned state machine. Readiness comes from the plan files and sections such as `## Tasks`, `## Analyze`, `## Review Results`, and `## Test Results`. Chat-oriented control-plane actions and specialist agents must both treat that prompt as the mutable task-memory file rather than resuming from provider-local chat memory.
@@ -92,7 +174,7 @@ Follow this order for every guarded entry or resume:
 5. Before downstream gates classify a v2 attempt, require consistent provider-session identity and provenance across the dispatch outcome, terminal attempt log, and evidence. This workflow defines that provenance rule. Require the plan, task, phase, attempt, receipt, prompt/spec, and tested commit/diff bindings defined by the [`/gal-pipeline` command](../commands/gal-pipeline/SKILL.template.md#continuation-contract). Preserve v1 evidence and its public grammar under `legacy_interactive`.
 6. Project verified progress through the journal. Complete cross-file convergence only after the applicable phase gates pass.
 
-The coordinator and gate commands own typed action, evidence, and journal mechanics. The ORCHESTRATOR owns semantic decisions. Review-stage duties remain independent: task check, test, audit, and any required design review retain their assigned owners and cross-model independence rules.
+The coordinator and gate commands own typed action, evidence, and journal mechanics. The ORCHESTRATOR owns the checkpoint decisions within its [scope](#orchestrator-scope). Review-stage duties remain independent: test, a required audit, and any required design review retain their assigned owners and cross-model independence rules.
 
 ### Interrupted Implementation Adoption
 
@@ -100,9 +182,9 @@ This procedure applies to the current standalone routed IMPLEMENT task after adj
 
 1. Record the owner's statement, date, and source in an authorization file under `.dev/pipeline/<plan-scope-key>/`. Include `version: 1`, `scope`, `task`, `run_id`, `base_commit`, `final_commit`, `statement`, `date`, and `source`. Use `YYYY-MM-DD` for the date and full Git commit IDs for the base and final commit.
 2. Record the task's base and final commit. Require the normal boundary check to pass for the complete delta. Keep product files clean at the final commit. For a same-run private executable replacement, verify the saved historical preflight with the old executable, then issue a fresh preflight receipt with the current executable. Keep the original run ID, executable generation, and receipt.
-3. Run `gal pipeline-converge-check <prompt> --task <task> --prepare-implementation-recovery --authorization <file>`. Verify the executable binding on `implementation-recovery/candidate.receipt.md` under the task evidence directory. The candidate admits normal local routed TEST at the bound commit and normal local routed AUDIT after TEST passes.
-4. Run the normal TEST and AUDIT entries at that commit. The AUDIT spec includes the candidate, base, final commit, contract, and delta bindings. The AUDITOR must examine the committed delta and place one `Recovery Adoption: APPROVE <candidate> <base> <final> <contract> <delta>` finding in the normal CLEAR receipt. Missing approval, a different binding, a failed phase, or a failed receipt write-back blocks adoption.
-5. Run `gal pipeline-converge-check <prompt> --task <task> --recover-implementation --authorization <file>` and verify the executable binding on `implementation-recovery/recovery.receipt.md`. The sealed record establishes `recovered-in-conversation` for IMPLEMENT and preserves the independent TEST and AUDIT results. Continue with normal convergence and handback, then resolve the interruption. Reuse valid results and keep retry history.
+3. Run `gal pipeline-converge-check <prompt> --task <task> --prepare-implementation-recovery --authorization <file>`. Verify the executable binding on `implementation-recovery/candidate.receipt.md` under the task evidence directory. The candidate admits normal local routed TEST at the bound commit and, when the [AUDIT decision](#audit-decision) requires it, normal local routed AUDIT after TEST passes.
+4. Run the normal TEST entry at that commit, and the AUDIT entry when AUDIT is required. When AUDIT runs, its spec includes the candidate, base, final commit, contract, and delta bindings. The AUDITOR must examine the committed delta and place one `Recovery Adoption: APPROVE <candidate> <base> <final> <contract> <delta>` finding in the normal CLEAR receipt. A failed phase or a failed receipt write-back blocks adoption. When AUDIT is required, a missing approval or a different binding also blocks adoption.
+5. Run `gal pipeline-converge-check <prompt> --task <task> --recover-implementation --authorization <file>` and verify the executable binding on `implementation-recovery/recovery.receipt.md`. The sealed record establishes `recovered-in-conversation` for IMPLEMENT and preserves the independent TEST result and a required AUDIT result. Continue with normal convergence and handback, then resolve the interruption. Reuse valid results and keep retry history.
 
 The owner authorizes adoption of the present committed content. Historical authorship and original product bytes remain unproven. The phase evidence records whether product changes were observed during TEST and AUDIT. Preserve branches, worktrees, pending content, and historical evidence while resuming the original pipeline. Keep the branch separate from main and leave the worktree in place.
 
@@ -146,7 +228,7 @@ one literal continue_action, or an authorized terminal response
 The workflow, the `gal-pipeline` skill, and `pipeline-handback-check` MUST use the same closed vocabulary. The receipt tuple is exactly `(decision, reason, voluntary_response_authorized, continue_action)`:
 
 - `decision`: `continue`, `goal-verified`, `human-required`, `retry-ceiling`, `stop-at`, `design-defect`, `format-repair`, or `gal-defect`.
-- `reason`: `none`, `security-protected-path`, `goal-gaps-blocked`, `head-drift`, `boundary-scope-decision`, `convergence-human-repair`, `same-premise-gate-repair`, `format-repair-exhausted`, or `executor-failure`.
+- `reason`: `none`, `security-protected-path`, `goal-gaps-blocked`, `head-drift`, `boundary-scope-decision`, `convergence-human-repair`, `prompt-size-exceeded`, `same-premise-gate-repair`, `format-repair-exhausted`, or `executor-failure`.
 - `voluntary_response_authorized`: a literal boolean; it is true only for `goal-verified`, `human-required`, `retry-ceiling`, a reached, re-proven `stop-at`, `design-defect`, and `gal-defect`. A `gal-defect` decision needs one of the reasons `format-repair-exhausted` or `executor-failure`.
 - `continue_action`: exactly one closed control-plane action under `decision: continue`; it is the literal `none` under every terminal decision and under `format-repair`. The forms are `/gal pipeline <prompt> from <task> [stop-at <target>]`, `run-goal-backward-verification`, `repair-stop-at-target <target>`, or `repair-stop-at-convergence <target>`. A narrative status, model judgment, runtime cutoff, interruption marker, or unchanged checker self-loop is never an action authority.
 
@@ -172,6 +254,9 @@ Typed human-required producers map to the only reasons they may emit:
 | `PIPELINE` | `head-drift` | `CONVERGE` | `human-required` |
 | `BOUNDARY` | `boundary-scope-decision` | `BOUNDARY` | `human-required` |
 | `CONVERGE` | `convergence-human-repair` | `CONVERGE` | `human-required` |
+| `PIPELINE` | `prompt-size-exceeded` | `CONVERGE` | `human-required` |
+
+The cause of `prompt-size-exceeded` is an execution prompt over the runtime limit of 1048576 bytes, which `gal pipeline-converge-check` reports at a task close. The next step is that the owner shrinks the prompt.
 
 Each `human-required` receipt is bound to exactly one `OPEN` block under `### Handoff Notes` headed `#### Human Handback — <reason>`; use the field format (including the `What to check`, `Expected result`, and `Pass/fail rule` checklist fields, all required non-empty) and single-OPEN rules in [conventions/handoff-notes.md](../conventions/handoff-notes.md). The checker ignores historical `RESOLVED` blocks when enforcing the single-OPEN rule. When the issue clears, mark that block `RESOLVED` rather than creating a second live block.
 
@@ -187,7 +272,7 @@ The handback judges declared scopes only: the checked and unchecked `T-NN` tasks
 
 ### File Ownership Rules
 
-- `.dev/plans/<slug>.md` is the planning-stage source plan and human-readable task checklist. Planning commands and planning review lanes may update its full content; `/gal pipeline` may update task checkboxes and commit notes after a task passes implement, the orchestrator task check, test, and audit.
+- `.dev/plans/<slug>.md` is the planning-stage source plan and human-readable task checklist. Planning commands and planning review lanes may update its full content. `/gal pipeline` may update task checkboxes and commit notes after a task passes implement, the task check, TEST, and a required AUDIT.
 - `.dev/plans/<slug>.prompt.md` is the execution-stage work file. `## Status`, retry counters, handoff notes, task commit markers, `## Test Results`, `## Review Results`, `## Analyze`, and detailed task execution history belong here.
 - `.dev/state.md` is the repo-level active-plan index and session-continuity surface. `/gal pipeline` updates it after each completed task so `/gal status` and `/gal whats-next` resume from the same place a human sees in the source plan.
 - For in-scope dispatches, specialist executors write detailed phase results to current-run receipts, and the control node validates and places them into the execution prompt. Pipeline-bound test and audit receipts must begin on the first line with `### [T-NN] YYYY-MM-DD`; metadata or any other preamble before that heading is invalid. For out-of-scope, non-dispatched, or in-conversation runs, prompt updates and cross-file convergence between source plan, execution prompt, and `.dev/state.md` are owned by the pipeline orchestrator.
@@ -321,7 +406,7 @@ PLANNING WORKFLOW
       ▼
   /plan-to-prompt ─► .dev/plans/<slug>.prompt.md (DRAFT)   (STAGE 4)
       ▼
-  /gal pipeline ─► task check → implement → tester → auditor → commit → … → orchestrator goal-verify
+  /gal pipeline ─► task check → implement → commit → tester → auditor when required → … → orchestrator goal-verify
 ```
 
 This is **one** REFINE-LOCK loop: (1) refining, (2) dual-lens DoR, (3) STAGE 3.6 convergence are internal gates of the same phase, not three independent command stages. Route REVISE and non-convergence by the ownership rules above. The exit is the conjunction above.
@@ -402,7 +487,10 @@ Plans are temporary work files, not permanent records. `.dev/plans/` is a stagin
 ```text
 .dev/plans/<type>-<slug>.md
 .dev/plans/<type>-<slug>.prompt.md
+.dev/plans/<type>-<slug>.claims.md
 ```
+
+The claims file exists only for a plan that changes documentation claims. See the [claims table](#claims-table-and-claims-check).
 
 Type prefixes: `feat-`, `fix-`, `refactor-`, `sec-`, `perf-`, `infra-`, `release-`
 
@@ -570,7 +658,7 @@ Checking responsibilities form a triangle, with documentation lifecycle support:
 
 - **ORCHESTRATOR** — task check, dispatch, return-versus-plan reconciliation, **end-of-run goal-backward verification**, and plan lifecycle (ABSORBED / delete). Goal-backward verification always runs in-process; it is never dispatched.
 - **TESTER** — isolated subagent that runs the task's planned tests against the committed implementation; it does not see the CODER or AUDITOR return.
-- **AUDITOR** — isolated subagent that independently audits **within a single task** (deep performance + security); it does not see the CODER or TESTER return and does not own goal, cross-task, or lifecycle decisions.
+- **AUDITOR** — isolated subagent that independently audits **within a single task** when the [AUDIT decision](#audit-decision) requires it: correctness, architecture fit, code quality, deep performance, and security. It does not see the CODER or TESTER return and does not own goal, cross-task, or lifecycle decisions.
 - **STEWARD** — documentation structure: end-of-run knowledge extraction → `docs/`, doc drift, structural hygiene.
 
 Every dispatch spec is assembled from the plan task and the phase's own agent contract, never from another role's return, handoff, or receipt.
@@ -578,9 +666,9 @@ Every dispatch spec is assembled from the plan task and the phase's own agent co
 ```text
 ══════════════════════════════════════════════════════════════════════
   ORCHESTRATOR              TESTER                   AUDITOR
-  task check + reconcile    isolated task tests       isolated single-task audit
-  + goal-backward +         (does not see coder      (deep perf + security,
-  lifecycle                 or auditor return)       does not see other returns)
+  task check + reconcile    isolated task tests       audit of one task when
+  + goal-backward +         (does not see coder      required (does not see
+  lifecycle                 or auditor return)       other returns)
 ══════════════════════════════════════════════════════════════════════
   STEWARD: documentation structure (knowledge extraction → docs/,
   doc drift, structural hygiene)
@@ -594,7 +682,7 @@ per task T-NN:
        ▼
   TESTER ── 2e task tests (isolated subagent)
        ▼
-  AUDITOR ── 2f single-task deep audit (isolated subagent)
+  AUDITOR ── 2f single-task audit when required (isolated subagent)
        │ BLOCKING/security/protected → fix or STOP
        │ format or executor failure → same role again, no attempt
        ▼
@@ -610,7 +698,7 @@ per task T-NN:
 
 For differential tasks or unversioned legacy prompts, the TESTER uses an independent probe when required by the TP and runs the unchanged test and command in isolated checkouts at `Task Base Commit` and `Task Final Commit`. The receipt records exactly one kind: `red-proof: assertion` or `red-proof: missing-symbol`. Use `assertion` when the base run reaches and fails the intended assertion and the final run passes. Use `missing-symbol` only when all of these conditions hold: the task declares its new public symbols on the `Change` line of its `**Change**` block, one symbol per backtick span, with each path containing at least the symbol name. `A::B|C` shorthand does not declare `C`. Declarations are items (types, traits, functions, methods, associated items, consts, statics, modules, or enum variants), never fields. The intended assertion uses at least one declared symbol. Every base diagnostic is in the name-resolution class below and maps to a declared symbol by the match rule below. Base has no other error. And the same unchanged test and command pass at final and reach the intended assertion. The name-resolution class is limited to Rust `E0412` (type not found), `E0425` (value or function not found), `E0432` (unresolved import), `E0433` (unresolved path), and `E0599` only when a method, associated item, or enum variant is added to an existing type. Other toolchains may use the equivalent name, export, or member not-found diagnostic. Quote its original text in the receipt. Missing-field diagnostics never qualify, including Rust `E0560` and `E0609`. Type mismatch, borrow, trait-bound, and all other errors never qualify. For each base diagnostic, the receipt lists its code or error class, the symbol it names, and the matched declared symbol. A diagnostic matches when its unresolved name equals the last segment of a declared path. If the diagnostic prints a path, the shorter of the printed and declared paths must equal the trailing segments of the longer. Any base diagnostic that does not match these rules makes the whole run not red-proof. Setup failures, zero selected tests, and environment failures remain not red-proof. A test whose intended assertion targets only existing behavior must use `assertion`. Keep both commit hashes, command, test path and content hash, assertion, and outcomes in the receipt. For document-only tasks, record why red-proof does not apply and keep document inspection evidence distinct. Inspection does not claim new red/green execution. This evidence rule leaves the 2c cursor setup and 2e TESTER ordering unchanged.
 
-**Documentation verification.** Versioned tasks use the bounded acceptance path, including trusted non-Cargo commands, in both continuation profiles. The following checkpoint route applies to unversioned prompts. Before TEST regression, dispatch, or retry, both continuation profiles and direct TEST entry use the same declaration, trusted config, and committed-history checks. Eligible tasks emit an orchestrator documentation action. The orchestrator runs every selected command for every covered check and submits the bound checkpoint receipt. Evidence includes the run, task, plan contract, task base and final commit, revision, command arguments, exit code, output, and output hash. A verified checkpoint advances to normal AUDIT without regression or TESTER dispatch. Missing, failed, stale, foreign, or replayed evidence cannot advance. Failed checks retain evidence and remain at documentation verification. Converge, handback, terminal reverify, and goal verification recheck accepted evidence. Ambiguous history, behavior changes, changed config, or unproven workflow write-back keep full verification. Only a selector-confirmed documentation task skips program regressions and TESTER, and a Markdown extension alone grants no exemption. Report capture records evidence and grants no workflow authority.
+**Documentation verification.** Versioned tasks use the bounded acceptance path, including trusted non-Cargo commands, in both continuation profiles. The following checkpoint route applies to unversioned prompts. Before TEST regression, dispatch, or retry, both continuation profiles and direct TEST entry use the same declaration, trusted config, and committed-history checks. Eligible tasks emit an orchestrator documentation action. The orchestrator runs every selected command for every covered check and submits the bound checkpoint receipt. Evidence includes the run, task, plan contract, task base and final commit, revision, command arguments, exit code, output, and output hash. The checkpoint also runs the [claims check](#claims-table-and-claims-check). A verified checkpoint advances without regression or TESTER dispatch, to AUDIT when the [AUDIT decision](#audit-decision) requires it and otherwise to convergence. Missing, failed, stale, foreign, or replayed evidence cannot advance. Failed checks retain evidence and remain at documentation verification. Converge, handback, terminal reverify, and goal verification recheck accepted evidence. Ambiguous history, behavior changes, changed config, or unproven workflow write-back keep full verification. Only a selector-confirmed documentation task skips program regressions and TESTER, and a Markdown extension alone grants no exemption. Report capture records evidence and grants no workflow authority.
 
 **Task verification order.** The implementer builds the behavior, then fills uncovered TP checks. At TEST entry the orchestrator selects the declared acceptance units and reuses applicable immutable results. It runs only missing or invalid units within the bounded acceptance contract. Package-wide coverage is selected only when required by the affected behavior. A failed or unfinished necessary result blocks continuation and requires investigation. TEST and AUDIT cite the original argv, tested commit, output, exit code, duration, and reuse status. Use `NotRun` for missing evidence, not for valid execution owned by another role. Timing alone does not establish correctness.
 
@@ -651,7 +739,7 @@ Owner Acceptance check (## Owner Acceptance + #### Owner Acceptance Evidence; be
   1. Sequence 1 — top-down zero-trust review (whole branch, once): `gal pipeline <prompt> --phase finalize-review`, executor from the AUDITOR route, `Review Independence: full`
        reason=no-routing (route genuinely absent) → in-process, `Review Independence: DEGRADED_SAME_RUNTIME`; explicit host-subagent selection with passing capability check → host subagent, `Review Independence: DEGRADED_HOST_SUBAGENT`; any other failure → STOP + `Interrupted Phase — finalize / REVIEW`, no fallback
        four layers per requirement: L1 Truths (diff hunk + test name, or hunk + manual-probe output when every Test Plan row is Type manual)
-         · L2 Files (path + non-stub proof) · L3 Wiring (cross-task seams, doc-vs-code, scope drift) · L4 Trust boundaries (one STRIDE row per new input/write/exec/path/call)
+         · L2 Files (path + non-stub proof) · L3 Wiring (cross-task seams, claims rows, scope drift) · L4 Trust boundaries (one STRIDE row per new input/write/exec/path/call)
        each L4 cell carries outer PASS/FAIL/N/A plus single-line JSON with exactly new-trust-boundaries and guard-preservation; each object has result (pass/not-applicable), nonempty reason, and nonempty unique repository-relative path:positive-line evidence. Both inner results must be not-applicable for outer N/A; outer FAIL remains a failure.
        write-back: `### Finalize Review <date>`, a `Requirement × L1 | L2 | L3 | L4` table, findings with severity + blocking: yes|no, one `Review Independence:` line
          cell grammar: each cell is `PASS — <evidence>` | `FAIL — <evidence>` | `N/A — <reason>`, text after the separator never empty, L1 never `N/A`, no row all-`N/A`
@@ -659,7 +747,7 @@ Owner Acceptance check (## Owner Acceptance + #### Owner Acceptance Evidence; be
        any empty cell → reviewer failure: re-run Sequence 1, no implementer dispatched
        REVISE → fix (implementer) → re-review clean → commit on branch
       ▼
-  2. doc-sync (in-process, orchestrator under the STEWARD contract; semantic document review first): STEWARD → durable layer (README.md + docs/ excl. plans/+research/); then re-index .dev/project.md; re-run full-mode `gal finalize-check`, whose read-only `sync-idempotency` row renders both adapters twice in memory (byte-identical ×2); drifted>0 → `gal render-adapters`, then re-check
+  2. doc-sync (in-process, orchestrator under the STEWARD contract, registers claims only): STEWARD → durable layer (README.md + docs/ excl. plans/+research/); then re-index .dev/project.md; re-run full-mode `gal finalize-check`, whose read-only `sync-idempotency` row renders both adapters twice in memory (byte-identical ×2); drifted>0 → `gal render-adapters`, then re-check
       ▼
   3. recheck accepted targets (material change → renewed acceptance of the affected rows, STOP) → (worktree/branch) merge into main — plain `git merge` (no squash / ff-only / rebase); apply [bounded-index conflict rules](../conventions/token-budget.md#dev-findings-hygiene-and-integrity), leaving unrelated unmerged paths untouched; each unresolved place is reported as `<file>:<first>-<last>` with its section, row key, and base, ours, and theirs text; a root adapter still over 32,768 B after one repair and re-render is an integrity stop
       ▼
@@ -670,7 +758,7 @@ Owner Acceptance check (## Owner Acceptance + #### Owner Acceptance Evidence; be
   5b. post-write hygiene-only receipt (`gal finalize-check --hygiene-only`, distinct default path) — universal rows `project-source-doc-existence`, `state-bound`, `durable-layer-commit`, `finalize-review-shape`, plus `contract-roster-parity`/`doc-link-resolution` when applicable, ending with `working-tree-clean`; every applicable row is `pass`, except that bounded-index rows may be `advisory`
       │ fail → STOP and keep plan files. When every failed row is `format`, run one `gal format-repair` call, record `git rev-parse HEAD`, and rerun hygiene-only with the same `--durable-commit`. Accept only `overall: pass`, a passing `working-tree-clean` row, and an unchanged HEAD. For an `owner` row, report the receipt, quote the row summary, and give the bounded format-recovery contract's exact next action.
       ▼
-  5c. lifecycle close — ORCHESTRATOR: ABSORBED + delete plan files [gated on durable-layer commit AND hygiene-only receipt pass]
+  5c. lifecycle close — ORCHESTRATOR: ABSORBED + delete plan files and the claims table [gated on durable-layer commit AND hygiene-only receipt pass]
       ▼
   6. `git update-ref refs/gal/last-good <landing-commit>` — advance the canonical known-good ref; non-fatal if it fails
 ```
@@ -721,17 +809,17 @@ fresh orchestrator goal-backward verification and fresh handback binding
 rerun full-mode finalize
 ```
 
-The authority split is binding: **finalize is diagnostic-only**; **remediation owns mutation**; **the ORCHESTRATOR owns semantic verification** and must write a fresh bound goal record; and **pipeline-handback-check owns binding** of prompt bytes, Git HEAD, checked-task projection, cursor state, and goal evidence. No role may substitute narrative status for the receipt owned by the next authority.
+The authority split is binding. **Finalize is diagnostic-only.** **Remediation owns mutation.** **The ORCHESTRATOR owns goal-backward verification** and must write a fresh bound goal record. **pipeline-handback-check owns binding** of prompt bytes, Git HEAD, checked-task projection, cursor state, and goal evidence. No role may substitute narrative status for the receipt owned by the next authority.
 
 `terminal-reverify` is available only for a clean, committed state whose prompt is `DONE`, all tasks are checked, the current-task cursor is cleared, and no retry, interruption, or human handoff remains open. It authorizes only the ORCHESTRATOR's in-process goal-backward verification followed by a fresh handback check, rendering prompt path, prompt SHA-256, `HEAD`, mode, and overall verdict deterministically into a bindable terminal receipt. It must not dispatch implementation, testing, auditing, security work, or remediation; mutate the prompt or plan; create a commit; or perform finalize lifecycle actions. After the fresh handback is authorized, rerun full-mode finalize so its diagnostics observe the repaired and rebound state. Terminal-reverify never chains into finalize, so that rerun is an explicit `/gal finalize` (path A). Never restart the ordinary pipeline on a `DONE` prompt.
 
 ### Top-Down Review Stage (cross-task, whole-branch)
 
-Per-task audit passing does **not** prove the combined branch is coherent. finalize closes that gap with a single top-down, requirement-by-requirement review over the whole branch diff, run once, in an independent executor selected by the AUDITOR route through `gal pipeline <prompt> --phase finalize-review` (in-process under `DEGRADED_SAME_RUNTIME` only when that route is absent, or through the explicitly requested `DEGRADED_HOST_SUBAGENT` exception) — **no new agent and no delegation to `golem-architect`**:
+Passing task-stage checks do **not** prove the combined branch is coherent. finalize closes that gap with a single top-down, requirement-by-requirement review over the whole branch diff, run once, in an independent executor selected by the AUDITOR route through `gal pipeline <prompt> --phase finalize-review` (in-process under `DEGRADED_SAME_RUNTIME` only when that route is absent, or through the explicitly requested `DEGRADED_HOST_SUBAGENT` exception) — **no new agent and no delegation to `golem-architect`**:
 
 - **L1 Truths** — the requirement is an observable behaviour: one diff hunk plus one test name reaching it through its production caller, of the `## Test Plan` row's declared Type or higher; when every covering row is Type `manual`, one diff hunk plus the live output of that manual probe instead.
 - **L2 Files** — what must exist for L1 exists and is not a stub: a path plus the non-stub proof.
-- **L3 Wiring** — what must be connected is connected and reachable: cross-task seams, documentation-versus-code checks, `.dev/project.md` and adapter freshness, and scope drift against `## Requirements`.
+- **L3 Wiring** — what must be connected is connected and reachable: cross-task seams, the claims rows under the [judgment review protocol](#check-classification-and-judgment-review-protocol), `.dev/project.md` and adapter freshness, and scope drift against `## Requirements`.
 - **L4 Trust boundaries** — every new input source, file write, command execution, path derivation and external call the branch introduces, each its own row with one STRIDE judgment. The L4 cell keeps an outer `PASS —`, `FAIL —`, or `N/A —` result, then single-line JSON with exactly `new-trust-boundaries` and `guard-preservation`. Each object has exactly `result` (`pass` or `not-applicable`), a nonempty `reason`, and a nonempty `evidence` array of unique, existing repository-relative `path:positive-line` locations. Both inner results must be `not-applicable` for outer `N/A`; outer `FAIL` remains a failure.
 
 The hygiene check and dispatch-time candidate validation use the same evaluator. It accepts `Any` review independence for hygiene, requires `full` for dispatched reviews, and requires `DEGRADED_HOST_SUBAGENT` for host-subagent reviews.
@@ -743,7 +831,7 @@ Top-down review ≠ goal-backward verification: the latter is ORCHESTRATOR-owned
 finalize holds **zero** lifecycle authority — it only sequences existing owners:
 
 - **ORCHESTRATOR** owns the goal-backward verify (precondition), Git operations (commit, merge, teardown, tag), and lifecycle close: ABSORBED marking + plan-file deletion + `.dev/state.md` close-out. The independent reviewer never commits, merges, tags, deletes plans, or edits the prompt.
-- **STEWARD** contract owns knowledge extraction → durable layer (`README.md` + `docs/`) and provides the **durable-layer commit hash** that gates plan-file deletion. The orchestrator runs it in-process, with semantic document review first. Mechanical checks do not prove document correctness.
+- **STEWARD** contract owns knowledge extraction → durable layer (`README.md` + `docs/`) and provides the **durable-layer commit hash** that gates plan-file deletion. The orchestrator runs it in-process and registers claims. Finalize review compares them with the code.
 
 finalize itself deletes nothing, extracts nothing, and re-verifies nothing.
 

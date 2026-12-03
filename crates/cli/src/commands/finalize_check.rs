@@ -18,9 +18,11 @@ use super::finalize_hygiene::{
 };
 use super::test_engine_build::ebuild_run_contained;
 use gal_engine::ExitCode;
+use pipeline::task_spec::claims_table::{parse_claims, ClaimProof, ClaimRow};
+use pipeline::task_spec::{l3_rows_needing_review, l3_rows_without_code_path, merge_l3_verdicts};
 use regex::Regex;
 use sha2::Digest;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -82,6 +84,8 @@ pub(crate) struct ReceiptEnvelope {
     pub(crate) executable_sha256: String,
     pub(crate) plan_scope: Option<String>,
     pub(crate) coordinator_path: Option<String>,
+    /// The success handoff that stands in for a coordinator whose live scope is gone.
+    pub(crate) success_handoff: Option<String>,
 }
 
 pub(crate) fn receipt_envelope(
@@ -105,7 +109,7 @@ pub(crate) fn receipt_envelope(
         "{:x}",
         sha2::Sha256::digest(std::fs::read(&identity.executable).map_err(|e| e.to_string())?)
     );
-    let (binding_scope, plan_scope, coordinator_path) =
+    let (binding_scope, plan_scope, coordinator_path, success_handoff) =
         if let Some(scope) = scope.filter(|s| *s != "standalone") {
             let declared = scope
                 .strip_prefix("coordinator:")
@@ -118,10 +122,23 @@ pub(crate) fn receipt_envelope(
                 .join(".dev/pipeline")
                 .join(declared)
                 .join("coordinator.json");
-            let state: pipeline::coordinator::CoordinatorState = serde_json::from_slice(
-                &std::fs::read(&path).map_err(|e| format!("coordinator unavailable: {e}"))?,
-            )
-            .map_err(|e| format!("coordinator malformed: {e}"))?;
+            let (state, handoff) = match std::fs::read(&path) {
+                Ok(bytes) => (
+                    serde_json::from_slice::<pipeline::coordinator::CoordinatorState>(&bytes)
+                        .map_err(|e| format!("coordinator malformed: {e}"))?,
+                    None,
+                ),
+                Err(error) => {
+                    let unavailable = format!("coordinator unavailable: {error}");
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        return Err(unavailable);
+                    }
+                    let handoff =
+                        super::report_capture::archived_handoff_for(&path)?.ok_or(unavailable)?;
+                    let state = handoff.archived_coordinator().map_err(|e| e.to_string())?;
+                    (state, Some(handoff))
+                }
+            };
             let binding = state
                 .execution_binding
                 .as_ref()
@@ -134,18 +151,29 @@ pub(crate) fn receipt_envelope(
             {
                 return Err("coordinator execution binding mismatch".into());
             }
-            (
-                scope.to_string(),
-                Some(declared.to_string()),
-                Some(
+            let (coordinator_path, success_handoff) = match handoff {
+                Some(handoff) => (
+                    handoff
+                        .coordinator_path
+                        .ok_or("the success handoff names no coordinator path")?,
+                    Some(handoff.sha256),
+                ),
+                None => (
                     path.canonicalize()
                         .map_err(|e| e.to_string())?
                         .to_string_lossy()
                         .replace('\\', "/"),
+                    None,
                 ),
+            };
+            (
+                scope.to_string(),
+                Some(declared.to_string()),
+                Some(coordinator_path),
+                success_handoff,
             )
         } else {
-            ("standalone".into(), None, None)
+            ("standalone".into(), None, None, None)
         };
     let binding = pipeline::coordinator::ExecutionBinding {
         version: pipeline::coordinator::ExecutionBinding::VERSION,
@@ -167,12 +195,18 @@ pub(crate) fn receipt_envelope(
         executable_sha256,
         plan_scope,
         coordinator_path,
+        success_handoff,
     })
 }
 
 pub(crate) fn render_receipt_envelope(envelope: &ReceiptEnvelope) -> String {
+    let citation = envelope
+        .success_handoff
+        .as_ref()
+        .map(|digest| format!("success_handoff_sha256: {digest}\n"))
+        .unwrap_or_default();
     format!(
-        "binding_scope: {}\nexecution_binding_sha256: {}\nexecutable_path: {}\nexecutable_sha256: {}\n{}",
+        "binding_scope: {}\nexecution_binding_sha256: {}\nexecutable_path: {}\nexecutable_sha256: {}\n{}{citation}",
         envelope.binding_scope,
         envelope.execution_binding_sha256,
         envelope.executable_path,
@@ -421,17 +455,35 @@ pub(crate) fn verify_receipt_envelope(
                 .as_ref()
                 .ok_or("coordinator path missing")?,
         );
-        let canonical = path
-            .canonicalize()
-            .map_err(|e| format!("coordinator unavailable: {e}"))?;
-        if canonical.to_string_lossy().replace('\\', "/")
-            != *actual.coordinator_path.as_ref().unwrap()
-        {
-            return Err("coordinator path is not canonical".into());
-        }
-        let state: pipeline::coordinator::CoordinatorState =
-            serde_json::from_slice(&std::fs::read(&canonical).map_err(|e| e.to_string())?)
-                .map_err(|e| format!("coordinator malformed: {e}"))?;
+        let state: pipeline::coordinator::CoordinatorState = match path.canonicalize() {
+            Ok(canonical) => {
+                if canonical.to_string_lossy().replace('\\', "/")
+                    != *actual.coordinator_path.as_ref().unwrap()
+                {
+                    return Err("coordinator path is not canonical".into());
+                }
+                serde_json::from_slice(&std::fs::read(&canonical).map_err(|e| e.to_string())?)
+                    .map_err(|e| format!("coordinator malformed: {e}"))?
+            }
+            Err(error) => {
+                let unavailable = format!("coordinator unavailable: {error}");
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(unavailable);
+                }
+                // Only the success handoff of this worktree can answer for a removed file.
+                let live = super::pipeline_execution::current_worktree_root()
+                    .map_err(|e| e.to_string())?
+                    .join(".dev/pipeline")
+                    .join(scope)
+                    .join("coordinator.json");
+                let handoff =
+                    super::report_capture::archived_handoff_for(&live)?.ok_or(unavailable)?;
+                if handoff.coordinator_path != actual.coordinator_path {
+                    return Err("coordinator path differs from the success handoff".into());
+                }
+                handoff.archived_coordinator().map_err(|e| e.to_string())?
+            }
+        };
         let binding = state
             .execution_binding
             .as_ref()
@@ -475,7 +527,12 @@ pub(crate) fn verify_receipt_envelope(
     if executable_sha256 != actual.executable_sha256 || digest != actual.execution_binding_sha256 {
         return Err("receipt execution binding digest or executable hash mismatch".into());
     }
-    if &actual == expected {
+    // A receipt written before the scope was removed cites no handoff.
+    let mut expected = expected.clone();
+    if actual.success_handoff.is_none() {
+        expected.success_handoff = None;
+    }
+    if actual == expected {
         Ok(())
     } else {
         Err("receipt execution identity mismatch".to_string())
@@ -490,6 +547,7 @@ pub(crate) fn parse_receipt_envelope(text: &str) -> Result<ReceiptEnvelope, Stri
         "executable_sha256",
         "plan_scope",
         "coordinator_path",
+        "success_handoff_sha256",
     ]
     .into_iter()
     .map(|key| {
@@ -514,6 +572,7 @@ pub(crate) fn parse_receipt_envelope(text: &str) -> Result<ReceiptEnvelope, Stri
     let executable_sha256 = required(3, "executable_sha256")?.to_string();
     let plan_scope = fields[4].map(str::to_string);
     let coordinator_path = fields[5].map(str::to_string);
+    let success_handoff = fields[6].map(str::to_string);
     let coordinator = binding_scope.strip_prefix("coordinator:");
     if binding_scope != "standalone" && coordinator.is_none() {
         return Err("invalid receipt binding scope".into());
@@ -544,6 +603,7 @@ pub(crate) fn parse_receipt_envelope(text: &str) -> Result<ReceiptEnvelope, Stri
         executable_sha256,
         plan_scope,
         coordinator_path,
+        success_handoff,
     })
 }
 
@@ -577,6 +637,8 @@ struct Args {
     scope: String,
     /// Gate HEAD for the merge step, `--integration-merge <gate-head>`.
     integration_merge: Option<String>,
+    /// `--landing-ready`: the read-only check right before the landing merge.
+    landing_ready: bool,
 }
 
 /// Default receipt location: gitignored `.dev/pipeline/<scope>/` (reuses the area
@@ -599,6 +661,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut durable_commit: Option<String> = None;
     let mut scope = "standalone".to_string();
     let mut integration_merge: Option<String> = None;
+    let mut landing_ready = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -630,6 +693,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     .ok_or("--integration-merge requires the gate HEAD commit")?;
                 integration_merge = Some(v.clone());
             }
+            "--landing-ready" => {
+                landing_ready = true;
+            }
             s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
             s => {
                 if target.is_none() {
@@ -644,15 +710,21 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     if integration_merge.is_some() && mode == HygieneMode::HygieneOnly {
         return Err("--integration-merge and --hygiene-only are mutually exclusive".into());
     }
-    let receipt = match (receipt, &integration_merge) {
+    if landing_ready && (integration_merge.is_some() || mode == HygieneMode::HygieneOnly) {
+        return Err(
+            "--landing-ready, --integration-merge and --hygiene-only are mutually exclusive".into(),
+        );
+    }
+    let merge_receipt = integration_merge.is_some() || landing_ready;
+    let receipt = match (receipt, merge_receipt) {
         (Some(path), _) => path,
-        (None, Some(_)) => resolve_receipt_path(
+        (None, true) => resolve_receipt_path(
             Some(&target),
             None,
             "finalize-check.integration-merge.receipt.md",
         )
         .map_err(|error| format!("receipt scope resolution: {error}"))?,
-        (None, None) => default_receipt_path(&target, mode)?,
+        (None, false) => default_receipt_path(&target, mode)?,
     };
     Ok(Args {
         target,
@@ -661,6 +733,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         durable_commit,
         scope,
         integration_merge,
+        landing_ready,
     })
 }
 
@@ -897,13 +970,16 @@ fn git_value(repo: &Path, args: &[&str]) -> Option<String> {
 /// the gate results stand. Otherwise only the checks the merge-induced diff
 /// `gate_head..HEAD` affects run, without fail-fast, and the integration side
 /// of the two-sided history check runs here on the incoming commits. The tests
-/// join the round ledger of the gate, which can replay them or stop the step.
+/// join the round ledger of the gate, which can replay them or stop the step. `tested` receives
+/// the landing branch tip and the HEAD that the step tested, on the two paths that pass the merge
+/// checks.
 fn check_integration_merge(
     repo: &Path,
     prompt: &Path,
     text: &str,
     gate_head: &str,
     receipt: &Path,
+    tested: &mut Option<(String, String)>,
 ) -> Vec<CheckOutcome> {
     use super::finalize_scope::{is_test_command, merge_tests, run_planned_tests};
     let row = |state, summary: String| CheckOutcome {
@@ -943,6 +1019,7 @@ fn check_integration_merge(
         )];
     }
     if head == gate {
+        *tested = Some((tip.clone(), head.clone()));
         return vec![row(
             CheckState::Pass,
             format!("nothing new arrived from {branch} at {tip}; the gate results at {gate} stand"),
@@ -972,6 +1049,7 @@ fn check_integration_merge(
             format!("commits after the gate HEAD {gate} did not come from {branch}: {}; rerun the full finalize gate", foreign.unwrap_or_else(|| "unknown".into()).replace('\n', ", ")),
         )];
     }
+    *tested = Some((tip.clone(), head.clone()));
     let mut checks = vec![row(
         CheckState::Pass,
         format!("merged {branch} at {tip} into the gate HEAD {gate}; HEAD {head}"),
@@ -1079,19 +1157,25 @@ fn integration_merge_command(
     target_text: &str,
     target_bytes: &[u8],
 ) -> ExitCode {
+    let mut tested = None;
     let mut checks = check_integration_merge(
         repo_root,
         &parsed.target,
         target_text,
         gate_head,
         &parsed.receipt,
+        &mut tested,
     );
     checks.push(check_working_tree_clean(repo_root));
     let receipt = Receipt { checks };
     let mode = "integration-merge";
+    // The two lines that `--landing-ready` compares with the branches right before the landing.
+    let tested_lines = tested
+        .map(|(tip, head)| format!("landing_tip: {tip}\nmerged_head: {head}\n"))
+        .unwrap_or_default();
     let rendered = render_finalize_receipt(&receipt, HygieneMode::Full).replacen(
         "mode: full\n",
-        &format!("mode: {mode}\n"),
+        &format!("mode: {mode}\n{tested_lines}"),
         1,
     );
     let body =
@@ -1144,6 +1228,122 @@ fn integration_merge_command(
         parsed.receipt.display()
     );
     receipt.exit_code()
+}
+
+/// The pair that a passing merge-step receipt recorded: the landing branch tip and the HEAD that
+/// the step tested. A receipt that cannot give it is refused with the reason. The read and the
+/// envelope check are captured like every other receipt verification.
+fn landing_pair(parsed: &Args) -> Result<(String, String), String> {
+    let plan_scope = super::dispatch::resolve_scope(&parsed.target).ok();
+    let mut observation = super::report_capture::ReceiptObservation::start(
+        "finalize-landing-ready",
+        &parsed.receipt,
+        serde_json::json!({"binding_scope":parsed.scope}),
+        plan_scope.as_deref(),
+    );
+    let result = landing_pair_read(parsed, &mut observation);
+    observation.finish(&result.as_ref().map(|_| ()).map_err(Clone::clone));
+    result
+}
+
+fn landing_pair_read(
+    parsed: &Args,
+    observation: &mut super::report_capture::ReceiptObservation,
+) -> Result<(String, String), String> {
+    let text = std::fs::read_to_string(&parsed.receipt).map_err(|error| {
+        format!(
+            "the receipt {} cannot be read: {error}",
+            parsed.receipt.display()
+        )
+    })?;
+    observation.receipt(&text);
+    let expected = receipt_envelope(Some(&parsed.scope), Some(&parsed.target))?;
+    observation.verify(&text, &expected)?;
+    // The header line is the first one that starts with `overall:`. A later line of the same shape
+    // can sit inside a summary and must not count.
+    let overall = text.lines().find(|line| line.starts_with("overall:"));
+    if overall != Some("overall: pass") {
+        return Err("the receipt does not pass".into());
+    }
+    if !text.lines().any(|line| line == "mode: integration-merge") {
+        return Err("the receipt is not a merge-step receipt".into());
+    }
+    let field = |key: &str| {
+        let values: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix(&format!("{key}: ")))
+            .collect();
+        match values.as_slice() {
+            [value] if !value.is_empty() => Ok((*value).to_owned()),
+            _ => Err(format!("the receipt has no single {key} line")),
+        }
+    };
+    Ok((field("landing_tip")?, field("merged_head")?))
+}
+
+/// `finalize-check <prompt> --landing-ready`: the read-only check right before the landing merge.
+/// It passes when the landing branch tip and HEAD are the pair that the merge step tested. A moved
+/// pair is a `finalize-landing-stale` stop that names the next step. It writes no receipt and no
+/// ledger and starts no unit.
+fn landing_ready_command(repo_root: &Path, parsed: &Args, target_text: &str) -> ExitCode {
+    let stale = |message: String| {
+        eprintln!("gal finalize-check: BLOCKER finalize-landing-stale: {message}");
+        ExitCode::Error
+    };
+    let target = match super::integration_branch::resolve(repo_root, target_text) {
+        Ok(target) => target,
+        Err(error) => return stale(format!("the landing branch cannot be resolved: {error}")),
+    };
+    let (recorded_tip, merged_head) = match landing_pair(parsed) {
+        Ok(pair) => pair,
+        Err(reason) => {
+            return stale(format!(
+                "no usable merged_head: {reason}; if the gate HEAD passed the full gate, rerun the merge step with it as the gate HEAD, otherwise rerun the full gate"
+            ))
+        }
+    };
+    let Some(head) = git_value(repo_root, &["rev-parse", "--verify", "HEAD^{commit}"]) else {
+        return stale("HEAD cannot be resolved to a commit".into());
+    };
+    if target.tip == recorded_tip && head == merged_head {
+        println!(
+            "gal finalize-check: landing-ready: landing branch {} at {}, merged head {}",
+            target.branch, target.tip, merged_head
+        );
+        return ExitCode::Success;
+    }
+    let pairs = format!(
+        "landing tip recorded {recorded_tip}, current {}; merged head recorded {merged_head}, current {head}",
+        target.tip
+    );
+    let contained = git_value(
+        repo_root,
+        &["merge-base", "--is-ancestor", &merged_head, &head],
+    )
+    .is_some();
+    let foreign = contained
+        .then(|| {
+            git_value(
+                repo_root,
+                &[
+                    "rev-list",
+                    "--no-merges",
+                    &format!("{merged_head}..{head}"),
+                    "--not",
+                    &format!("refs/heads/{}", target.branch),
+                ],
+            )
+        })
+        .flatten();
+    if foreign.as_deref() == Some("") {
+        return stale(format!(
+            "{pairs}; the feature branch only gained commits of {} since the merge step. Run `git merge {}` and then the merge step with the gate HEAD {merged_head}",
+            target.branch, target.branch
+        ));
+    }
+    stale(format!(
+        "{pairs}; the feature branch has work that the merge step did not test, or no longer contains the tested merged head. Rerun the full finalize gate from Sequence 1"
+    ))
 }
 
 fn test_selection_blocker(error: &str, receipt: &Path) -> CheckOutcome {
@@ -2019,6 +2219,14 @@ fn check_finalize_review_shape(target: &Path, repo_root: &Path) -> CheckOutcome 
     if shape.state != CheckState::Pass {
         return shape;
     }
+    if let Err(error) = review_claims_complete(repo_root, &prompt_path, &text) {
+        return CheckOutcome {
+            name: FINALIZE_REVIEW_SHAPE_CHECK.to_string(),
+            command: None,
+            state: CheckState::Fail,
+            summary: error,
+        };
+    }
     if let Err(error) = verify_landing_approval(repo_root, &prompt_path, &text) {
         return CheckOutcome {
             name: FINALIZE_REVIEW_SHAPE_CHECK.to_string(),
@@ -2028,6 +2236,472 @@ fn check_finalize_review_shape(target: &Path, repo_root: &Path) -> CheckOutcome 
         };
     }
     shape
+}
+
+/// The claims rows of one dispatched finalize review and those that the reviewer must compare.
+pub(crate) struct ReviewClaims {
+    rows: Vec<ClaimRow>,
+    needing: Vec<String>,
+    /// The managed review block that carried verdicts come from.
+    prior: Option<String>,
+    head: String,
+    ledger: PathBuf,
+    /// The members of a shared ledger, which it records when a write creates it.
+    plans: Option<Vec<String>>,
+    /// The plan scope key of the prompt, which owns its review in a shared ledger.
+    scope: String,
+    repo_root: PathBuf,
+    prompt: PathBuf,
+    prompt_text: String,
+    /// The gate answer for `head`, read once so that the check before the prompt is written and
+    /// the ledger record after it cannot disagree.
+    gate_answer: std::cell::OnceCell<Result<bool, String>>,
+}
+
+/// The claims review of `head`, or none when that commit has no claims table for `prompt`.
+///
+/// A row is compared again when the changes since the HEAD of the last recorded review select it,
+/// or when its earlier verdict is not `PASS`. Without such a HEAD, and after an in-process
+/// review, every row is compared.
+pub(crate) fn review_claims_load(
+    repo_root: &Path,
+    prompt: &Path,
+    prompt_text: &str,
+    head: &str,
+) -> Result<Option<ReviewClaims>, String> {
+    use super::test_engine_selection::{selection_claims_file, selection_claims_path};
+    let path = selection_claims_path(prompt);
+    let Some(table) = selection_claims_file(repo_root, head, &path)? else {
+        return Ok(None);
+    };
+    let rows = parse_claims(&table)
+        .map_err(|errors| format!("claims table {path} is invalid: {}", errors.join("; ")))?;
+    let resolved =
+        super::finalize_scope::rounds_ledger_resolve(repo_root, prompt, Some(prompt_text))?;
+    let plans = resolved.plans();
+    let ledger = resolved.path;
+    let scope = super::dispatch::resolve_scope(prompt)?;
+    // A shared ledger holds one review for each member, and only the own one counts.
+    let reviewed = super::finalize_scope::rounds_values_at(&ledger)?
+        .iter()
+        .rev()
+        .find_map(|round| match &plans {
+            Some(_) => round.get("reviews").and_then(|reviews| reviews.get(&scope)),
+            None => round.get("review"),
+        })
+        .and_then(|review| review["head"].as_str().map(str::to_owned));
+    let block = finalize_review_block(prompt_text);
+    let in_process = block
+        .iter()
+        .any(|line| line.trim() == "Review Independence: DEGRADED_SAME_RUNTIME");
+    let prior = (!in_process && !block.is_empty()).then(|| block.join("\n"));
+    let changed = reviewed
+        .as_deref()
+        .filter(|_| !in_process)
+        .and_then(|base| review_claims_changed_paths(repo_root, base, head));
+    let needing = match &changed {
+        Some(changed) => {
+            let proof_files = review_claims_proof_files(repo_root, head, &rows);
+            let mut selected =
+                l3_rows_needing_review(&rows, changed, prior.as_deref(), &proof_files);
+            let tracked = review_claims_tracked_paths(repo_root, head);
+            selected.extend(l3_rows_without_code_path(&rows, &tracked));
+            let carried = merge_l3_verdicts(&rows, prior.as_deref(), &[]);
+            let lines: Vec<&str> = carried.lines().collect();
+            let carried = review_claims_table(&lines).map_or_else(Vec::new, |(rows, _)| rows);
+            rows.iter()
+                .map(|row| row.id.clone())
+                .filter(|id| {
+                    selected.contains(id)
+                        || !carried
+                            .iter()
+                            .any(|(known, verdict)| known == id && verdict == "PASS")
+                })
+                .collect()
+        }
+        None => rows.iter().map(|row| row.id.clone()).collect(),
+    };
+    Ok(Some(ReviewClaims {
+        rows,
+        needing,
+        prior,
+        head: head.to_owned(),
+        ledger,
+        plans,
+        scope,
+        repo_root: repo_root.to_path_buf(),
+        prompt: prompt.to_path_buf(),
+        prompt_text: prompt_text.to_owned(),
+        gate_answer: std::cell::OnceCell::new(),
+    }))
+}
+
+/// The paths that differ between `base` and `head`, or none when git cannot compare them.
+fn review_claims_changed_paths(
+    repo_root: &Path,
+    base: &str,
+    head: &str,
+) -> Option<BTreeSet<String>> {
+    if base.starts_with('-') || head.starts_with('-') {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .current_dir(repo_root)
+        .args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            base,
+            head,
+            "--",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// The files of the commit `head`, or none when git cannot list them, so every row is compared.
+fn review_claims_tracked_paths(repo_root: &Path, head: &str) -> BTreeSet<String> {
+    if head.starts_with('-') {
+        return BTreeSet::new();
+    }
+    std::process::Command::new("git")
+        .current_dir(repo_root)
+        .args(["ls-tree", "-r", "-z", "--full-tree", "--name-only", head])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The files that define the test that each claims row cites, by row ID. A row whose package or
+/// test cannot be found has no entry, so the review compares it again.
+fn review_claims_proof_files(
+    repo_root: &Path,
+    head: &str,
+    rows: &[ClaimRow],
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut files = BTreeMap::new();
+    if !rows
+        .iter()
+        .any(|row| matches!(row.proof, ClaimProof::Test { .. }))
+    {
+        return files;
+    }
+    let metadata = std::process::Command::new("cargo")
+        .current_dir(repo_root)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok());
+    let Some(packages) = metadata
+        .as_ref()
+        .and_then(|value| value["packages"].as_array())
+    else {
+        return files;
+    };
+    for row in rows {
+        let ClaimProof::Test { package, case } = &row.proof else {
+            continue;
+        };
+        let name = case.rsplit("::").next().unwrap_or_default();
+        if name.is_empty() || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+            continue;
+        }
+        let found: BTreeSet<String> = packages
+            .iter()
+            .filter(|entry| entry["name"].as_str() == Some(package.as_str()))
+            .filter_map(|entry| Path::new(entry["manifest_path"].as_str()?).parent())
+            .flat_map(|directory| review_claims_test_files(directory, head, name))
+            .collect();
+        if !found.is_empty() {
+            files.insert(row.id.clone(), found);
+        }
+    }
+    files
+}
+
+/// The repository paths under `directory` that define the test `name` at `head`.
+fn review_claims_test_files(directory: &Path, head: &str, name: &str) -> Vec<String> {
+    if head.starts_with('-') {
+        return Vec::new();
+    }
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(directory)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let pattern = format!("fn[[:space:]]+{name}[[:space:]]*[(<]");
+    let search = ["grep", "--full-name", "-l", "-z", "-E", "-e"];
+    let mut args = search.to_vec();
+    args.extend([pattern.as_str(), head, "--", "*.rs"]);
+    git(&args)
+        .unwrap_or_default()
+        .split('\0')
+        .filter_map(|entry| entry.split_once(':').map(|(_, path)| path))
+        .filter(|path| {
+            git(&["show", &format!("{head}:{path}")])
+                .is_some_and(|content| review_claims_defines_test(&content, name))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// True when `content` defines a function `name` that carries a test attribute.
+fn review_claims_defines_test(content: &str, name: &str) -> bool {
+    let keyword = ["fn", name].join(" ");
+    let mut attributed = false;
+    for line in content.lines().map(str::trim) {
+        if line.starts_with("#[") && line.contains("test") {
+            attributed = true;
+        }
+        let defines = line.match_indices(&keyword).any(|(at, found)| {
+            let before = line[..at].chars().next_back();
+            let after = line[at + found.len()..].trim_start().chars().next();
+            before.is_none_or(|ch| ch.is_whitespace() || ch == ']')
+                && matches!(after, Some('(' | '<'))
+        });
+        if defines && attributed {
+            return true;
+        }
+        if !(line.is_empty() || line.starts_with("#[") || line.starts_with("//")) {
+            attributed = false;
+        }
+    }
+    false
+}
+
+impl ReviewClaims {
+    /// True when the finalize gate records no round for the reviewed HEAD, because it runs no
+    /// test command or its selection is empty.
+    fn review_claims_gate_opens_no_round(&self) -> Result<bool, String> {
+        self.gate_answer
+            .get_or_init(|| self.review_claims_gate_select())
+            .clone()
+    }
+
+    fn review_claims_gate_select(&self) -> Result<bool, String> {
+        let (selection, planned) = super::documentation_verification::select_finalize_planned(
+            &self.repo_root,
+            &self.prompt,
+            &self.prompt_text,
+            None,
+        )?;
+        if selection.head.as_deref() != Some(self.head.as_str()) {
+            return Err(format!("HEAD moved from the reviewed HEAD {}", self.head));
+        }
+        if let Some(blocker) = selection.test_blocker {
+            return Err(blocker);
+        }
+        Ok(planned.is_none_or(|planned| planned.opens_no_round()))
+    }
+
+    /// The review contract part for a dispatched reviewer. It lists only the rows to compare.
+    pub(crate) fn review_claims_instruction(&self) -> String {
+        let listed: Vec<ClaimRow> = self
+            .rows
+            .iter()
+            .filter(|row| self.needing.contains(&row.id))
+            .cloned()
+            .collect();
+        let carried = self.rows.len() - listed.len();
+        if listed.is_empty() {
+            return format!(
+                "\n**Claims rows (L3).** No claims row needs comparison. The gal binary carries the verdicts of all {carried} claims row(s), so return no claims table.\n"
+            );
+        }
+        format!(
+            "\n**Claims rows (L3).** Compare each row below with the code at the reviewed HEAD. A rationale row that describes executable behavior is FAIL. After the requirements table, leave a blank line and return exactly one table `| ID | Verdict | Commit |` with one row for each listed ID. Verdict is PASS or FAIL. Commit is {}. The gal binary carries the verdicts of the other {carried} claims row(s), so list no other ID.\n\n{}",
+            self.head,
+            merge_l3_verdicts(&listed, None, &[])
+        )
+    }
+
+    /// The review contract part for an in-process review, which compares every row.
+    pub(crate) fn review_claims_in_process(&self) -> String {
+        format!(
+            "\n**Claims rows (L3).** Compare every row below with the code at HEAD {}. A rationale row that describes executable behavior is FAIL. Nothing is carried forward. After the requirements table, leave a blank line and write this whole table with the Verdict PASS or FAIL and the Commit of each row.\n\n{}",
+            self.head,
+            merge_l3_verdicts(&self.rows, None, &[])
+        )
+    }
+
+    /// Checks the verdict table of a reviewer receipt and returns the receipt with the full
+    /// claims table in its place. An error is a format error of the review.
+    pub(crate) fn review_claims_payload(&self, receipt: &str) -> Result<String, String> {
+        let lines: Vec<&str> = receipt.lines().collect();
+        if review_claims_table(&lines).is_some() {
+            return Err("the review writes the full claims table, which only gal writes".into());
+        }
+        let headers: Vec<usize> = (0..lines.len())
+            .filter(|&index| split_md_row(lines[index]) == REVIEW_VERDICT_COLUMNS)
+            .collect();
+        if headers.len() > 1 {
+            return Err("the review holds more than one claims verdict table".into());
+        }
+        let mut fresh: Vec<(String, String, String)> = Vec::new();
+        let mut covered = None;
+        if let Some(&start) = headers.first() {
+            let mut end = start + 1;
+            while let Some(line) = lines.get(end).map(|line| line.trim()) {
+                if !line.starts_with('|') {
+                    break;
+                }
+                end += 1;
+                if is_separator_md_row(line) {
+                    continue;
+                }
+                let Ok([id, verdict, commit]) = <[String; 3]>::try_from(split_md_row(line)) else {
+                    return Err(format!(
+                        "claims verdict row does not have three cells: {line}"
+                    ));
+                };
+                if !self.needing.contains(&id) {
+                    return Err(format!(
+                        "{id}: the review was not asked for this claims row"
+                    ));
+                }
+                if fresh.iter().any(|(known, _, _)| *known == id) {
+                    return Err(format!("{id}: the review gives two claims verdicts"));
+                }
+                if !matches!(verdict.as_str(), "PASS" | "FAIL") {
+                    return Err(format!(
+                        "{id}: claims verdict {verdict:?} is not PASS or FAIL"
+                    ));
+                }
+                if commit != self.head {
+                    return Err(format!(
+                        "{id}: claims Commit {commit:?} is not the reviewed HEAD {}",
+                        self.head
+                    ));
+                }
+                fresh.push((id, verdict, commit));
+            }
+            covered = Some(start..end);
+        }
+        let missing: Vec<&str> = self
+            .needing
+            .iter()
+            .filter(|id| !fresh.iter().any(|(known, _, _)| known == *id))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "the review gives no claims verdict for {}",
+                missing.join(", ")
+            ));
+        }
+        super::finalize_scope::rounds_review_room(&self.ledger, &self.head, || {
+            self.review_claims_gate_opens_no_round()
+        })?;
+        let table = merge_l3_verdicts(&self.rows, self.prior.as_deref(), &fresh);
+        // Without a verdict table the full table follows the requirements table.
+        let covered = covered.unwrap_or_else(|| {
+            let is_row = |line: &&str| line.trim_start().starts_with('|');
+            let first = lines.iter().position(is_row).unwrap_or(lines.len());
+            let end = lines[first..]
+                .iter()
+                .position(|line| !is_row(line))
+                .map_or(lines.len(), |length| first + length);
+            end..end
+        });
+        let mut payload: Vec<&str> = lines[..covered.start].to_vec();
+        if payload.last().is_some_and(|line| !line.trim().is_empty()) {
+            payload.push("");
+        }
+        payload.extend(table.lines());
+        if lines
+            .get(covered.end)
+            .is_some_and(|line| !line.trim().is_empty())
+        {
+            payload.push("");
+        }
+        payload.extend(&lines[covered.end..]);
+        Ok(format!("{}\n", payload.join("\n")))
+    }
+
+    /// Records the placed review in the round ledger. `rendered` is the prompt that holds it.
+    pub(crate) fn review_claims_record(&self, rendered: &str) -> Result<(), String> {
+        let block = finalize_review_block(rendered);
+        let unresolved: Vec<String> = review_claims_table(&block)
+            .ok_or("the placed review holds no claims table")?
+            .0
+            .into_iter()
+            .filter(|(_, verdict)| verdict != "PASS")
+            .map(|(id, _)| id)
+            .collect();
+        let verdict = if review_approves_landing(rendered) {
+            "PASS"
+        } else {
+            "REVISE"
+        };
+        super::finalize_scope::record_round_review(
+            &self.ledger,
+            self.plans.as_deref(),
+            &self.scope,
+            &self.head,
+            verdict,
+            &unresolved,
+            || self.review_claims_gate_opens_no_round(),
+        )
+    }
+}
+
+/// For a plan with a claims table, the placed review holds every claims row with a verdict.
+fn review_claims_complete(repo_root: &Path, prompt: &Path, text: &str) -> Result<(), String> {
+    let path = super::test_engine_selection::selection_claims_path(prompt);
+    let table = match std::fs::read_to_string(repo_root.join(&path)) {
+        Ok(table) => table,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("claims table {path} cannot be read: {error}")),
+    };
+    let rows = parse_claims(&table)
+        .map_err(|errors| format!("claims table {path} is invalid: {}", errors.join("; ")))?;
+    let block = finalize_review_block(text);
+    let judged = review_claims_table(&block).map_or_else(Vec::new, |(rows, _)| rows);
+    let missing: Vec<&str> = rows
+        .iter()
+        .filter(|row| {
+            !judged
+                .iter()
+                .any(|(id, verdict)| *id == row.id && matches!(verdict.as_str(), "PASS" | "FAIL"))
+        })
+        .map(|row| row.id.as_str())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the claims table of the review has no verdict for {}",
+            missing.join(", ")
+        ))
+    }
 }
 
 /// Record the dispatcher writes beside its review receipt.
@@ -2042,9 +2716,51 @@ fn finalize_review_block(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// A review approves landing when it has no `FAIL` cell and no blocking finding.
+/// The header of the table with the verdict of every claims row, which the binary writes.
+const REVIEW_CLAIMS_COLUMNS: [&str; 6] = ["ID", "Claim", "Code", "Proof", "Verdict", "Commit"];
+/// The header of the table that a dispatched reviewer returns.
+const REVIEW_VERDICT_COLUMNS: [&str; 3] = ["ID", "Verdict", "Commit"];
+
+/// The ID and verdict of each row of a claims verdict table, and the lines that it covers.
+type ReviewClaimsTable = (Vec<(String, String)>, std::ops::Range<usize>);
+
+/// The first claims verdict table of `lines`. A claim cell can hold a `|`, so the verdict is
+/// read from the end of its row.
+fn review_claims_table(lines: &[&str]) -> Option<ReviewClaimsTable> {
+    let start = lines
+        .iter()
+        .position(|line| split_md_row(line) == REVIEW_CLAIMS_COLUMNS)?;
+    let mut rows = Vec::new();
+    let mut end = start + 1;
+    while let Some(line) = lines.get(end).map(|line| line.trim()) {
+        if !line.starts_with('|') {
+            break;
+        }
+        end += 1;
+        if is_separator_md_row(line) {
+            continue;
+        }
+        let inner = line.strip_prefix('|').unwrap_or(line);
+        let inner = inner.strip_suffix('|').unwrap_or(inner);
+        let id = inner.split('|').next().unwrap_or_default().trim();
+        let verdict = inner.rsplit('|').nth(1).unwrap_or_default().trim();
+        rows.push((id.to_owned(), verdict.to_owned()));
+    }
+    Some((rows, start..end))
+}
+
+/// A review approves landing when it has no `FAIL` cell, no blocking finding and no claims row
+/// without a `PASS` verdict.
 fn review_approves_landing(review: &str) -> bool {
-    !finalize_review_block(review).iter().any(|line| {
+    let mut block = finalize_review_block(review);
+    if let Some((rows, covered)) = review_claims_table(&block) {
+        if rows.iter().any(|(_, verdict)| verdict != "PASS") {
+            return false;
+        }
+        // The claim cells quote documents, so no phrase of them is a finding.
+        block.drain(covered);
+    }
+    !block.iter().any(|line| {
         let plain = line.replace(['*', '`'], "").to_ascii_lowercase();
         plain.contains("blocking: yes")
             || (plain.trim_start().starts_with('|') && plain.contains("| fail — "))
@@ -3153,7 +3869,9 @@ fn is_canonical_execution_prompt(target_rel: &Path) -> bool {
 /// the repo root, write the receipt, and return the exit code from the receipt's
 /// pass-state.
 fn write_full_gate_receipt(repo: &Path, parsed: &Args, body: &str) -> std::io::Result<()> {
-    use super::report_capture::{begin, end, resolve_run, BeginInput, RunAssociation};
+    use super::report_capture::{
+        begin, end, resolve_run, retired_finalize_run, BeginInput, RunAssociation,
+    };
     use pipeline::report::{EvidenceRecord, EvidenceStore};
     use pipeline::usage::{digest_bytes, StoreError};
     use serde_json::json;
@@ -3163,7 +3881,12 @@ fn write_full_gate_receipt(repo: &Path, parsed: &Args, body: &str) -> std::io::R
         let preflight = resolve_receipt_path(Some(&parsed.target), None, "preflight.receipt.md")?;
         let run = match resolve_run(&common, &repo.join(preflight)) {
             RunAssociation::Bound(run) => run,
-            _ => return Ok(None),
+            // A retired run is reached through its success handoff, and a broken one is reported.
+            RunAssociation::None => match retired_finalize_run(repo, &parsed.target)? {
+                Some(run) => run,
+                None => return Ok(None),
+            },
+            RunAssociation::Unknown => return Ok(None),
         };
         let store = EvidenceStore::open(&common).map_err(|e| e.to_string())?;
         let mut operations = BTreeSet::new();
@@ -3325,7 +4048,36 @@ fn write_full_gate_receipt(repo: &Path, parsed: &Args, body: &str) -> std::io::R
     result
 }
 
+/// `finalize-check <plan-or-prompt> --retired-run`: names the retired run of this worktree from
+/// its verified success handoff. It writes nothing.
+fn retired_run_command(args: &[String]) -> ExitCode {
+    let target = match args {
+        [target, flag] | [flag, target] if flag == "--retired-run" && !target.starts_with("--") => {
+            PathBuf::from(target)
+        }
+        _ => {
+            eprintln!("gal finalize-check: --retired-run takes only the plan or prompt path");
+            return ExitCode::Usage;
+        }
+    };
+    let found = super::pipeline_execution::current_worktree_root()
+        .map_err(|error| error.to_string())
+        .and_then(|root| super::report_capture::retired_finalize_run(&root, &target));
+    match found {
+        Ok(Some(run)) => println!("run_id: {run}"),
+        Ok(None) => println!("retired_run: none"),
+        Err(error) => {
+            eprintln!("gal finalize-check: refused: {error}");
+            return ExitCode::Error;
+        }
+    }
+    ExitCode::Success
+}
+
 pub(crate) fn cmd_finalize_check(args: &[String]) -> ExitCode {
+    if args.iter().any(|arg| arg == "--retired-run") {
+        return retired_run_command(&args[1..]);
+    }
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--archive" | "--verify-archive"))
@@ -3356,9 +4108,20 @@ pub(crate) fn cmd_finalize_check(args: &[String]) -> ExitCode {
         }
     };
     if let Ok(common) = super::usage::git_common_dir_in(&repo_root) {
-        if let Err(error) =
-            super::report_capture::refuse_closed_worktree(&common, &repo_root, Some(&plan_scope))
-        {
+        let run = resolve_receipt_path(Some(&parsed.target), None, "preflight.receipt.md")
+            .ok()
+            .and_then(|receipt| {
+                match super::report_capture::resolve_run(&common, &repo_root.join(receipt)) {
+                    super::report_capture::RunAssociation::Bound(run) => Some(run),
+                    _ => None,
+                }
+            });
+        if let Err(error) = super::report_capture::refuse_closed_worktree(
+            &common,
+            &repo_root,
+            Some(&plan_scope),
+            run.as_deref(),
+        ) {
             eprintln!("gal finalize-check: refused: {error}");
             return ExitCode::Error;
         }
@@ -3398,6 +4161,9 @@ pub(crate) fn cmd_finalize_check(args: &[String]) -> ExitCode {
         }
     };
 
+    if parsed.landing_ready {
+        return landing_ready_command(&repo_root, &parsed, &target_text);
+    }
     if let Some(gate_head) = &parsed.integration_merge {
         return integration_merge_command(
             &repo_root,
@@ -3586,8 +4352,127 @@ pub(crate) fn cmd_finalize_check(args: &[String]) -> ExitCode {
     receipt.exit_code()
 }
 
+/// `--boundary pipeline-terminal`: `--archive` publishes the ZIP of one ended execution and
+/// removes its runtime files. `--verify-archive` reads that ZIP and writes nothing.
+fn terminal_archive_command(args: &[String]) -> ExitCode {
+    use super::report_capture::{
+        report_terminal_archive, request_terminal_archive, verify_run_archive, ArchiveIdentity,
+    };
+    struct TerminalRequest {
+        /// The prompt of an `--archive` request. Verification takes none.
+        target: Option<PathBuf>,
+        worktree: Option<PathBuf>,
+        identity: ArchiveIdentity,
+        abandon: bool,
+    }
+    let parsed = (|| -> Result<TerminalRequest, String> {
+        let mut values = std::collections::BTreeMap::new();
+        let (mut target, mut mode, mut abandon) = (None, None, false);
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--archive" | "--verify-archive" => {
+                    if mode.replace(arg.as_str()).is_some() {
+                        return Err("finalize-check modes are mutually exclusive".into());
+                    }
+                }
+                "--abandon" if !abandon => abandon = true,
+                "--run" | "--entry-operation" | "--source-worktree" | "--boundary" => {
+                    let value = it
+                        .next()
+                        .filter(|value| !value.starts_with("--"))
+                        .ok_or_else(|| format!("{arg} requires a value"))?;
+                    if values.insert(arg.as_str(), value.clone()).is_some() {
+                        return Err(format!("duplicate option {arg}"));
+                    }
+                }
+                other if !other.starts_with("--") && target.is_none() => {
+                    target = Some(PathBuf::from(other));
+                }
+                other => {
+                    return Err(format!(
+                        "{other} is not valid for the pipeline-terminal boundary"
+                    ))
+                }
+            }
+        }
+        if values.get("--boundary").map(String::as_str) != Some("pipeline-terminal") {
+            return Err("the pipeline-terminal boundary must be given once".into());
+        }
+        let identity = match (values.remove("--run"), values.remove("--entry-operation")) {
+            (Some(run), None) => ArchiveIdentity::Run(run),
+            (None, Some(operation)) => ArchiveIdentity::Entry(operation),
+            _ => return Err("exactly one of --run or --entry-operation is required".into()),
+        };
+        let worktree = values.remove("--source-worktree").map(PathBuf::from);
+        if worktree.as_ref().is_some_and(|path| !path.is_absolute()) {
+            return Err("an absolute source worktree is required".into());
+        }
+        let valid = match mode {
+            Some("--verify-archive") => target.is_none() && !abandon && worktree.is_some(),
+            Some(_) => {
+                target.is_some() && (!abandon || matches!(identity, ArchiveIdentity::Run(_)))
+            }
+            None => false,
+        };
+        if !valid {
+            return Err("pipeline-terminal takes --archive <prompt> with --run [--abandon] or --entry-operation, or --verify-archive with an absolute source worktree".into());
+        }
+        Ok(TerminalRequest {
+            target,
+            worktree,
+            identity,
+            abandon,
+        })
+    })();
+    let request = match parsed {
+        Ok(request) => request,
+        Err(error) => {
+            eprintln!("gal finalize-check: {error}");
+            return ExitCode::Usage;
+        }
+    };
+    let worktree = match request
+        .worktree
+        .map(Ok)
+        .unwrap_or_else(super::pipeline_execution::current_worktree_root)
+    {
+        Ok(worktree) => worktree,
+        Err(error) => {
+            eprintln!("gal finalize-check: refused: worktree unavailable: {error}");
+            return ExitCode::Error;
+        }
+    };
+    if let Some(target) = request.target {
+        let result =
+            request_terminal_archive(&worktree, &target, &request.identity, request.abandon);
+        return if report_terminal_archive(&target, &request.identity, result) {
+            ExitCode::Success
+        } else {
+            ExitCode::Error
+        };
+    }
+    match verify_run_archive(&worktree, &request.identity) {
+        Ok(archive) => {
+            println!("evidence_zip: {}", archive.path.display());
+            println!("evidence_zip_sha256: {}", archive.sha256);
+            ExitCode::Success
+        }
+        Err(error) => {
+            eprintln!("gal finalize-check: refused: {error}");
+            ExitCode::Error
+        }
+    }
+}
+
 fn archive_command(args: &[String]) -> ExitCode {
     use super::report_capture::{archive_sources, verify_archive, ArchiveRequest};
+    if args
+        .windows(2)
+        .any(|pair| pair[0] == "--boundary" && pair[1] == "pipeline-terminal")
+    {
+        return terminal_archive_command(args);
+    }
     let parsed = (|| -> Result<ArchiveRequest, String> {
         let mut values = std::collections::BTreeMap::new();
         let mut target = None;
@@ -3861,6 +4746,7 @@ mod tests {
             executable_sha256,
             plan_scope: None,
             coordinator_path: None,
+            success_handoff: None,
         }
     }
 
@@ -6238,5 +7124,656 @@ mod tests {
         assert!(!text.contains("BLOCKER"));
         let within = review_evidence_diff_section("aaa..bbb", &included[1..], &excluded);
         assert!(within.contains("    +z\n"), "{within}");
+    }
+
+    const UNIFIED_REVIEW_PROMPT: &str = ".dev/plans/review.prompt.md";
+
+    struct UnifiedReview {
+        temp: TempDir,
+    }
+
+    impl UnifiedReview {
+        fn unified_review_root(&self) -> &Path {
+            self.temp.path()
+        }
+
+        fn unified_review_prompt(&self) -> PathBuf {
+            self.temp.path().join(UNIFIED_REVIEW_PROMPT)
+        }
+
+        fn unified_review_git(&self, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .current_dir(self.temp.path())
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=no-hooks-here",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+
+        fn unified_review_write(&self, path: &str, text: &str) {
+            let target = self.temp.path().join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, text).unwrap();
+        }
+
+        fn unified_review_commit(&self) -> String {
+            self.unified_review_git(&["add", "-A"]);
+            self.unified_review_git(&["commit", "-q", "--allow-empty", "-m", "change"]);
+            self.unified_review_git(&["rev-parse", "HEAD"])
+        }
+
+        fn unified_review_load(&self, prompt_text: &str, head: &str) -> Option<ReviewClaims> {
+            review_claims_load(
+                self.unified_review_root(),
+                &self.unified_review_prompt(),
+                prompt_text,
+                head,
+            )
+            .unwrap()
+        }
+
+        fn unified_review_rounds(&self) -> Vec<serde_json::Value> {
+            super::super::finalize_scope::rounds_ledger_values(
+                self.unified_review_root(),
+                &self.unified_review_prompt(),
+            )
+            .unwrap()
+        }
+
+        /// Places the receipt of a review as the dispatcher does and records it.
+        fn unified_review_place(&self, claims: &ReviewClaims, receipt: &str) -> String {
+            let payload = claims.review_claims_payload(receipt).unwrap();
+            let rendered = pipeline::task_spec::render_finalize_review_writeback(
+                b"## Review Results\n",
+                payload.as_bytes(),
+            )
+            .unwrap();
+            let rendered = String::from_utf8(rendered).unwrap();
+            claims.review_claims_record(&rendered).unwrap();
+            rendered
+        }
+    }
+
+    /// A one-package workspace whose claims table has a row for a unit test, a row with a
+    /// rationale and a row for an integration test.
+    fn unified_review_repo() -> (UnifiedReview, String) {
+        let repo = UnifiedReview {
+            temp: TempDir::new().unwrap(),
+        };
+        repo.unified_review_git(&["init", "-q"]);
+        repo.unified_review_write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+        );
+        repo.unified_review_write(
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        repo.unified_review_write("crates/core/src/lib.rs", "pub mod count;\n");
+        repo.unified_review_write(
+            "crates/core/src/count.rs",
+            &["#[test]\n", "fn", " counts() {}\n"].concat(),
+        );
+        repo.unified_review_write(
+            "crates/core/tests/list.rs",
+            &["#[test]\n", "fn", " lists() {}\n"].concat(),
+        );
+        repo.unified_review_write("crates/core/src/pipe.rs", "// pipe\n");
+        repo.unified_review_write("crates/core/src/report.rs", "// report\n");
+        repo.unified_review_write(
+            ".dev/plans/review.claims.md",
+            "| ID | Document | Claim | Code | Proof |\n| --- | --- | --- | --- | --- |\n\
+             | C1 | README.md:1-1 | The tool counts rows. | crates/core/src/lib.rs | test: core count::counts |\n\
+             | C2 | README.md:2-2 | A blocking: yes finding stops \\| fail — it. | crates/core/src/pipe.rs | rationale: a design reason |\n\
+             | C3 | README.md:3-3 | The tool lists reports. | crates/core/src/report.rs | test: core lists |\n",
+        );
+        repo.unified_review_write(UNIFIED_REVIEW_PROMPT, "## Review Results\n");
+        repo.unified_review_write(".gitignore", "Cargo.lock\ntarget/\n.dev/pipeline/\n");
+        repo.unified_review_write(".dev/project.md", &unified_review_project("git --version"));
+        repo.unified_review_write(
+            "README.md",
+            "The tool counts rows.\nA blocking: yes finding stops | fail — it.\nThe tool lists reports.\n",
+        );
+        let head = repo.unified_review_commit();
+        (repo, head)
+    }
+
+    /// A project index whose authoritative command is `command`.
+    fn unified_review_project(command: &str) -> String {
+        format!(
+            "# Project\n\n<!-- gal:authoritative-check -->\n```json\n{{\"command\":[\"{command}\"]}}\n```\n"
+        )
+    }
+
+    /// Runs the finalize gate tests at HEAD and returns the round and the unit commands.
+    fn unified_review_gate(repo: &UnifiedReview) -> (Option<u32>, Vec<String>, bool) {
+        let (root, prompt) = (repo.unified_review_root(), repo.unified_review_prompt());
+        let (selection, planned) =
+            super::super::documentation_verification::select_finalize_planned(
+                root,
+                &prompt,
+                "## Review Results\n",
+                None,
+            )
+            .unwrap();
+        assert_eq!(selection.test_blocker, None);
+        let planned = planned.unwrap();
+        let commands = planned.unit_commands();
+        let launches = !planned.launches_nothing();
+        let rows = super::super::finalize_scope::run_planned_tests(root, &prompt, planned);
+        assert!(
+            rows.iter().all(|row| row.state == CheckState::Pass),
+            "{rows:?}"
+        );
+        (selection.round, commands, launches)
+    }
+
+    #[test]
+    fn unified_review_a_revision_fix_is_tested_before_the_next_review_is_recorded() {
+        let _guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (repo, _) = unified_review_repo();
+        repo.unified_review_git(&["branch", "-M", "main"]);
+        repo.unified_review_git(&["checkout", "-q", "-b", "feature"]);
+        repo.unified_review_write(
+            ".dev/project.md",
+            &unified_review_project("cargo test --workspace"),
+        );
+        // A changed test body selects that test, unlike a changed comment.
+        let write_test = |body: &str| {
+            repo.unified_review_write(
+                "crates/core/src/count.rs",
+                &["#[test]\n", "fn", " counts() { ", body, " }\n"].concat(),
+            );
+        };
+        write_test("let _first = 1;");
+        let gate = repo.unified_review_commit();
+        let (round, _, _) = unified_review_gate(&repo);
+        assert_eq!(round, Some(1));
+        let claims = repo
+            .unified_review_load("## Review Results\n", &gate)
+            .unwrap();
+        let revised = repo.unified_review_place(
+            &claims,
+            &unified_review_receipt(
+                &[
+                    ("C1", "PASS", &gate),
+                    ("C2", "FAIL", &gate),
+                    ("C3", "PASS", &gate),
+                ],
+                "",
+            ),
+        );
+        assert_eq!(
+            repo.unified_review_rounds()[0]["review"]["verdict"],
+            "REVISE"
+        );
+
+        // The fix is committed and reviewed again before the gate ran at its HEAD.
+        write_test("let _fixed = 2;");
+        let fixed = repo.unified_review_commit();
+        let claims = repo.unified_review_load(&revised, &fixed).unwrap();
+        let receipt = unified_review_receipt(&[("C1", "PASS", &fixed), ("C2", "PASS", &fixed)], "");
+        let error = claims.review_claims_payload(&receipt).unwrap_err();
+        assert!(
+            error.contains("run full-mode gal finalize-check"),
+            "{error}"
+        );
+        let error = claims.review_claims_record(&revised).unwrap_err();
+        assert!(
+            error.contains("run full-mode gal finalize-check"),
+            "{error}"
+        );
+        assert_eq!(repo.unified_review_rounds().len(), 1);
+
+        // The gate selects the fix diff in a new round instead of replaying an empty one.
+        let (round, commands, launches) = unified_review_gate(&repo);
+        assert_eq!(round, Some(2));
+        assert!(launches);
+        assert!(
+            commands.iter().any(|command| command.contains("count::")),
+            "{commands:?}"
+        );
+        // A new review loads its claims again, and the gate answer is read once for each load.
+        let claims = repo.unified_review_load(&revised, &fixed).unwrap();
+        let placed = repo.unified_review_place(&claims, &receipt);
+        let rounds = repo.unified_review_rounds();
+        assert_eq!(rounds.len(), 2, "{rounds:?}");
+        assert_eq!(rounds[1]["review"]["verdict"], "PASS");
+        assert!(!rounds[1]["units"].as_array().unwrap().is_empty());
+
+        // The gate selects nothing for a state change, so the review opens that round.
+        repo.unified_review_write(".dev/state.md", "state\n");
+        let state = repo.unified_review_commit();
+        let claims = repo.unified_review_load(&placed, &state).unwrap();
+        claims.review_claims_record(&placed).unwrap();
+        let rounds = repo.unified_review_rounds();
+        assert_eq!(rounds.len(), 3, "{rounds:?}");
+        assert_eq!(rounds[2]["head"], state.as_str());
+        assert_eq!(rounds[2]["toolchain"], "");
+    }
+
+    /// A review receipt with the verdict table rows `(ID, Verdict, Commit)`.
+    fn unified_review_receipt(rows: &[(&str, &str, &str)], finding: &str) -> String {
+        let mut table = String::new();
+        if !rows.is_empty() {
+            table.push_str("| ID | Verdict | Commit |\n| --- | --- | --- |\n");
+            for (id, verdict, commit) in rows {
+                table.push_str(&format!("| {id} | {verdict} | {commit} |\n"));
+            }
+        }
+        format!(
+            "### Finalize Review 2026-12-01\n\n| Requirement | L1 |\n| --- | --- |\n| R1 | PASS |\n\n{table}\n{finding}\n\nReview Independence: full\n"
+        )
+    }
+
+    fn unified_review_needing(claims: Option<ReviewClaims>) -> Vec<String> {
+        claims.unwrap().needing
+    }
+
+    #[test]
+    fn unified_review_a_plan_without_a_claims_table_is_unchanged() {
+        let (repo, _) = unified_review_repo();
+        std::fs::remove_file(
+            repo.unified_review_root()
+                .join(".dev/plans/review.claims.md"),
+        )
+        .unwrap();
+        let head = repo.unified_review_commit();
+        assert!(repo.unified_review_load("", &head).is_none());
+        let complete = review_claims_complete(
+            repo.unified_review_root(),
+            &repo.unified_review_prompt(),
+            "",
+        );
+        assert_eq!(complete, Ok(()));
+    }
+
+    #[test]
+    fn unified_review_changed_paths_start_at_the_last_reviewed_round() {
+        let (repo, first) = unified_review_repo();
+        let claims = repo.unified_review_load("", &first).unwrap();
+        assert_eq!(claims.needing, ["C1", "C2", "C3"]);
+        let instruction = claims.review_claims_instruction();
+        assert!(
+            instruction.contains("| C1 |")
+                && instruction.contains("| C3 |")
+                && instruction.contains(&first),
+            "{instruction}"
+        );
+        let placed = repo.unified_review_place(
+            &claims,
+            &unified_review_receipt(
+                &[
+                    ("C1", "PASS", &first),
+                    ("C2", "PASS", &first),
+                    ("C3", "PASS", &first),
+                ],
+                "",
+            ),
+        );
+        assert!(
+            !placed.contains("| ID | Verdict | Commit |")
+                && placed.contains("| ID | Claim | Code | Proof | Verdict | Commit |"),
+            "{placed}"
+        );
+        let rounds = repo.unified_review_rounds();
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        assert_eq!(rounds[0]["head"], first.as_str());
+        assert_eq!(rounds[0]["review"]["verdict"], "PASS");
+
+        // A test file changes before a round without a review, and nothing changes after it.
+        repo.unified_review_write(
+            "crates/core/tests/list.rs",
+            &["#[test]\n", "fn", " lists() { }\n"].concat(),
+        );
+        let second = repo.unified_review_commit();
+        let third = repo.unified_review_commit();
+        let ledger = super::super::finalize_scope::rounds_ledger_resolve(
+            repo.unified_review_root(),
+            &repo.unified_review_prompt(),
+            None,
+        )
+        .unwrap()
+        .path;
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        let mut unreviewed = value["rounds"][0].clone();
+        unreviewed.as_object_mut().unwrap().remove("review");
+        unreviewed["round"] = 2.into();
+        unreviewed["head"] = second.clone().into();
+        value["rounds"].as_array_mut().unwrap().push(unreviewed);
+        std::fs::write(&ledger, value.to_string()).unwrap();
+        let claims = repo.unified_review_load(&placed, &third).unwrap();
+        assert_eq!(claims.needing, ["C3"]);
+        let instruction = claims.review_claims_instruction();
+        assert!(
+            instruction.contains("| C3 |")
+                && !instruction.contains("| C1 |")
+                && !instruction.contains("| C2 |")
+                && !instruction.contains("PASS |")
+                && instruction.contains("other 2 claims row(s)"),
+            "{instruction}"
+        );
+        let replaced = repo.unified_review_place(
+            &claims,
+            &unified_review_receipt(&[("C3", "PASS", &third)], ""),
+        );
+        assert!(
+            replaced.contains(&format!("| PASS | {first} |"))
+                && replaced.contains(&format!("| PASS | {third} |")),
+            "{replaced}"
+        );
+
+        // A changed code file and a changed unit test file select their rows.
+        repo.unified_review_write("crates/core/src/pipe.rs", "// changed\n");
+        repo.unified_review_write(
+            "crates/core/src/count.rs",
+            &["#[test]\n", "fn", " counts() { }\n"].concat(),
+        );
+        let fourth = repo.unified_review_commit();
+        assert_eq!(
+            unified_review_needing(repo.unified_review_load(&replaced, &fourth)),
+            ["C1", "C2"]
+        );
+        let in_process = replaced.replace(
+            "Review Independence: full",
+            "Review Independence: DEGRADED_SAME_RUNTIME",
+        );
+        let claims = repo.unified_review_load(&in_process, &fourth).unwrap();
+        assert_eq!(claims.needing, ["C1", "C2", "C3"]);
+        let whole = claims.review_claims_in_process();
+        assert!(
+            whole.contains("| ID | Claim | Code | Proof | Verdict | Commit |")
+                && whole.contains("Nothing is carried forward"),
+            "{whole}"
+        );
+    }
+
+    #[test]
+    fn unified_review_a_row_whose_code_names_no_file_is_compared_again() {
+        let (repo, _) = unified_review_repo();
+        let table = std::fs::read_to_string(
+            repo.unified_review_root()
+                .join(".dev/plans/review.claims.md"),
+        )
+        .unwrap()
+        .replace("| crates/core/src/report.rs |", "| the report list |");
+        repo.unified_review_write(".dev/plans/review.claims.md", &table);
+        let first = repo.unified_review_commit();
+        let claims = repo.unified_review_load("", &first).unwrap();
+        let placed = repo.unified_review_place(
+            &claims,
+            &unified_review_receipt(
+                &[
+                    ("C1", "PASS", &first),
+                    ("C2", "PASS", &first),
+                    ("C3", "PASS", &first),
+                ],
+                "",
+            ),
+        );
+        let later = repo.unified_review_commit();
+        assert_eq!(
+            unified_review_needing(repo.unified_review_load(&placed, &later)),
+            ["C3"]
+        );
+    }
+
+    #[test]
+    fn unified_review_a_failed_row_stays_in_the_spec_and_in_the_ledger() {
+        let (repo, first) = unified_review_repo();
+        let claims = repo.unified_review_load("", &first).unwrap();
+        let placed = repo.unified_review_place(
+            &claims,
+            &unified_review_receipt(
+                &[
+                    ("C1", "PASS", &first),
+                    ("C2", "FAIL", &first),
+                    ("C3", "PASS", &first),
+                ],
+                "",
+            ),
+        );
+        assert!(!review_approves_landing(&placed), "{placed}");
+        let rounds = repo.unified_review_rounds();
+        assert_eq!(
+            rounds[0]["review"],
+            serde_json::json!({"verdict":"REVISE","unresolved":["C2"],"head":first})
+        );
+        let second = repo.unified_review_commit();
+        let claims = repo.unified_review_load(&placed, &second).unwrap();
+        assert_eq!(claims.needing, ["C2"]);
+        // A passing table does not approve a blocking finding.
+        let blocked = repo.unified_review_place(
+            &claims,
+            &unified_review_receipt(
+                &[("C2", "PASS", &second)],
+                "- FINDING-001 (HIGH, blocking: yes): broken.",
+            ),
+        );
+        assert!(!review_approves_landing(&blocked), "{blocked}");
+        let rounds = repo.unified_review_rounds();
+        assert_eq!(rounds.len(), 2, "{rounds:?}");
+        assert_eq!(
+            rounds[1]["review"],
+            serde_json::json!({"verdict":"REVISE","unresolved":[],"head":second})
+        );
+        // The phrases that a claim quotes are no finding.
+        let approved = blocked.replace("blocking: yes): broken", "blocking: no): fixed");
+        assert!(review_approves_landing(&approved), "{approved}");
+    }
+
+    #[test]
+    fn unified_review_a_missing_or_wrong_row_is_a_format_error() {
+        let (repo, head) = unified_review_repo();
+        let claims = repo.unified_review_load("", &head).unwrap();
+        let full = [
+            ("C1", "PASS", head.as_str()),
+            ("C2", "PASS", head.as_str()),
+            ("C3", "PASS", head.as_str()),
+        ];
+        let with = |row: usize, value: (&'static str, &'static str, &str)| {
+            let mut rows: Vec<(&str, &str, &str)> = full.to_vec();
+            rows[row] = value;
+            unified_review_receipt(&rows, "")
+        };
+        let twice = unified_review_receipt(&full, "| ID | Verdict | Commit |");
+        let written =
+            unified_review_receipt(&full, "| ID | Claim | Code | Proof | Verdict | Commit |");
+        for (receipt, expected) in [
+            (unified_review_receipt(&full[..2], ""), "verdict for C3"),
+            (unified_review_receipt(&[], ""), "verdict for C1, C2, C3"),
+            (with(1, ("C2", "N/A", &head)), "not PASS or FAIL"),
+            (with(1, ("C2", "pass", &head)), "not PASS or FAIL"),
+            (with(2, ("C3", "PASS", "abc")), "not the reviewed HEAD"),
+            (with(2, ("C9", "PASS", &head)), "not asked for"),
+            (with(2, ("C1", "PASS", &head)), "two claims verdicts"),
+            (twice, "more than one claims verdict table"),
+            (written, "only gal writes"),
+        ] {
+            let error = claims.review_claims_payload(&receipt).unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        assert!(repo.unified_review_rounds().is_empty());
+    }
+
+    #[test]
+    fn unified_review_a_merge_step_keeps_the_comparison_start_at_the_reviewed_head() {
+        let _guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (repo, first) = unified_review_repo();
+        let claims = repo.unified_review_load("", &first).unwrap();
+        let placed = repo.unified_review_place(
+            &claims,
+            &unified_review_receipt(
+                &[
+                    ("C1", "PASS", &first),
+                    ("C2", "PASS", &first),
+                    ("C3", "PASS", &first),
+                ],
+                "",
+            ),
+        );
+        // The integration branch brings in a change of the file that C2 cites.
+        repo.unified_review_write("crates/core/src/pipe.rs", "// merged\n");
+        let merged = repo.unified_review_commit();
+        let (root, prompt) = (repo.unified_review_root(), repo.unified_review_prompt());
+        let planned =
+            super::super::finalize_scope::merge_tests(root, &prompt, "", &first, &first, &merged)
+                .unwrap();
+        let rows = super::super::finalize_scope::run_planned_tests(root, &prompt, planned);
+        assert!(
+            rows.iter().all(|row| row.state == CheckState::Pass),
+            "{rows:?}"
+        );
+        let rounds = repo.unified_review_rounds();
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        assert_eq!(rounds[0]["head"], merged.as_str());
+        assert_eq!(rounds[0]["review"]["head"], first.as_str());
+        assert_eq!(
+            unified_review_needing(repo.unified_review_load(&placed, &merged)),
+            ["C2"]
+        );
+        // A record without a reviewed HEAD compares every row.
+        let ledger = super::super::finalize_scope::rounds_ledger_resolve(root, &prompt, None)
+            .unwrap()
+            .path;
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        value["rounds"][0]["review"]
+            .as_object_mut()
+            .unwrap()
+            .remove("head");
+        std::fs::write(&ledger, value.to_string()).unwrap();
+        assert_eq!(
+            unified_review_needing(repo.unified_review_load(&placed, &merged)),
+            ["C1", "C2", "C3"]
+        );
+    }
+
+    #[test]
+    fn review_claims_load_starts_at_the_own_member_review() {
+        let _guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (repo, first) = unified_review_repo();
+        // A feature branch with two plans, which share one ledger.
+        repo.unified_review_git(&["branch", "-m", "main"]);
+        repo.unified_review_git(&["checkout", "-q", "-b", "feature"]);
+        let prompt = format!(
+            "## Tasks\n\n- [x] {} \u{2014} done. *({first})*\n\n## Review Results\n",
+            tid(1)
+        );
+        repo.unified_review_write(UNIFIED_REVIEW_PROMPT, &prompt);
+        repo.unified_review_write(".dev/plans/other.prompt.md", &prompt);
+        let head = repo.unified_review_commit();
+        let claims = repo.unified_review_load("", &head).unwrap();
+        let plans = vec!["other".to_owned(), "review".to_owned()];
+        assert_eq!(claims.plans.as_deref(), Some(plans.as_slice()));
+        let placed = repo.unified_review_place(
+            &claims,
+            &unified_review_receipt(
+                &[
+                    ("C1", "PASS", &head),
+                    ("C2", "PASS", &head),
+                    ("C3", "PASS", &head),
+                ],
+                "",
+            ),
+        );
+        // The other plan is reviewed at a later commit, which changes the file that C2 cites.
+        repo.unified_review_write("crates/core/src/pipe.rs", "// changed\n");
+        let second = repo.unified_review_commit();
+        super::super::finalize_scope::record_round_review(
+            &claims.ledger,
+            Some(&plans),
+            "other",
+            &second,
+            "PASS",
+            &[],
+            || Ok(true),
+        )
+        .unwrap();
+        let rounds = repo.unified_review_rounds();
+        assert_eq!(rounds[0]["reviews"]["review"]["head"], head.as_str());
+        assert_eq!(rounds[1]["reviews"]["other"]["head"], second.as_str());
+        assert!(rounds[0].get("review").is_none(), "{rounds:?}");
+        // The comparison starts at the own review, so the change since then is found.
+        assert_eq!(
+            unified_review_needing(repo.unified_review_load(&placed, &second)),
+            ["C2"]
+        );
+    }
+
+    #[test]
+    fn unified_review_a_full_ledger_refuses_the_review_before_placement() {
+        let (repo, head) = unified_review_repo();
+        let claims = repo.unified_review_load("", &head).unwrap();
+        for round in ["one", "two", "three"] {
+            super::super::finalize_scope::record_round_review(
+                &claims.ledger,
+                None,
+                "plan",
+                round,
+                "PASS",
+                &[],
+                || Ok(true),
+            )
+            .unwrap();
+        }
+        let receipt = unified_review_receipt(
+            &[
+                ("C1", "PASS", &head),
+                ("C2", "PASS", &head),
+                ("C3", "PASS", &head),
+            ],
+            "",
+        );
+        let error = claims.review_claims_payload(&receipt).unwrap_err();
+        assert!(error.contains("cannot open another one"), "{error}");
+    }
+
+    #[test]
+    fn unified_review_the_shape_check_needs_every_claims_row() {
+        let tmp = TempDir::new().unwrap();
+        write_resolvable_fn(&tmp, "probe_one_behavior");
+        let table = "| ID | Document | Claim | Code | Proof |\n| --- | --- | --- | --- | --- |\n\
+             | C1 | README.md:1-1 | One. | a.rs | rationale: r |\n\
+             | C2 | README.md:2-2 | Two. | b.rs | rationale: r |\n";
+        let header = "| ID | Claim | Code | Proof | Verdict | Commit |\n| --- | --- | --- | --- | --- | --- |\n";
+        let one = "| C1 | One. | a.rs | rationale: r | PASS | abc |\n";
+        let two = "| C2 | Two. | b.rs | rationale: r | FAIL | abc |\n";
+        let empty = "| C2 | Two. | b.rs | rationale: r |  |  |\n";
+        std::fs::create_dir_all(tmp.path().join(".dev/plans")).unwrap();
+        std::fs::write(tmp.path().join(".dev/plans/demo.claims.md"), table).unwrap();
+        for rows in [
+            String::new(),
+            format!("{header}{one}"),
+            format!("{header}{one}{empty}"),
+        ] {
+            let body = format!("{VALID_REVIEW_BODY}\n{rows}");
+            let prompt = write_prompt_with_review(&tmp, &body);
+            let out = check_finalize_review_shape(&prompt, tmp.path());
+            assert_eq!(out.state, CheckState::Fail, "{rows}");
+            assert!(out.summary.contains("no verdict for"), "{}", out.summary);
+        }
+        let body = format!("{VALID_REVIEW_BODY}\n{header}{one}{two}");
+        let prompt = write_prompt_with_review(&tmp, &body);
+        let out = check_finalize_review_shape(&prompt, tmp.path());
+        assert_eq!(out.state, CheckState::Pass, "{}", out.summary);
     }
 }

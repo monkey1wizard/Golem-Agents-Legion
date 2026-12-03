@@ -10,6 +10,33 @@ use gal_engine::ExitCode;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// The largest prompt in bytes that prompt generation may produce.
+pub(crate) const PROMPT_GENERATION_LIMIT: usize = 262_144;
+/// The largest prompt in bytes that a pipeline may execute.
+pub(crate) const PROMPT_RUNTIME_LIMIT: usize = 1_048_576;
+
+/// The `prompt-size` row of a prompt of `bytes` bytes under `limit`. No format repair covers it,
+/// so a failed row belongs to the owner.
+pub(crate) fn prompt_size_check(bytes: usize, limit: usize) -> CheckOutcome {
+    let (state, summary) = if bytes > limit {
+        (
+            CheckState::Fail,
+            format!("prompt is {bytes} bytes, over the limit of {limit} bytes; the owner shrinks the prompt"),
+        )
+    } else {
+        (
+            CheckState::Pass,
+            format!("prompt is {bytes} bytes, limit {limit} bytes"),
+        )
+    };
+    CheckOutcome {
+        name: "prompt-size".into(),
+        command: None,
+        state,
+        summary,
+    }
+}
+
 struct Args {
     prompt: PathBuf,
     receipt: PathBuf,
@@ -656,6 +683,7 @@ pub(crate) fn cmd_prompt_check(args: &[String]) -> ExitCode {
     let raw = std::fs::read(&parsed.prompt).unwrap_or_default();
     let prompt_text = String::from_utf8(raw.clone()).unwrap_or_default();
     let mut checks = run_checks(&prompt_text);
+    checks.push(prompt_size_check(raw.len(), PROMPT_GENERATION_LIMIT));
     if let Some(check) = criterion_source_parity(&prompt_text, &parsed.prompt) {
         checks.push(check);
     }
@@ -734,6 +762,125 @@ pub(crate) fn cmd_prompt_check(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unified_prompt_size_rows_pass_at_each_limit_and_fail_one_byte_over() {
+        for limit in [super::PROMPT_GENERATION_LIMIT, super::PROMPT_RUNTIME_LIMIT] {
+            let at = super::prompt_size_check(limit, limit);
+            assert_eq!(at.name, "prompt-size");
+            assert_eq!(at.state, super::CheckState::Pass, "{}", at.summary);
+            let over = super::prompt_size_check(limit + 1, limit);
+            assert_eq!(over.state, super::CheckState::Fail);
+            for expected in [(limit + 1).to_string(), limit.to_string()] {
+                assert!(over.summary.contains(&expected), "{}", over.summary);
+            }
+        }
+        assert_eq!(super::PROMPT_GENERATION_LIMIT, 262_144);
+        assert_eq!(super::PROMPT_RUNTIME_LIMIT, 1_048_576);
+    }
+
+    #[test]
+    fn unified_prompt_size_each_gate_receipt_states_the_row_at_and_over_its_limit() {
+        let _guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=no-hooks-here",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        std::fs::create_dir_all(root.join(".dev/plans")).unwrap();
+        let prompt = ".dev/plans/size.prompt.md";
+        let old = std::env::current_dir().unwrap();
+        std::env::set_current_dir(root).unwrap();
+        let outcome = std::panic::catch_unwind(|| {
+            type Gate = fn(&[String]) -> super::ExitCode;
+            let gates: [(&str, Gate, &[&str], usize); 3] = [
+                (
+                    "prompt-check",
+                    super::cmd_prompt_check,
+                    &[],
+                    super::PROMPT_GENERATION_LIMIT,
+                ),
+                (
+                    "pipeline-preflight",
+                    crate::commands::pipeline_preflight::cmd_pipeline_preflight,
+                    &[],
+                    super::PROMPT_RUNTIME_LIMIT,
+                ),
+                (
+                    "pipeline-converge-check",
+                    crate::commands::converge_check::cmd_pipeline_converge_check,
+                    &["--task", "absent"],
+                    super::PROMPT_RUNTIME_LIMIT,
+                ),
+            ];
+            for (name, gate, extra, limit) in gates {
+                for (size, state) in [(limit, "pass"), (limit + 1, "fail")] {
+                    let mut body = String::from("# Size\n\n");
+                    body.push_str(&"x".repeat(size - body.len()));
+                    std::fs::write(prompt, &body).unwrap();
+                    let receipt = format!("{name}-{size}.receipt.md");
+                    let mut args = vec![
+                        name.to_owned(),
+                        prompt.to_owned(),
+                        "--receipt".to_owned(),
+                        receipt.clone(),
+                    ];
+                    args.extend(extra.iter().map(|arg| arg.to_string()));
+                    gate(&args);
+                    let text = std::fs::read_to_string(&receipt)
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    let row = text
+                        .lines()
+                        .find(|line| line.starts_with("| prompt-size |"))
+                        .unwrap_or_else(|| panic!("{name} has no row: {text}"));
+                    assert!(
+                        row.starts_with(&format!("| prompt-size | {state} |"))
+                            && row.contains(&size.to_string())
+                            && row.contains(&limit.to_string()),
+                        "{name}: {row}"
+                    );
+                    let owner = "- prompt-size: owner (repair_id: none)";
+                    assert_eq!(text.contains(owner), state == "fail", "{name}: {text}");
+                    if state == "fail" {
+                        assert!(text.contains("overall: fail"), "{name}: {text}");
+                    }
+                    assert_eq!(
+                        row.contains("prompt-size-exceeded"),
+                        state == "fail" && name == "pipeline-converge-check",
+                        "{name}: {row}"
+                    );
+                }
+            }
+        });
+        std::env::set_current_dir(old).unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     #[test]
     fn gate_scope_uses_resolved_target() {
         let captured =

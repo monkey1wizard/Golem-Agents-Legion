@@ -73,7 +73,7 @@ Use **only when a plan explicitly flags a performance target** (e.g. `TP-NN` lat
 1. **Read Test Plan**: Extract `## Test Plan` from active plan. Draft focused plan if absent.
 2. **Start App & Session**: Identify URL, start app, select route (Playwright MCP / Chrome DevTools MCP / Native Playwright). Use browser/session tooling for auth.
 3. **Execute Scenarios**: Navigate, record route used, mark PASS/FAIL/BLOCKED, record mismatch.
-4. **Fix Loop (Confirmed FAILs)**: Unless --report-only: collect every failure from gal test-run --mode task before editing, then apply one batch fix. Rerun only the prior failures and the fix-diff-affected tests with gal test-run --mode failures. Add regression test.
+4. **Fix Loop (Confirmed FAILs)**: Unless --report-only: collect every failure from gal test-run --mode task before editing, then apply one batch fix. Rerun only the prior failures and the fix-diff-affected tests with gal test-run --mode failures. In failures mode, `--base` is the head of the previous run record, and an incomplete previous record reruns in task mode. Add regression test.
 5. **Edge Sweep**: Check empty states, validation errors, network states, mobile viewport.
 6. **Health Score**: `Health Score = (PASS / (PASS + FAIL + BLOCKED)) * 100` (subtract 5 per BLOCKED).
 
@@ -129,6 +129,7 @@ Timing: [each executed command, its duration, and unit; NotRun for commands owne
 #### Not Tested
 
 - [What was skipped, why, testability concerns]
+- The path of every run.json note whose detail starts with `finalize:`. The first finalize round selects each of these paths.
 ```
 
 On any test failure or implementation contract conflict during pipeline execution, provide exact command output, observed versus expected behavior, and test IDs in the injected receipt. Do not self-classify or resolve the conflict.

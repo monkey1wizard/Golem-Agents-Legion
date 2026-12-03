@@ -10,8 +10,8 @@
 //! directory `gal pipeline` scopes dispatch logs under) is scanned for `.log` files
 //! whose exact `task_id:` header matches the nominated task. V2 headers are also
 //! checked against the current plan scope and prompt before classification. Each required
-//! phase (`implement`/`test`/`audit` — `verify` is orchestrator-only and never
-//! dispatched) is classified from its LATEST attempt (by the collision-safe,
+//! phase (from `implement`/`test`/`audit` as the AUDIT decision of the task selects —
+//! `verify` is orchestrator-only and never dispatched) is classified from its LATEST attempt (by the collision-safe,
 //! fixed-width, chronologically-sortable filename token) into exactly one of three
 //! outcome literals: no attempt at all → `in-conversation`; latest `terminal_state:
 //! completed` → `dispatch-offload`; latest terminal but non-completed, when the
@@ -41,7 +41,8 @@ use std::path::{Path, PathBuf};
 /// `docs/architecture.md`'s verify-independence policy) and `green-rerun`
 /// (the exact green rerun, evidenced by a receipt rather than a log).
 ///
-/// The legacy lane requires implement, test, and audit attempt evidence.
+/// A task that needs AUDIT and has no documentation evidence requires implement,
+/// test, and audit attempt evidence.
 const DISPATCH_PHASES_LEGACY: [&str; 3] = ["implement", "test", "audit"];
 
 /// Select the dispatch phases that carry attempt-log evidence for one task.
@@ -58,15 +59,262 @@ pub(crate) fn dispatch_phases_for(
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent);
-    if repo.is_some_and(|repo| {
+    let documented = repo.is_some_and(|repo| {
         matches!(
             super::documentation_verification::verified_task(repo, prompt_path, prompt_text, task),
             Some(Ok(_))
         )
-    }) {
-        return &["implement", "audit"];
+    });
+    let audited = prompt_audit_requirement(prompt_path, prompt_text, task).required;
+    match (documented, audited) {
+        (true, true) => &["implement", "audit"],
+        (true, false) => &["implement"],
+        (false, true) => &DISPATCH_PHASES_LEGACY,
+        (false, false) => &["implement", "test"],
     }
-    &DISPATCH_PHASES_LEGACY
+}
+
+/// Whether one task owes AUDIT evidence. Protected Paths are read at the base
+/// commits of the task, and a cause that prevents a read requires AUDIT.
+pub(crate) fn audit_requirement_for(
+    repo: &Path,
+    prompt_text: &str,
+    task: &str,
+) -> pipeline::task_spec::AuditRequirement {
+    let protected = audit_base_commits(repo, prompt_text, task).and_then(|bases| {
+        let mut entries = Vec::new();
+        for base in bases {
+            for entry in super::quickfix_check::protected_paths_at(repo, &base)? {
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
+            }
+        }
+        Ok(entries)
+    });
+    pipeline::task_spec::audit_requirement(
+        prompt_text,
+        task,
+        protected.as_deref().map_err(|cause| cause.as_str()),
+    )
+}
+
+/// The full SHA of each commit whose Protected Paths bind a task. The active task records the
+/// commit it started from in `Status`. A closed task has no such record, so it takes the first
+/// parent of its commit note. Both also take the base of the integration branch, which no commit
+/// of the plan precedes, so an entry that the plan removed still counts. The decision is the same
+/// before and after the task closes.
+fn audit_base_commits(repo: &Path, prompt_text: &str, task: &str) -> Result<Vec<String>, String> {
+    let active = matches!(
+        current_task_value(prompt_text),
+        CurrentTaskValue::Active(current) if current == task
+    );
+    let resolve = |revision: String| {
+        super::quickfix_check::run_git(
+            repo,
+            &["rev-parse", "--verify", &format!("{revision}^{{commit}}")],
+        )
+        .map(|resolved| String::from_utf8_lossy(&resolved).trim().to_owned())
+        .map_err(|error| format!("cannot resolve the base commit {revision}: {error}"))
+    };
+    let primary = if active {
+        let revision = prompt_text
+            .lines()
+            .skip_while(|line| line.trim_end() != "## Status")
+            .skip(1)
+            .take_while(|line| !line.starts_with("## "))
+            .find_map(|line| line.trim().strip_prefix("Task Base Commit:"))
+            .map(str::trim)
+            .filter(|value| {
+                (7..=64).contains(&value.len())
+                    && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            .ok_or("Status has no readable Task Base Commit")?
+            .to_owned();
+        resolve(revision)?
+    } else {
+        let note = check_task_commit(task, prompt_text, repo);
+        if note.state != CheckState::Pass {
+            return Err(note.summary);
+        }
+        let hash = task_final_commit(prompt_text, task)
+            .ok_or_else(|| format!("{task} has no commit note"))?;
+        resolve(format!("{hash}^1"))?
+    };
+    let branch = super::integration_branch::declared(prompt_text)?;
+    let common = super::integration_branch::protected_paths_base(repo, &branch)?;
+    Ok(vec![primary, common])
+}
+
+/// The value of a `Status` field of the prompt. The scan holds to the `## Status` section.
+fn status_value(text: &str, field: &str) -> Option<String> {
+    text.lines()
+        .skip_while(|line| line.trim_end() != "## Status")
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .find_map(|line| line.trim().strip_prefix(field))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// The lines that a patch of one document holds on its new side, as runs `path:start-end`.
+///
+/// A patch that holds content but no hunk header is an error, because a diff that git changed by a
+/// configuration would otherwise read as no change at all. A patch that only names metadata, such
+/// as a mode change, holds no line.
+fn audit_runs_from_patch(path: &str, patch: &str) -> Result<Vec<String>, String> {
+    let metadata = [
+        "diff --git ",
+        "old mode ",
+        "new mode ",
+        "index ",
+        "deleted file mode ",
+        "new file mode ",
+        "Binary files ",
+    ];
+    let mut lines = std::collections::BTreeSet::new();
+    let mut headers = 0;
+    for header in patch.lines().filter(|line| line.starts_with("@@ ")) {
+        headers += 1;
+        let added = header
+            .split(' ')
+            .nth(2)
+            .and_then(|range| range.strip_prefix('+'))
+            .and_then(|range| {
+                let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+                Some((start.parse::<usize>().ok()?, count.parse::<usize>().ok()?))
+            })
+            .ok_or_else(|| format!("git diff gave an unknown hunk header for {path}: {header}"))?;
+        // A hunk that only deletes has no line on the new side.
+        lines.extend(added.0..added.0 + added.1);
+    }
+    let content = patch
+        .lines()
+        .any(|line| !line.is_empty() && !metadata.iter().any(|name| line.starts_with(name)));
+    if headers == 0 && content {
+        return Err(format!(
+            "git diff of {path} holds content but no hunk header, so its changed lines are unknown"
+        ));
+    }
+    let mut runs = Vec::new();
+    let mut run: Option<(usize, usize)> = None;
+    for line in lines {
+        run = match run {
+            Some((start, end)) if end + 1 == line => Some((start, line)),
+            Some((start, end)) => {
+                runs.push(format!("{path}:{start}-{end}"));
+                Some((line, line))
+            }
+            None => Some((line, line)),
+        };
+    }
+    if let Some((start, end)) = run {
+        runs.push(format!("{path}:{start}-{end}"));
+    }
+    Ok(runs)
+}
+
+/// The runs of consecutive changed lines of one document between two commits, as `path:start-end`.
+/// The diff uses `SELECTION_DIFF_FLAGS`, so no git configuration changes its lines or its paths.
+fn audit_document_runs(
+    repo: &Path,
+    base: &str,
+    last: &str,
+    path: &str,
+) -> Result<Vec<String>, String> {
+    let spec = format!(":(top,literal){path}");
+    let mut args = vec!["diff", "-U0", "--text", "--inter-hunk-context=0"];
+    args.extend(super::test_engine_selection::SELECTION_DIFF_FLAGS);
+    args.extend([base, last, "--", spec.as_str()]);
+    let patch = super::quickfix_check::run_git(repo, &args)
+        .map_err(|error| format!("cannot diff {path} between {base} and {last}: {error}"))?;
+    audit_runs_from_patch(path, &String::from_utf8_lossy(&patch))
+}
+
+/// The fixed input of the AUDIT receipt of the task that the prompt `Status` names: the files of
+/// `Task Base Commit..Task Final Commit` with `--no-renames`, so a renamed file has a row for its
+/// old and its new path. With `PROSE_AUDIT: required`, it also holds the runs of changed lines of
+/// every English Markdown document of that diff. A commit that cannot be resolved is an error, so a
+/// receipt is never accepted against an unknown scope.
+pub(crate) fn audit_scope_for(
+    repo: &Path,
+    prompt_text: &str,
+) -> Result<pipeline::task_spec::AuditScope, String> {
+    let commit = |field: &str| -> Result<String, String> {
+        let value = status_value(prompt_text, field)
+            .filter(|value| {
+                (7..=64).contains(&value.len())
+                    && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            .ok_or_else(|| format!("Status has no readable {field}"))?;
+        super::quickfix_check::run_git(
+            repo,
+            &["rev-parse", "--verify", &format!("{value}^{{commit}}")],
+        )
+        .map(|resolved| String::from_utf8_lossy(&resolved).trim().to_owned())
+        .map_err(|error| format!("cannot resolve {field} {value}: {error}"))
+    };
+    let base = commit("Task Base Commit:")?;
+    let last = commit("Task Final Commit:")?;
+    let mut list_args = vec!["diff", "--name-only", "-z"];
+    list_args.extend(super::test_engine_selection::SELECTION_DIFF_FLAGS);
+    list_args.extend([base.as_str(), last.as_str(), "--"]);
+    let listed = super::quickfix_check::run_git(repo, &list_args)
+        .map_err(|error| format!("cannot list the files of {base}..{last}: {error}"))?;
+    let mut files: Vec<String> = String::from_utf8_lossy(&listed)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+    files.sort();
+    let prose_ranges = if pipeline::task_spec::prose_audit_declared(prompt_text) {
+        let mut ranges = Vec::new();
+        for path in files
+            .iter()
+            .filter(|path| pipeline::task_spec::is_english_markdown_path(path))
+        {
+            ranges.extend(audit_document_runs(repo, &base, &last, path)?);
+        }
+        Some(ranges)
+    } else {
+        None
+    };
+    Ok(pipeline::task_spec::AuditScope {
+        files,
+        prose_ranges,
+    })
+}
+
+/// The AUDIT decision for the repository that holds the prompt in `.dev/plans/`.
+pub(crate) fn prompt_audit_requirement(
+    prompt_path: &Path,
+    prompt_text: &str,
+    task: &str,
+) -> pipeline::task_spec::AuditRequirement {
+    match prompt_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        Some(repo) if repo.as_os_str().is_empty() => {
+            audit_requirement_for(Path::new("."), prompt_text, task)
+        }
+        Some(repo) => audit_requirement_for(repo, prompt_text, task),
+        None => pipeline::task_spec::audit_requirement(
+            prompt_text,
+            task,
+            Err("the prompt path names no repository root"),
+        ),
+    }
+}
+
+/// The receipt line that records one AUDIT decision.
+pub(crate) fn audit_requirement_line(decision: &pipeline::task_spec::AuditRequirement) -> String {
+    format!(
+        "audit_requirement: required={} reason={}\n",
+        decision.required,
+        decision.reason.replace(['\r', '\n'], " ")
+    )
 }
 
 pub(crate) fn test_without_dispatch(
@@ -173,15 +421,7 @@ pub(crate) fn task_test_evidence(
 /// The commit whose tree decides the TEST evidence of a task: the commit note of its checked
 /// bullet, or the `Task Final Commit` of the `Status` section while the task is still open.
 pub(super) fn consumer_final_commit(text: &str, task: &str) -> Option<String> {
-    task_final_commit(text, task).or_else(|| {
-        text.lines()
-            .skip_while(|line| line.trim_end() != "## Status")
-            .skip(1)
-            .take_while(|line| !line.starts_with("## "))
-            .find_map(|line| line.trim().strip_prefix("Task Final Commit:"))
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-    })
+    task_final_commit(text, task).or_else(|| status_value(text, "Task Final Commit:"))
 }
 
 /// The engine evidence requirement that every consumer of a TEST result shares. A task with an
@@ -1492,6 +1732,19 @@ pub(crate) fn cmd_pipeline_converge_check(args: &[String]) -> ExitCode {
     // All 3 bookkeeping checks above must pass before a non-completed latest
     // attempt is eligible to classify as recovered.
     let convergence_passed = checks.iter().all(|c| c.state == CheckState::Pass);
+    let mut size = super::prompt_check::prompt_size_check(
+        prompt_bytes.len(),
+        super::prompt_check::PROMPT_RUNTIME_LIMIT,
+    );
+    if size.state == CheckState::Fail {
+        // An oversized prompt stops the pipeline for a human.
+        size.summary = format!(
+            "human-required reason {}: {}",
+            super::pipeline_handback_check::PROMPT_SIZE_REASON,
+            size.summary
+        );
+    }
+    checks.push(size);
 
     // Bound per-phase execution evidence, scanned from the same plan-scoped
     // log directory `gal pipeline` scopes dispatch logs under for this prompt.
@@ -1626,9 +1879,18 @@ pub(crate) fn cmd_pipeline_converge_check(args: &[String]) -> ExitCode {
 
     let receipt = Receipt { checks };
 
+    let audit_line = audit_requirement_line(&prompt_audit_requirement(
+        &parsed.prompt,
+        &prompt_text,
+        &parsed.task,
+    ));
     let content = format!(
         "{}{}{}",
-        render_receipt(&receipt, &parsed.task, &runtime_identity),
+        render_receipt(
+            &receipt,
+            &parsed.task,
+            &format!("{runtime_identity}{audit_line}")
+        ),
         super::finalize_check::render_repair_dispositions_for_target(
             &receipt.checks,
             "converge",
@@ -2898,5 +3160,824 @@ mod tests {
         let reason =
             consumer_task_evidence(&repo.root, &repo.prompt, &open, &repo.task).unwrap_err();
         assert!(reason.starts_with("unit-miss"), "{reason}");
+    }
+
+    /// A repository whose task commit may replace the committed Protected Paths.
+    fn uap_repo(base_entry: Option<&str>, task_entry: Option<&str>) -> (TempDir, String, String) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        consumer_unit_git(root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), ".dev/pipeline/\n.dev/plans/\n").unwrap();
+        fs::create_dir_all(root.join(".dev")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let mut commits: Vec<String> = Vec::new();
+        for (data, entry) in [("one\n", base_entry), ("two\n", task_entry.or(base_entry))] {
+            // The task commit follows the integration branch on a branch of its own.
+            if commits.len() == 1 {
+                consumer_unit_git(root, &["branch", "-M", "main"]);
+                consumer_unit_git(root, &["checkout", "-q", "-b", "task"]);
+            }
+            fs::write(root.join("src/data.txt"), data).unwrap();
+            if let Some(entry) = entry {
+                fs::write(
+                    root.join(".dev/project.md"),
+                    format!("## Protected Paths\n\n- `{entry}`\n"),
+                )
+                .unwrap();
+                consumer_unit_git(root, &["add", "-f", ".dev/project.md"]);
+            }
+            consumer_unit_git(root, &["add", "-A"]);
+            consumer_unit_git(root, &["commit", "-q", "-m", "fixture"]);
+            commits.push(consumer_unit_git(root, &["rev-parse", "HEAD"]));
+        }
+        (dir, commits.remove(0), commits.remove(0))
+    }
+
+    /// A prompt with one checked task. `current` is the `Status` cursor.
+    fn uap_prompt(task: &str, commit: &str, risk: bool, current: &str, base: &str) -> String {
+        let risk = if risk { "  - **Risk**: none\n" } else { "" };
+        format!(
+            "## Tasks\n\n- [x] {task} — phases *({commit})*\n{risk}  - **Files**: `src/data.txt`\n\n## Status\n\nCurrent Task: {current}\nTask Base Commit: {base}\n\n## Test Results\n\n### [{task}]\n\nVerdict: PASS\n"
+        )
+    }
+
+    #[test]
+    fn unified_audit_phases_base_commit_follows_the_status_cursor() {
+        let (dir, base, commit) = uap_repo(Some("plugins/"), Some("src/"));
+        let task = format!("T-{:02}", 1);
+        let prompt = dir.path().join(".dev/plans/phases.prompt.md");
+
+        // Cleared cursor: the parent of the commit note and the common base decide.
+        let closed = uap_prompt(&task, &commit, true, "—", &commit);
+        let decision = audit_requirement_for(dir.path(), &closed, &task);
+        assert!(!decision.required, "{}", decision.reason);
+        assert_eq!(decision.reason, "risk-none");
+        assert_eq!(
+            dispatch_phases_for(&prompt, &closed, &task),
+            ["implement", "test"]
+        );
+
+        // Active cursor: the recorded Task Base Commit decides.
+        let active = uap_prompt(&task, &commit, true, &task, &commit);
+        let decision = audit_requirement_for(dir.path(), &active, &task);
+        assert!(decision.required);
+        assert_eq!(decision.reason, "protected-path:src/data.txt");
+        assert_eq!(
+            dispatch_phases_for(&prompt, &active, &task),
+            ["implement", "test", "audit"]
+        );
+        let earlier = uap_prompt(&task, &commit, true, &task, &base);
+        assert!(!audit_requirement_for(dir.path(), &earlier, &task).required);
+
+        let unrated = uap_prompt(&task, &commit, false, "—", &base);
+        let decision = audit_requirement_for(dir.path(), &unrated, &task);
+        assert_eq!(decision.reason, "risk-missing");
+        assert_eq!(
+            dispatch_phases_for(&prompt, &unrated, &task),
+            ["implement", "test", "audit"]
+        );
+    }
+
+    #[test]
+    fn unified_audit_phases_closed_task_keeps_an_entry_that_the_plan_removed() {
+        let (dir, _, removal) = uap_repo(Some("src/"), Some("plugins/"));
+        let root = dir.path();
+        fs::write(root.join("src/data.txt"), "three\n").unwrap();
+        consumer_unit_git(root, &["commit", "-q", "-a", "-m", "task"]);
+        let commit = consumer_unit_git(root, &["rev-parse", "HEAD"]);
+        let task = format!("T-{:02}", 1);
+        // The parent of the commit note is the commit that removed the entry.
+        assert_eq!(consumer_unit_git(root, &["rev-parse", "HEAD^1"]), removal);
+        let closed = uap_prompt(&task, &commit, true, "—", &removal);
+        let decision = audit_requirement_for(root, &closed, &task);
+        assert!(decision.required, "{}", decision.reason);
+        assert_eq!(decision.reason, "protected-path:src/data.txt");
+
+        // Without the integration branch there is no common base.
+        let unknown = format!("{closed}\n## Notes\n");
+        consumer_unit_git(root, &["branch", "-q", "-D", "main"]);
+        let decision = audit_requirement_for(root, &unknown, &task);
+        assert!(decision.required);
+        assert!(
+            decision.reason.contains("merge base"),
+            "{}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn unified_audit_phases_an_active_task_keeps_an_entry_that_an_earlier_task_removed() {
+        let (dir, _, removal) = uap_repo(Some("src/"), Some("plugins/"));
+        let root = dir.path();
+        let task = format!("T-{:02}", 2);
+        // The task started at the commit that removed the entry.
+        let active = uap_prompt(&task, &removal, true, &task, &removal);
+        let during = audit_requirement_for(root, &active, &task);
+        assert!(during.required, "{}", during.reason);
+        assert_eq!(during.reason, "protected-path:src/data.txt");
+        fs::write(root.join("src/data.txt"), "three\n").unwrap();
+        consumer_unit_git(root, &["commit", "-q", "-a", "-m", "task"]);
+        let commit = consumer_unit_git(root, &["rev-parse", "HEAD"]);
+        let closed = uap_prompt(&task, &commit, true, "—", &removal);
+        let after = audit_requirement_for(root, &closed, &task);
+        assert_eq!(
+            (after.required, after.reason),
+            (during.required, during.reason)
+        );
+    }
+
+    #[test]
+    fn unified_audit_phases_head_as_the_common_base_uses_last_good() {
+        let (dir, base, removal) = uap_repo(Some("src/"), Some("plugins/"));
+        let root = dir.path();
+        fs::write(root.join("src/data.txt"), "three\n").unwrap();
+        consumer_unit_git(root, &["commit", "-q", "-a", "-m", "task"]);
+        let commit = consumer_unit_git(root, &["rev-parse", "HEAD"]);
+        // The plan is committed on the integration branch, and the HEAD is detached.
+        consumer_unit_git(root, &["checkout", "-q", "--detach"]);
+        consumer_unit_git(root, &["branch", "-f", "main", "HEAD"]);
+        let task = format!("T-{:02}", 2);
+        let closed = uap_prompt(&task, &commit, true, "—", &removal);
+        let decision = audit_requirement_for(root, &closed, &task);
+        assert!(decision.required);
+        assert!(decision.reason.contains("last-good"), "{}", decision.reason);
+        consumer_unit_git(root, &["update-ref", "refs/gal/last-good", &base]);
+        let decision = audit_requirement_for(root, &closed, &task);
+        assert!(decision.required);
+        assert_eq!(decision.reason, "protected-path:src/data.txt");
+        let active = uap_prompt(&task, &commit, true, &task, &removal);
+        assert!(audit_requirement_for(root, &active, &task).required);
+        // A last-good that predates nothing of the plan changes nothing for a task off the entry.
+        consumer_unit_git(root, &["update-ref", "refs/gal/last-good", &removal]);
+        assert!(!audit_requirement_for(root, &closed, &task).required);
+    }
+
+    #[test]
+    fn unified_audit_phases_unreadable_base_or_protected_paths_require_audit() {
+        let (dir, base, commit) = uap_repo(Some("plugins/"), None);
+        let task = format!("T-{:02}", 1);
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        for text in [
+            uap_prompt(&task, &commit, true, &task, "pending"),
+            uap_prompt(&task, &commit, true, &task, "--output=x"),
+            uap_prompt(&task, &commit, true, &task, absent),
+            uap_prompt(&task, absent, true, "—", &base),
+            // The first commit has no parent.
+            uap_prompt(&task, &base, true, "—", &base),
+            uap_prompt(&task, "none", true, "—", &base),
+        ] {
+            let decision = audit_requirement_for(dir.path(), &text, &task);
+            assert!(decision.required, "{text}");
+            assert!(
+                decision.reason.starts_with("protected-paths-unreadable:"),
+                "{}",
+                decision.reason
+            );
+            assert_eq!(audit_requirement_line(&decision).lines().count(), 1);
+        }
+
+        let (bare, _, bare_commit) = uap_repo(None, None);
+        let text = uap_prompt(&task, &bare_commit, true, "—", "pending");
+        let decision = audit_requirement_for(bare.path(), &text, &task);
+        assert!(decision.required);
+        assert!(
+            decision.reason.contains(".dev/project.md is missing"),
+            "{}",
+            decision.reason
+        );
+
+        let rootless = prompt_audit_requirement(Path::new("phases.prompt.md"), &text, &task);
+        assert!(rootless.required);
+    }
+
+    /// A documentation task with accepted verification evidence.
+    fn uap_documented(risk: bool) -> (TempDir, PathBuf, String, String) {
+        use sha2::{Digest, Sha256};
+        let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let git = |args: &[&str]| consumer_unit_git(&root, args);
+        git(&["init", "-q"]);
+        git(&["checkout", "-q", "-B", "main"]);
+        fs::create_dir_all(root.join(".dev/plans")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join(".gitignore"), ".dev/pipeline/\n").unwrap();
+        fs::write(root.join(".dev/project.md"), "<!-- gal:authoritative-check -->\n```json\n{\"documentation\":{\"paths\":[\"docs/\"],\"command\":[\"node --version\"]}}\n```\n\n## Protected Paths\n\n- `plugins/`\n").unwrap();
+        fs::write(root.join("docs/guide.rst"), "Original guide\n").unwrap();
+        let task = format!("T-{:02}", 1);
+        let probe = task.replacen('T', "TP", 1);
+        let risk = if risk { "  - **Risk**: none\n" } else { "" };
+        let text = format!(
+            "# Fixture\n\n## Goal\nUpdate the guide.\n\n## Success Criteria\nThe guide is current.\n\n## Tasks\n\n- [ ] {task} — Update the guide\n  - **Verification Impact**: {{\"contract_docs\":true,\"code_logic\":false,\"cli_surface\":false,\"cross_boundary\":false}}\n{risk}  - **Files**: `docs/guide.rst`\n  - **Change**: Update the guide.\n  - **Acceptance**: `node --version`\n\n## Verification Map\n\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {task} | contract-doc | `node --version` | pass | ORCHESTRATOR | command output |\n\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {probe} | documentation | Check the guide | {task} |\n\n## Status\n\nWorkflow: IMPLEMENT\nCurrent Task: {task}\nTask Base Commit: pending\nTask Final Commit: pending\nTest Retry Count: 0\nReview Retry Count: 0\n"
+        );
+        let prompt = root.join(".dev/plans/documentation.prompt.md");
+        fs::write(&prompt, &text).unwrap();
+        fs::write(prompt.with_file_name("documentation.md"), &text).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-q", "-b", "documentation"]);
+        fs::write(root.join("docs/guide.rst"), "Updated guide\n").unwrap();
+        git(&["add", "docs/guide.rst"]);
+        git(&["commit", "-q", "-m", "update"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let current = text
+            .replace(
+                "Task Base Commit: pending",
+                &format!("Task Base Commit: {base}"),
+            )
+            .replace(
+                "Task Final Commit: pending",
+                &format!("Task Final Commit: {head}"),
+            );
+        fs::write(&prompt, &current).unwrap();
+        let scope = root.join(".dev/pipeline/documentation");
+        fs::create_dir_all(&scope).unwrap();
+        fs::write(
+            scope.join("preflight.receipt.md"),
+            "host: none\ndispatch_mode: routed\nrun_id: documentation-run\n",
+        )
+        .unwrap();
+        let policy =
+            serde_json::json!({"paths":["docs/"],"command":[["node","--version"]]}).to_string();
+        let content = serde_json::json!({"documentation_binding":{"candidate_head":base,"integration_head":base,"common_base":base,"policy_sha256":hash(policy.as_bytes()),"prompt_snapshot":text,"source_snapshot":text}});
+        pipeline::report::EvidenceStore::open(&root.join(".git"))
+            .unwrap()
+            .publish(&pipeline::report::EvidenceRecord {
+                schema_version: 1,
+                event_id: "run".into(),
+                operation_id: "fixture".into(),
+                run_id: "documentation-run".into(),
+                plan_generation: None,
+                task_id: None,
+                attempt_id: None,
+                parent_attempt_id: None,
+                phase: "pipeline".into(),
+                source_kind: "run".into(),
+                source_version: "1".into(),
+                recorded_at_unix_ms: 0,
+                content_hash: hash(&serde_json::to_vec(&content).unwrap()),
+                content,
+            })
+            .unwrap();
+        // The preflight pin is read from the process directory.
+        std::env::set_current_dir(&root).unwrap();
+        let custody =
+            crate::commands::pipeline_driver::OperationCustody::acquire(&root, "documentation")
+                .unwrap();
+        let enter = || {
+            crate::commands::documentation_verification::direct_test_entry(
+                &custody, &root, &prompt, &current, &task,
+            )
+        };
+        assert_eq!(enter(), Ok(true));
+        let action: serde_json::Value =
+            serde_json::from_slice(&fs::read(scope.join("documentation-action.json")).unwrap())
+                .unwrap();
+        let checkpoint = &action["checkpoint"];
+        let output = "version\n";
+        let receipt = serde_json::json!({"receipt_id":"documentation-receipt","checkpoint_id":checkpoint["checkpoint_id"],"revision":checkpoint["revision"],"prompt_sha256":checkpoint["prompt_sha256"],"execution_binding_sha256":checkpoint["execution_binding_sha256"],"commit":checkpoint["commit"],"accepted":true,
+            "documentation":{"selection":action["selection"],"checks":[{"check_id":action["selection"]["checks"][0],"command":["node","--version"],"exit_code":0,"output":output,"output_sha256":hash(output.as_bytes())}]}});
+        fs::write(
+            scope.join("orchestrator-receipt.json"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(enter(), Ok(true));
+        drop(custody);
+        (dir, prompt, current, task)
+    }
+
+    #[test]
+    fn unified_audit_phases_documented_tasks_follow_the_decision() {
+        for (rated, expected) in [
+            (false, &["implement", "audit"][..]),
+            (true, &["implement"][..]),
+        ] {
+            // The fixture directory is removed after the process directory is restored.
+            uap_restoring_cwd(|| {
+                let (dir, prompt, text, task) = uap_documented(rated);
+                let verified = crate::commands::documentation_verification::verified_task(
+                    dir.path(),
+                    &prompt,
+                    &text,
+                    &task,
+                );
+                assert!(matches!(verified, Some(Ok(_))), "{verified:?}");
+                assert_eq!(dispatch_phases_for(&prompt, &text, &task), expected);
+                dir
+            });
+        }
+    }
+
+    /// Runs `body` under the shared process lock and restores the process
+    /// directory, also when an assertion fails.
+    fn uap_restoring_cwd<T>(body: impl FnOnce() -> T) -> T {
+        let _env_guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let original = std::env::current_dir().unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        std::env::set_current_dir(original).unwrap();
+        outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    #[test]
+    fn unified_audit_phases_cli_entries_require_audit_only_when_decided() {
+        for rated in [true, false] {
+            uap_cli_case(rated);
+        }
+    }
+
+    fn uap_cli_case(rated: bool) {
+        uap_restoring_cwd(|| {
+            let (dir, base, commit) = uap_repo(Some("plugins/"), None);
+            let root = dir.path().to_path_buf();
+            let task = format!("T-{:02}", 1);
+            let text = uap_prompt(&task, &commit, rated, "—", &base);
+            let relative = ".dev/plans/consumer.prompt.md";
+            fs::create_dir_all(root.join(".dev/plans")).unwrap();
+            fs::write(root.join(relative), &text).unwrap();
+            fs::write(root.join(".dev/plans/consumer.md"), &text).unwrap();
+            let repo = ConsumerUnitRepo {
+                prompt: root.join(relative),
+                _dir: dir,
+                root: root.clone(),
+                task: task.clone(),
+                commit,
+            };
+            consumer_unit_engine_record(&repo);
+            let scope = root.join(".dev/pipeline/consumer");
+            for (sequence, phase) in ["implement", "test"].into_iter().enumerate() {
+                let name = format!("0000000001-000000001-00000{sequence}-{task}-{phase}-agy.log");
+                let log = format!(
+                    "GAL-DISPATCH-LOG v1\nexecutor: agy\ntimestamp_start: 2026-01-01T00:00:00Z\nphase: {phase}\ntask_id: {task}\nterminal_state: completed\n---STDOUT---\n"
+                );
+                fs::write(scope.join(&task).join(name), log).unwrap();
+            }
+            std::env::set_current_dir(&root).unwrap();
+            let line = if rated {
+                "audit_requirement: required=false reason=risk-none"
+            } else {
+                "audit_requirement: required=true reason=risk-missing"
+            };
+
+            let exit = cmd_pipeline_converge_check(&[
+                "pipeline-converge-check".to_string(),
+                relative.to_string(),
+                "--task".to_string(),
+                task.clone(),
+            ]);
+            let receipt = fs::read_to_string(
+                scope
+                    .join(&task)
+                    .join(format!("{task}-converge-check.receipt.md")),
+            )
+            .unwrap();
+            assert!(receipt.contains(line), "{receipt}");
+            assert_eq!(receipt.contains("| phase-audit |"), !rated, "{receipt}");
+            if rated {
+                assert_eq!(exit, ExitCode::Success, "{receipt}");
+            }
+
+            crate::commands::pipeline_handback_check::cmd_pipeline_handback_check(&[
+                "pipeline-handback-check".to_string(),
+                relative.to_string(),
+                "--stop-at".to_string(),
+                task.clone(),
+            ]);
+            let receipt =
+                fs::read_to_string(scope.join("pipeline-handback-check.receipt.md")).unwrap();
+            assert!(receipt.contains(line), "{receipt}");
+            let decision = if rated {
+                "decision: stop-at".to_string()
+            } else {
+                format!("continue_action: repair-stop-at-convergence {task}")
+            };
+            assert!(receipt.contains(&decision), "{receipt}");
+            repo
+        });
+    }
+}
+
+#[cfg(test)]
+mod audit_scope_cli_tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn unified_audit_git(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn unified_audit_write(root: &Path, path: &str, text: &str) {
+        let target = root.join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, text).unwrap();
+    }
+
+    /// A task whose commit changes code, a new file, two English documents and a translation.
+    fn unified_audit_repo(prose: bool) -> (TempDir, String) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        unified_audit_git(root, &["init", "-q"]);
+        unified_audit_write(root, "README.md", "one\ntwo\nthree\nfour\nfive\nsix\n");
+        unified_audit_write(root, "docs/a.md", "alpha\nbeta\n");
+        unified_audit_write(root, "docs/i18n/x.md", "x\n");
+        unified_audit_write(root, "src/a.rs", "// a\n");
+        unified_audit_git(root, &["add", "-A"]);
+        unified_audit_git(root, &["commit", "-q", "-m", "base"]);
+        let base = unified_audit_git(root, &["rev-parse", "HEAD"]);
+        unified_audit_write(root, "README.md", "one\nTWO\nTHREE\nfour\nFIVE\nsix\n");
+        unified_audit_write(root, "docs/a.md", "ALPHA\nbeta\n");
+        unified_audit_write(root, "docs/i18n/x.md", "y\n");
+        unified_audit_write(root, "src/a.rs", "// changed\n");
+        unified_audit_write(root, "src/new.rs", "// new\n");
+        unified_audit_git(root, &["add", "-A"]);
+        unified_audit_git(root, &["commit", "-q", "-m", "task"]);
+        let last = unified_audit_git(root, &["rev-parse", "HEAD"]);
+        let header = if prose {
+            "PROSE_AUDIT: required\n\n"
+        } else {
+            ""
+        };
+        let task = format!("T-{:02}", 1);
+        let prompt = format!(
+            "{header}## Tasks\n\n- [ ] {task} — Fixture\n\n## Review Results\n\n## Status\n\nCurrent Task: {task}\nTask Base Commit: {base}\nTask Final Commit: {last}\n"
+        );
+        (dir, prompt)
+    }
+
+    const FILES: [&str; 5] = [
+        "README.md",
+        "docs/a.md",
+        "docs/i18n/x.md",
+        "src/a.rs",
+        "src/new.rs",
+    ];
+    const RANGES: [&str; 3] = ["README.md:2-3", "README.md:5-5", "docs/a.md:1-1"];
+
+    fn unified_audit_receipt(files: &[&str], ranges: &[&str], marker: &str) -> String {
+        let task = format!("T-{:02}", 1);
+        let mut text = format!("### [{task}] 2026-12-02\n\n#### Summary\n\nScope.\n\n| File | Verdict | Note |\n| --- | --- | --- |\n");
+        for file in files {
+            text.push_str(&format!("| {file} | PASS | ok |\n"));
+        }
+        if !ranges.is_empty() {
+            text.push_str("\n| Lines | Verdict | Note |\n| --- | --- | --- |\n");
+            for range in ranges {
+                text.push_str(&format!("| {range} | PASS | ok |\n"));
+            }
+        }
+        text.push_str(&format!("\n<!-- AUDIT_REVIEW: {marker} -->\n"));
+        text
+    }
+
+    fn unified_audit_place(dir: &TempDir, prompt: &str, receipt: &str) -> Result<Vec<u8>, String> {
+        super::super::dispatch::testback_render_writeback(
+            dir.path(),
+            Path::new(".dev/plans/audit.prompt.md"),
+            prompt.as_bytes(),
+            receipt.as_bytes(),
+            "audit",
+            &format!("T-{:02}", 1),
+            Some(super::super::dispatch::AUDIT_RECEIPT_FORMAT),
+        )
+    }
+
+    #[test]
+    fn unified_audit_scope_lists_the_task_files_and_the_changed_document_runs() {
+        let (dir, prompt) = unified_audit_repo(true);
+        let scope = audit_scope_for(dir.path(), &prompt).unwrap();
+        assert_eq!(scope.files, FILES);
+        // The translation is not an English document, and adjacent changed lines are one run.
+        assert_eq!(
+            scope.prose_ranges.as_deref(),
+            Some(&RANGES.map(String::from)[..])
+        );
+        let (dir, prompt) = unified_audit_repo(false);
+        let scope = audit_scope_for(dir.path(), &prompt).unwrap();
+        assert_eq!((scope.files.len(), scope.prose_ranges), (5, None));
+    }
+
+    /// A repository from `base` files, then a task commit that applies `change`. A change with
+    /// no text deletes the file, and a change that starts with `mv:` renames the file.
+    fn unified_audit_custom(
+        base: &[(&str, &str)],
+        change: &[(&str, Option<&str>)],
+        header: &str,
+    ) -> (TempDir, String) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        unified_audit_git(root, &["init", "-q"]);
+        for (path, text) in base {
+            unified_audit_write(root, path, text);
+        }
+        unified_audit_git(root, &["add", "-A"]);
+        unified_audit_git(root, &["commit", "-q", "-m", "base"]);
+        let first = unified_audit_git(root, &["rev-parse", "HEAD"]);
+        for (path, text) in change {
+            match text {
+                None => std::fs::remove_file(root.join(path)).unwrap(),
+                Some(text) => match text.strip_prefix("mv:") {
+                    Some(target) => {
+                        unified_audit_git(root, &["mv", path, target]);
+                    }
+                    None => unified_audit_write(root, path, text),
+                },
+            }
+        }
+        unified_audit_git(root, &["add", "-A"]);
+        unified_audit_git(root, &["commit", "-q", "-m", "task"]);
+        let last = unified_audit_git(root, &["rev-parse", "HEAD"]);
+        let task = format!("T-{:02}", 1);
+        let prompt = format!(
+            "{header}## Tasks\n\n- [ ] {task} — Fixture\n\n## Review Results\n\n## Status\n\nCurrent Task: {task}\nTask Base Commit: {first}\nTask Final Commit: {last}\n"
+        );
+        (dir, prompt)
+    }
+
+    #[test]
+    fn unified_audit_scope_a_root_markdown_document_needs_the_prose_table() {
+        let (dir, prompt) = unified_audit_custom(
+            &[("CONTRIBUTING.md", "one\ntwo\n"), ("src/a.rs", "// a\n")],
+            &[("CONTRIBUTING.md", Some("one\nTWO\nthree\n"))],
+            "PROSE_AUDIT: required\n\n",
+        );
+        let scope = audit_scope_for(dir.path(), &prompt).unwrap();
+        assert_eq!(scope.files, ["CONTRIBUTING.md"]);
+        assert_eq!(
+            scope.prose_ranges.as_deref(),
+            Some(&["CONTRIBUTING.md:2-3".to_string()][..])
+        );
+        let without = unified_audit_receipt(&["CONTRIBUTING.md"], &[], "CLEAR");
+        let error = unified_audit_place(&dir, &prompt, &without).unwrap_err();
+        assert!(
+            error.contains("no table with the header Lines | Verdict | Note")
+                && error.contains("no verdict for [CONTRIBUTING.md:2-3]"),
+            "{error}"
+        );
+        let with = unified_audit_receipt(&["CONTRIBUTING.md"], &["CONTRIBUTING.md:2-3"], "CLEAR");
+        assert!(unified_audit_place(&dir, &prompt, &with).is_ok());
+    }
+
+    #[test]
+    fn unified_audit_scope_a_rename_lists_the_old_and_the_new_path() {
+        let (dir, prompt) = unified_audit_custom(
+            &[("src/old.rs", "// one\n// two\n// three\n// four\n")],
+            &[("src/old.rs", Some("mv:src/new.rs"))],
+            "",
+        );
+        let scope = audit_scope_for(dir.path(), &prompt).unwrap();
+        assert_eq!(scope.files, ["src/new.rs", "src/old.rs"]);
+        let one = unified_audit_receipt(&["src/new.rs"], &[], "CLEAR");
+        let error = unified_audit_place(&dir, &prompt, &one).unwrap_err();
+        assert!(error.contains("no verdict for [src/old.rs]"), "{error}");
+        let both = unified_audit_receipt(&["src/new.rs", "src/old.rs"], &[], "CLEAR");
+        assert!(unified_audit_place(&dir, &prompt, &both).is_ok());
+    }
+
+    #[test]
+    fn unified_audit_scope_a_deleted_file_has_a_row_and_a_pure_deletion_has_no_range() {
+        let (dir, prompt) = unified_audit_custom(
+            &[
+                ("gone.rs", "// gone\n"),
+                ("README.md", "one\ntwo\nthree\nfour\n"),
+                ("docs/gone.md", "text\n"),
+            ],
+            &[
+                ("gone.rs", None),
+                ("README.md", Some("one\nfour\n")),
+                ("docs/gone.md", None),
+            ],
+            "PROSE_AUDIT: required\n\n",
+        );
+        let scope = audit_scope_for(dir.path(), &prompt).unwrap();
+        assert_eq!(scope.files, ["README.md", "docs/gone.md", "gone.rs"]);
+        // Both documents only lose lines, so no line of the new side changed.
+        assert_eq!(scope.prose_ranges, Some(Vec::new()));
+        let receipt =
+            unified_audit_receipt(&["README.md", "docs/gone.md", "gone.rs"], &[], "CLEAR");
+        assert!(unified_audit_place(&dir, &prompt, &receipt).is_ok());
+        let missing = unified_audit_receipt(&["README.md"], &[], "CLEAR");
+        let error = unified_audit_place(&dir, &prompt, &missing).unwrap_err();
+        assert!(
+            error.contains("no verdict for [docs/gone.md, gone.rs]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unified_audit_scope_a_user_git_configuration_does_not_change_the_lines() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        unified_audit_git(root, &["init", "-q"]);
+        // Colored output puts escape codes before every hunk header.
+        for (key, value) in [("color.ui", "always"), ("color.diff", "always")] {
+            unified_audit_git(root, &["config", key, value]);
+        }
+        unified_audit_write(root, "README.md", "one\ntwo\nthree\n");
+        unified_audit_git(root, &["add", "-A"]);
+        unified_audit_git(root, &["commit", "-q", "-m", "base"]);
+        let base = unified_audit_git(root, &["rev-parse", "HEAD"]);
+        unified_audit_write(root, "README.md", "one\nTWO\nthree\nfour\n");
+        unified_audit_git(root, &["add", "-A"]);
+        unified_audit_git(root, &["commit", "-q", "-m", "task"]);
+        let last = unified_audit_git(root, &["rev-parse", "HEAD"]);
+        // The configuration is in effect, so a plain diff has no line that starts a hunk header.
+        let plain = unified_audit_git(root, &["diff", "-U0", &base, &last, "--", "README.md"]);
+        assert!(plain.contains('\u{1b}') && !plain.lines().any(|l| l.starts_with("@@ ")));
+        let runs = audit_document_runs(root, &base, &last, "README.md").unwrap();
+        assert_eq!(runs, ["README.md:2-2", "README.md:4-4"]);
+        let prompt = format!(
+            "PROSE_AUDIT: required\n\n## Review Results\n\n## Status\n\nTask Base Commit: {base}\nTask Final Commit: {last}\n"
+        );
+        let scope = audit_scope_for(root, &prompt).unwrap();
+        assert_eq!(scope.files, ["README.md"]);
+        assert_eq!(
+            scope.prose_ranges,
+            Some(vec![
+                "README.md:2-2".to_string(),
+                "README.md:4-4".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn unified_audit_scope_a_patch_with_content_and_no_hunk_header_is_an_error() {
+        let colored = "\u{1b}[1mdiff --git a/README.md b/README.md\u{1b}[m\n\u{1b}[36m@@ -1 +1 @@\u{1b}[m\n\u{1b}[31m-a\u{1b}[m\n\u{1b}[32m+b\u{1b}[m\n";
+        let error = audit_runs_from_patch("README.md", colored).unwrap_err();
+        assert!(error.contains("no hunk header"), "{error}");
+        // A change of the mode only, a new empty file and no patch have no line and no error.
+        let mode = "diff --git a/README.md b/README.md\nold mode 100644\nnew mode 100755\n";
+        assert_eq!(audit_runs_from_patch("README.md", mode), Ok(Vec::new()));
+        let empty = "diff --git a/E.md b/E.md\nnew file mode 100644\nindex 0000000..e69de29\n";
+        assert_eq!(audit_runs_from_patch("E.md", empty), Ok(Vec::new()));
+        assert_eq!(audit_runs_from_patch("E.md", ""), Ok(Vec::new()));
+        // Two hunks that touch next to each other are one run, and a deletion adds no line.
+        let hunks = "diff --git a/a.md b/a.md\n@@ -1,2 +1,2 @@\n-x\n+y\n@@ -3 +3,0 @@\n-z\n@@ -9 +4 @@\n-q\n+r\n";
+        assert_eq!(
+            audit_runs_from_patch("a.md", hunks),
+            Ok(vec!["a.md:1-2".to_string(), "a.md:4-4".to_string()])
+        );
+    }
+
+    #[test]
+    fn unified_audit_scope_the_status_scan_holds_to_its_section() {
+        let (dir, prompt) = unified_audit_repo(false);
+        // A deeper heading, a longer heading and a later section name other commits.
+        let wrong = "0123456789abcdef0123456789abcdef01234567";
+        let noisy = prompt.replace(
+            "## Tasks",
+            &format!(
+                "### Status\n\nTask Base Commit: {wrong}\nTask Final Commit: {wrong}\n\n## Status Notes\n\nTask Final Commit: {wrong}\n\n## Tasks"
+            ),
+        );
+        let scope = audit_scope_for(dir.path(), &noisy).unwrap();
+        assert_eq!(scope.files, FILES);
+        let later = prompt.replace("Task Final Commit: ", "Note: ")
+            + &format!("\n## Other\n\nTask Final Commit: {wrong}\n");
+        let error = audit_scope_for(dir.path(), &later).unwrap_err();
+        assert!(error.contains("Task Final Commit"), "{error}");
+    }
+
+    #[test]
+    fn unified_audit_scope_an_attempt_without_the_receipt_format_is_not_placed() {
+        let (dir, prompt) = unified_audit_repo(false);
+        let task = format!("T-{:02}", 1);
+        let receipt = unified_audit_receipt(&FILES, &[], "CLEAR");
+        for format in [None, Some(1)] {
+            let error = super::super::dispatch::testback_render_writeback(
+                dir.path(),
+                Path::new(".dev/plans/audit.prompt.md"),
+                prompt.as_bytes(),
+                receipt.as_bytes(),
+                "audit",
+                &task,
+                format,
+            )
+            .unwrap_err();
+            assert!(
+                error.starts_with(super::super::dispatch::AUDIT_FORMAT_STALE),
+                "{error}"
+            );
+        }
+        // A TEST receipt does not depend on the audit format.
+        let test = format!("### [{task}] 2026-12-02\n\nVerdict: PASS\nEvidence: ran\n");
+        let placed = super::super::dispatch::testback_render_writeback(
+            dir.path(),
+            Path::new(".dev/plans/audit.prompt.md"),
+            prompt
+                .replace("## Review Results", "## Test Results")
+                .as_bytes(),
+            test.as_bytes(),
+            "test",
+            &task,
+            None,
+        );
+        assert!(
+            !placed
+                .as_ref()
+                .is_err_and(|error| error.starts_with(super::super::dispatch::AUDIT_FORMAT_STALE)),
+            "{placed:?}"
+        );
+    }
+
+    #[test]
+    fn unified_audit_scope_an_unresolvable_commit_is_an_error() {
+        let (dir, prompt) = unified_audit_repo(false);
+        let absent = prompt.replace("Task Final Commit: ", "Task Final Commit: 0123456789");
+        let error = audit_scope_for(dir.path(), &absent).unwrap_err();
+        assert!(error.contains("Task Final Commit"), "{error}");
+        let pending = prompt.replace("Task Base Commit: ", "Task Base Commit: pending ");
+        assert!(audit_scope_for(dir.path(), &pending).is_err());
+    }
+
+    #[test]
+    fn unified_audit_scope_placement_accepts_a_complete_receipt() {
+        let (dir, prompt) = unified_audit_repo(true);
+        let receipt = unified_audit_receipt(&FILES, &RANGES, "CLEAR");
+        let rendered = unified_audit_place(&dir, &prompt, &receipt).unwrap();
+        assert!(String::from_utf8(rendered).unwrap().contains(&receipt));
+        // Without the declaration the prose table is not needed.
+        let (dir, prompt) = unified_audit_repo(false);
+        let receipt = unified_audit_receipt(&FILES, &[], "CLEAR");
+        assert!(unified_audit_place(&dir, &prompt, &receipt).is_ok());
+    }
+
+    #[test]
+    fn unified_audit_scope_placement_lists_every_missing_item() {
+        let (dir, prompt) = unified_audit_repo(true);
+        let one = unified_audit_receipt(&FILES[..4], &RANGES, "CLEAR");
+        let error = unified_audit_place(&dir, &prompt, &one).unwrap_err();
+        assert!(error.contains("no verdict for [src/new.rs]"), "{error}");
+        let two = unified_audit_receipt(&FILES[..3], &RANGES[..2], "CLEAR");
+        let error = unified_audit_place(&dir, &prompt, &two).unwrap_err();
+        assert!(
+            error.contains("no verdict for [src/a.rs, src/new.rs]")
+                && error.contains("no verdict for [docs/a.md:1-1]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unified_audit_scope_placement_refuses_extra_repeated_and_failed_rows() {
+        let (dir, prompt) = unified_audit_repo(true);
+        let mut extra = FILES.to_vec();
+        extra.push("src/other.rs");
+        let error = unified_audit_place(
+            &dir,
+            &prompt,
+            &unified_audit_receipt(&extra, &RANGES, "CLEAR"),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("[src/other.rs] outside the scope"),
+            "{error}"
+        );
+        let mut twice = FILES.to_vec();
+        twice.push("README.md");
+        let error = unified_audit_place(
+            &dir,
+            &prompt,
+            &unified_audit_receipt(&twice, &RANGES, "CLEAR"),
+        )
+        .unwrap_err();
+        assert!(error.contains("[README.md] more than once"), "{error}");
+        let failed = unified_audit_receipt(&FILES, &RANGES, "CLEAR").replacen("PASS", "FAIL", 1);
+        let error = unified_audit_place(&dir, &prompt, &failed).unwrap_err();
+        assert!(
+            error.contains("CLEAR but the file table holds FAIL"),
+            "{error}"
+        );
+        let open = failed.replace("CLEAR", "FINDINGS-OPEN");
+        assert!(unified_audit_place(&dir, &prompt, &open).is_ok());
+    }
+
+    #[test]
+    fn unified_audit_scope_placement_refuses_a_receipt_without_the_tables() {
+        let (dir, prompt) = unified_audit_repo(false);
+        let task = format!("T-{:02}", 1);
+        let receipt = format!("### [{task}] 2026-12-02\n\n<!-- AUDIT_REVIEW: CLEAR -->\n");
+        let error = unified_audit_place(&dir, &prompt, &receipt).unwrap_err();
+        assert!(
+            error.contains("no table with the header File | Verdict | Note")
+                && error.contains(
+                    "no verdict for [README.md, docs/a.md, docs/i18n/x.md, src/a.rs, src/new.rs]"
+                ),
+            "{error}"
+        );
     }
 }

@@ -61,7 +61,17 @@ fn main() {
         else { sample.replace("<id>", "verification") };
     let verdict = if mode == "verdict-fail" { "FAIL" } else { "PASS" };
     let mut content = format!("### [{task}] 2026-11-12\nVerdict: {verdict}\nRed-proof base failure: expected failure observed\nEvidence: observed assertions\n");
-    if input.contains("producer=`AUDITOR`") { content.push_str("<!-- AUDIT_REVIEW: CLEAR -->\n"); }
+    if input.contains("producer=`AUDITOR`") {
+        content.push_str("<!-- AUDIT_REVIEW: CLEAR -->\n");
+        // An AUDIT receipt lists a PASS row for every file the task changed.
+        let prompt_text = input.lines().find_map(|line| line.strip_prefix("Source prompt: ")).and_then(|prompt| fs::read_to_string(prompt.trim()).ok()).unwrap_or_default();
+        let commit = |label: &str| prompt_text.lines().rev().find_map(|line| line.trim_end().strip_prefix(label)).map(|value| value.trim().to_owned()).filter(|value| value.len() >= 7 && value.bytes().all(|b| b.is_ascii_hexdigit()));
+        if let (Some(base), Some(last)) = (commit("Task Base Commit:"), commit("Task Final Commit:")) {
+            let listing = std::process::Command::new("git").args(["diff", "--name-only", "-z", "--no-renames", &base, &last]).output().map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
+            content.push_str("\n| File | Verdict | Note |\n| --- | --- | --- |\n");
+            for file in listing.split('\0').filter(|name| !name.is_empty()) { content.push_str(&format!("| {file} | PASS | fixture |\n")); }
+        }
+    }
     if !evidence.is_empty() { content.push_str(&format!("Pipeline Evidence: {evidence}\n")); }
     if let Some(parent)=std::path::Path::new(receipt).parent(){fs::create_dir_all(parent).unwrap();}
     fs::write(receipt, content).unwrap();
@@ -361,39 +371,67 @@ fn every_test_plan_row_contributes_to_the_shared_criterion() {
     }
 }
 
+fn check_malformed_binding_is_rejected(mode: &str) {
+    let fixture = Fixture::new(false);
+    fixture.prepare_task_repository();
+    let output = fixture.run(mode, "test");
+    assert!(!output.status.success(), "{mode} was accepted");
+    let phases = fixture.phases();
+    assert_eq!(
+        phases.len(),
+        1,
+        "{mode}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(phases[0].content["validation_error"].is_string(), "{mode}");
+    assert_eq!(
+        fixture.status(&phases[0], "behavior"),
+        CriterionStatus::Unverified
+    );
+    assert!(!phases[0].content["raw_content"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+}
+
 #[test]
-fn malformed_combinations_and_changed_bindings_are_rejected_and_retained() {
-    for mode in [
-        "missing",
-        "duplicate",
-        "unknown",
-        "binding",
-        "extra",
-        "empty",
-        "source",
-        "shrink",
-    ] {
-        let fixture = Fixture::new(false);
-        fixture.prepare_task_repository();
-        let output = fixture.run(mode, "test");
-        assert!(!output.status.success(), "{mode} was accepted");
-        let phases = fixture.phases();
-        assert_eq!(
-            phases.len(),
-            1,
-            "{mode}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(phases[0].content["validation_error"].is_string(), "{mode}");
-        assert_eq!(
-            fixture.status(&phases[0], "behavior"),
-            CriterionStatus::Unverified
-        );
-        assert!(!phases[0].content["raw_content"]
-            .as_str()
-            .unwrap()
-            .is_empty());
-    }
+fn malformed_binding_missing_is_rejected_and_retained() {
+    check_malformed_binding_is_rejected("missing");
+}
+
+#[test]
+fn malformed_binding_duplicate_is_rejected_and_retained() {
+    check_malformed_binding_is_rejected("duplicate");
+}
+
+#[test]
+fn malformed_binding_unknown_is_rejected_and_retained() {
+    check_malformed_binding_is_rejected("unknown");
+}
+
+#[test]
+fn malformed_binding_binding_is_rejected_and_retained() {
+    check_malformed_binding_is_rejected("binding");
+}
+
+#[test]
+fn malformed_binding_extra_is_rejected_and_retained() {
+    check_malformed_binding_is_rejected("extra");
+}
+
+#[test]
+fn malformed_binding_empty_is_rejected_and_retained() {
+    check_malformed_binding_is_rejected("empty");
+}
+
+#[test]
+fn malformed_binding_source_is_rejected_and_retained() {
+    check_malformed_binding_is_rejected("source");
+}
+
+#[test]
+fn malformed_binding_shrink_is_rejected_and_retained() {
+    check_malformed_binding_is_rejected("shrink");
 }
 
 #[test]

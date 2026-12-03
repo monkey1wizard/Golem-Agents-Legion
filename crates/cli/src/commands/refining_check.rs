@@ -558,6 +558,50 @@ fn declared_vs_touched_outcome(plan_text: &str) -> CheckOutcome {
     }
 }
 
+/// `task-risk` row: every unchecked task declares a readable `**Risk**` value.
+/// Checked tasks are not read. All offending tasks are listed in one summary.
+fn task_risk_outcome(plan_text: &str) -> CheckOutcome {
+    use pipeline::task_spec::TaskRisk;
+    let tasks = section_text(plan_text, "## Tasks").unwrap_or_default();
+    let open: String = tasks
+        .lines()
+        .filter(|line| {
+            !pipeline::task_spec::parse_plan_task_bullet(line).is_some_and(|task| task.checked)
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let violations: Vec<String> = task_ids(&open)
+        .0
+        .iter()
+        .filter_map(
+            |task_id| match pipeline::task_spec::task_risk(plan_text, task_id) {
+                TaskRisk::Missing => Some(format!("{task_id}: missing **Risk** field")),
+                TaskRisk::Unknown(value) => {
+                    Some(format!("{task_id}: unknown **Risk** value `{value}`"))
+                }
+                TaskRisk::None | TaskRisk::Tags(_) => None,
+            },
+        )
+        .collect();
+
+    if violations.is_empty() {
+        outcome(
+            "task-risk",
+            CheckState::Pass,
+            "every unchecked task declares a known **Risk** value".to_string(),
+        )
+    } else {
+        outcome("task-risk", CheckState::Fail, violations.join("; "))
+    }
+}
+
+/// Every row of one `gal refining-check` receipt.
+fn refining_check_rows(plan_text: &str, repo_root: &Path) -> Vec<CheckOutcome> {
+    let mut checks = run_checks(plan_text, repo_root);
+    checks.push(task_risk_outcome(plan_text));
+    checks
+}
+
 #[derive(Clone)]
 struct CargoTargetRoot {
     test: bool,
@@ -1530,7 +1574,7 @@ pub(crate) fn cmd_refining_check(args: &[String]) -> ExitCode {
     let repo_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let raw = std::fs::read(&parsed.target).unwrap_or_default();
     let plan_text = String::from_utf8(raw.clone()).unwrap_or_default();
-    let mut checks = run_checks(&plan_text, &repo_root);
+    let mut checks = refining_check_rows(&plan_text, &repo_root);
     for check in checks
         .iter_mut()
         .filter(|check| check.name == "criterion-contract")
@@ -1896,6 +1940,94 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.name == "task-count" && c.state == CheckState::Fail));
+    }
+
+    /// A plan whose `## Tasks` holds one block per `(id, checked, risk line)`.
+    fn risk_check_plan(tasks: &[(u32, bool, Option<&str>)]) -> String {
+        let blocks: String = tasks
+            .iter()
+            .map(|(number, checked, risk)| {
+                let mark = if *checked { "x" } else { " " };
+                let risk = risk.map_or(String::new(), |value| format!("  - **Risk**: {value}\n"));
+                format!(
+                    "- [{mark}] {} - `docs/example.md` update.\n{risk}  - **Files**: `docs/example.md`\n",
+                    tid(*number)
+                )
+            })
+            .collect();
+        format!("# Plan\n\n## Tasks\n{blocks}")
+    }
+
+    /// The `task-risk` row and the whole receipt that the command renders for a plan.
+    fn risk_check_receipt(plan: &str) -> (String, String) {
+        let repo = temp_repo();
+        let target = repo.path().join("plan.md");
+        std::fs::write(&target, plan).unwrap();
+        let receipt = Receipt {
+            checks: refining_check_rows(plan, repo.path()),
+        };
+        let text = format!(
+            "{}{}",
+            render_receipt(&receipt),
+            crate::commands::finalize_check::render_repair_dispositions_for_target(
+                &receipt.checks,
+                "refining",
+                "default",
+                &target,
+                plan.as_bytes(),
+                None,
+            )
+        );
+        let row = text
+            .lines()
+            .find(|line| line.starts_with("| task-risk |"))
+            .expect("task-risk row must be emitted")
+            .to_string();
+        (row, text)
+    }
+
+    #[test]
+    fn unified_risk_check_lists_every_unchecked_offender_at_once_for_the_owner() {
+        let (row, receipt) = risk_check_receipt(&risk_check_plan(&[
+            (1, false, None),
+            (2, false, Some("ui")),
+            (3, false, Some("none, security")),
+            (4, false, Some("none")),
+        ]));
+        assert!(row.starts_with("| task-risk | fail |"), "{row}");
+        for expected in [
+            format!("{}: missing **Risk** field", tid(1)),
+            format!("{}: unknown **Risk** value `ui`", tid(2)),
+            format!("{}: unknown **Risk** value `none`", tid(3)),
+        ] {
+            assert!(row.contains(&expected), "{row}");
+        }
+        assert!(!row.contains(&tid(4)), "{row}");
+        assert!(receipt.contains("overall: fail"), "{receipt}");
+        assert!(receipt.contains("task-risk: owner"), "{receipt}");
+    }
+
+    #[test]
+    fn unified_risk_check_accepts_none_and_high_risk_tags() {
+        let (row, _) = risk_check_receipt(&risk_check_plan(&[
+            (1, false, Some("none")),
+            (
+                2,
+                false,
+                Some("security, data-migration, concurrency, public-api"),
+            ),
+        ]));
+        assert!(row.starts_with("| task-risk | pass |"), "{row}");
+    }
+
+    #[test]
+    fn unified_risk_check_ignores_checked_tasks() {
+        let (row, _) = risk_check_receipt(&risk_check_plan(&[
+            (1, true, None),
+            (2, true, Some("ui")),
+            (3, false, Some("none")),
+        ]));
+        assert!(row.starts_with("| task-risk | pass |"), "{row}");
     }
 
     // zero blocking tasks → task-count Fail (a plan with no T-NN bullets is incomplete)

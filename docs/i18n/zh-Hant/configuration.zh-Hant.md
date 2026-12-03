@@ -39,6 +39,7 @@ GAL 的本機設定集中在 `~/.gal/config/config.json`。這些設定值僅屬
 | `hostSubagentModels` | 選用 | 物件 | 宿主子代理程式派送使用的宿主與 tier 模型覆寫。詳見[宿主子代理程式 (host subagent) 派送模式](#宿主子代理程式-host-subagent-派送模式)。 |
 | `memoryHarvest` | 選用 | 物件 | 內容格式為 `{ enabled: boolean }`，預設為關閉的供應商記憶收割設定。詳見下文。 |
 | `quickfix` | 選用 | 物件 | 快速修正路徑的限制值與 Stop 勾點開關。詳見[快速修正路徑 (quickfix)](#快速修正路徑-quickfix)。 |
+| `testRun` | 選用 | 物件 | 每次 `gal test-run` 執行的單元容量。詳見[測試執行容量 (testRun)](#測試執行容量-testrun)。 |
 
 外部筆記後端不屬於 Core 設定範疇。其可攜合約定義於 `plugins/gal-core/conventions/optional-capabilities.md`。儲存庫自有的研究成果預設置於 `.dev/research/`，GAL 的暫存資料則使用儲存庫相對路徑 `.dev/tmp`。
 
@@ -60,6 +61,31 @@ GAL 的本機設定集中在 `~/.gal/config/config.json`。這些設定值僅屬
 ```
 
 格式錯誤的 `quickfix` 鍵會造成錯誤，且不會改用預設值。以下情況都是錯誤：`quickfix` 的值不是物件、限制值不是非負整數、`hook` 的值不是 `true` 或 `false`，以及出現上述四個欄位以外的欄位名稱。
+
+## 測試執行容量 (testRun)
+
+`testRun` 鍵位於 `~/.gal/config/config.json` 的最上層。它設定[工作流程](workflows.zh-Hant.md#測試引擎)所述 `gal test-run` 單次執行的容量。檔案不存在、缺少這個鍵或缺少欄位時，使用下表的預設值。
+
+| 欄位 | 型別 | 預設值 | 說明 |
+| --- | --- | --- | --- |
+| `unitCapacity` | 正整數 | `max(min(n, 3), n / 3)` | 單次執行的 CPU 槽位數。 |
+| `memoryMib` | 正整數 | CPU 槽位數 × 512 | 單次執行的記憶體預算，單位為 MiB。 |
+
+預設公式中的 `n` 是邏輯 CPU 數，除法是整數除法。邏輯 CPU 數為 1、2、4、8、24 時，預設值分別是 1、2、3、3、8 個槽位。無法取得 CPU 數時，預設值是 1 個槽位。預設的記憶體預算足夠大，因此記憶體不會限制槽位數。測試引擎的每個單元占用一個 CPU 槽位與 512 MiB，任一預算沒有空間時，下一個單元會等待。GAL 不讀取即時的記憶體用量。
+
+```json
+{
+  "testRun": { "unitCapacity": 8, "memoryMib": 16384 }
+}
+```
+
+設定檔沒有 `testRun` 時，`install-gal` 技能可以初始化這兩個值。它用上述公式設定 `unitCapacity`，把 `memoryMib` 設為實體記憶體的四分之一，而且只在你同意後寫入。你之後可以編輯這兩個值。刪除欄位後，該值會回到自動預設值。
+
+格式錯誤的設定檔會讓 `gal test-run` 失敗，且不會改用預設值。每則錯誤訊息都包含設定檔路徑：
+
+- JSON 無效時，訊息另外包含 JSON 解析器的錯誤。
+- 根節點不是物件時，訊息另外包含 `root` 一詞與收到的 JSON 型別。
+- `testRun` 的值不是物件、欄位值不是正整數，或出現其他欄位名稱時，訊息另外包含欄位名稱與收到的值。
 
 ## 執行器路由 (executorRouting)
 
@@ -312,7 +338,7 @@ GAL 不會修改下列執行環境自己的 MCP 設定檔：`claude_desktop_conf
 
 封存內容會遮蔽憑證、授權標頭及已知機密值，並保留遮蔽規則版本、範圍、原始長度與原始雜湊。不會自動收集未知環境變數或帳戶資料。封存只保存在儲存庫本機的 Git common directory，不會自動傳送至遠端或納入 Git 追蹤。
 
-若 preflight 收據沒有 `run_id:` 行，也沒有 worktree proof，finalize 會略過封存命令，並以兩個引數呼叫 `gal pipeline-clean <plan-or-prompt>`。完成 worktree 封存後，即使 main 沒有 `run_id:` 行，main 仍以該 worktree proof 進行封存。兩個引數的形式會拒絕已繫結 run 或無法判定 run 關聯的範圍。若 Git common directory 保有同一範圍的 worktree 封存或 closure，或該儲存區無法讀取，它同樣拒絕。若清理回傳 `refused`，finalize 會在報告記錄結果。這些範圍由擁有者手動處理。
+若 preflight 收據與 `gal finalize-check <plan-or-prompt> --retired-run` 都沒有給出 run，也沒有 worktree proof，finalize 會略過封存命令，並以兩個引數呼叫 `gal pipeline-clean <plan-or-prompt>`。完成 worktree 封存後，即使 main 沒有 `run_id:` 行，main 仍以該 worktree proof 進行封存。兩個引數的形式會拒絕已繫結 run 或無法判定 run 關聯的範圍。若 Git common directory 保有同一範圍的 worktree 封存或 closure，或該儲存區無法讀取，它同樣拒絕。若清理回傳 `refused`，finalize 會在報告記錄結果。這些範圍由擁有者手動處理。只有收據沒有 `run_id:` 行且回報 `retired_run: none`，才算沒有 run。`gal finalize-check <plan-or-prompt> --retired-run` 的拒絕結果會停止 finalize，不能當成沒有 run。若在管道結束後、finalize 之前重新編譯或升級過 `gal`，該指令會因執行檔綁定不符而拒絕。此時請用管道結束時那個版本的 `gal` 執行 finalize。
 
 執行 `gal usage collect` 時，用量記帳會讀取兩個可選的逐次執行輸入檔。這兩個檔案都不屬於 `~/.gal/config/config.json`，也都不含權杖或成本計數。合約是 [`usage-accounting.md`](../../../plugins/gal-core/conventions/usage-accounting.md)。
 

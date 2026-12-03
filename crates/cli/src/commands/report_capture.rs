@@ -101,7 +101,7 @@ fn receipt_freshness(text: &str, expected: &Value, actual: &Value) -> Value {
     let observed_worktree = field("worktree_root").or_else(|| {
         let coordinator = actual["coordinator_path"].as_str()?;
         let state: pipeline::coordinator::CoordinatorState =
-            serde_json::from_slice(&fs::read(coordinator).ok()?).ok()?;
+            serde_json::from_slice(&read_scope_file(Path::new(coordinator)).ok()??).ok()?;
         Some(state.execution_binding?.worktree_root)
     });
     let prompt_hash = field("prompt_sha256");
@@ -1270,7 +1270,7 @@ pub(crate) fn register_criterion_result(
         return Err(CaptureError("criterion run binding mismatch".into()));
     }
     let scope = super::dispatch::resolve_scope(&prompt).map_err(CaptureError)?;
-    refuse_closed_worktree(common, repo, Some(&scope))?;
+    refuse_closed_worktree(common, repo, Some(&scope), Some(run))?;
     let task = correction_text(&input["task_id"], "task_id")?;
     let membership = super::dispatch::load_criterion_membership(repo, &prompt, task)
         .map_err(CaptureError)?
@@ -1606,7 +1606,7 @@ impl PipelineObservation {
                 .transpose()
                 .map_err(CaptureError)?;
             if plan_scope.is_some() {
-                refuse_closed_worktree(&common, repo, plan_scope.as_deref())?;
+                refuse_closed_worktree(&common, repo, plan_scope.as_deref(), None)?;
             }
             if let (Some(receipt), Some(_)) = (&receipt, &plan_scope) {
                 fs::create_dir_all(
@@ -1922,19 +1922,57 @@ fn scope_entry(receipt: &Path) -> String {
     )
 }
 
+/// Event identity of one run generation at a receipt location. The first generation keeps the
+/// identity that earlier binaries wrote.
+fn generation_id(generation: usize) -> String {
+    match generation {
+        1 => "run-association".into(),
+        _ => format!("run-association-{generation}"),
+    }
+}
+
+/// Every run association of one receipt location, oldest generation first.
+fn run_generations(
+    store: &EvidenceStore,
+    receipt: &Path,
+) -> Result<Vec<EvidenceRecord>, CaptureError> {
+    let entry = scope_entry(receipt);
+    let mut generations = Vec::new();
+    loop {
+        match store.read(&entry, &generation_id(generations.len() + 1)) {
+            Ok(record) if record.content["run_id"].is_string() => generations.push(record),
+            Ok(_) => return Err(CaptureError("malformed association".into())),
+            Err(StoreError::NotFound(_)) => return Ok(generations),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// The association of exactly `run` at one receipt location, current or earlier. It never
+/// answers with another generation.
+pub(crate) fn lookup_run_generation(
+    common: &Path,
+    receipt: &Path,
+    run: &str,
+) -> Result<Option<EvidenceRecord>, CaptureError> {
+    Ok(run_generations(&EvidenceStore::open(common)?, receipt)?
+        .into_iter()
+        .find(|record| record.content["run_id"].as_str() == Some(run)))
+}
+
+/// Resolves the run of the current generation at a receipt location.
 pub(crate) fn resolve_run(common: &Path, receipt: &Path) -> RunAssociation {
     fn resolve(common: &Path, receipt: &Path) -> Result<RunAssociation, CaptureError> {
         let store = EvidenceStore::open(common)?;
-        let associated = match store.read(&scope_entry(receipt), "run-association") {
-            Ok(record) => Some(
-                record.content["run_id"]
-                    .as_str()
-                    .ok_or_else(|| CaptureError("malformed association".into()))?
-                    .to_owned(),
-            ),
-            Err(StoreError::NotFound(_)) => None,
-            Err(error) => return Err(error.into()),
-        };
+        let associated = run_generations(&store, receipt)?
+            .pop()
+            .and_then(|record| record.content["run_id"].as_str().map(str::to_owned));
+        // A retired current generation leaves the location free for a new run.
+        if let Some(run) = associated.as_deref() {
+            if retired_record(&store, run)?.is_some() {
+                return Ok(RunAssociation::None);
+            }
+        }
         let text = match fs::read_to_string(receipt) {
             Ok(text) => Some(text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1977,10 +2015,13 @@ pub(crate) fn resolve_run(common: &Path, receipt: &Path) -> RunAssociation {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
+        // Files that still name a retired run are leftovers and do not bind the location.
+        let receipt_run = unretired(&store, receipt_run)?;
+        let coordinator_run = unretired(&store, coordinator_run.as_deref())?;
         let run = associated.as_deref().or(receipt_run);
         if let Some(run) = run {
             if receipt_run.is_some_and(|other| other != run)
-                || coordinator_run.as_deref().is_some_and(|other| other != run)
+                || coordinator_run.is_some_and(|other| other != run)
             {
                 return Ok(RunAssociation::Unknown);
             }
@@ -2001,22 +2042,2617 @@ pub(crate) fn associate_run(
     operation: &str,
 ) -> Result<(), CaptureError> {
     let store = EvidenceStore::open(common)?;
-    let entry = scope_entry(receipt);
-    match store.read(&entry, "run-association") {
-        Ok(record) if record.content["run_id"].as_str() == Some(run) => return Ok(()),
-        Ok(_) => return Err(CaptureError("conflicting run association".into())),
-        Err(StoreError::NotFound(_)) => {}
-        Err(error) => return Err(error.into()),
+    let _lock = lock(common)?;
+    refuse_retired_run(common, run)?;
+    // A run that already has an association keeps it and does not become current again.
+    if lookup_run_generation(common, receipt, run)?.is_some() {
+        return Ok(());
     }
+    let generation = run_generations(&store, receipt)?.len() + 1;
     store.publish(&event(
-        &entry,
+        &scope_entry(receipt),
         operation,
-        "run-association",
+        &generation_id(generation),
         "pipeline",
         "run-association",
         json!({"run_id":run}),
     ))?;
     Ok(())
+}
+
+/// Event identity of the terminal record in the evidence entry of its run.
+const TERMINAL_EVENT: &str = "pipeline-terminal";
+
+fn retired_record(
+    store: &EvidenceStore,
+    run: &str,
+) -> Result<Option<EvidenceRecord>, CaptureError> {
+    match store.read(run, TERMINAL_EVENT) {
+        Ok(record) => Ok(Some(record)),
+        Err(StoreError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Keeps `run` only when it has no terminal record.
+fn unretired<'a>(
+    store: &EvidenceStore,
+    run: Option<&'a str>,
+) -> Result<Option<&'a str>, CaptureError> {
+    match run {
+        Some(id) if retired_record(store, id)?.is_some() => Ok(None),
+        run => Ok(run),
+    }
+}
+
+/// Refuses work on a run that has a terminal record. A writer calls it while it holds the
+/// operation lock.
+pub(crate) fn refuse_retired_run(common: &Path, run: &str) -> Result<(), CaptureError> {
+    if retired_record(&EvidenceStore::open(common)?, run)?.is_some() {
+        return Err(archive_error("Closed: pipeline run is retired"));
+    }
+    Ok(())
+}
+
+/// The run that coordinator or documentation state bytes account to.
+fn coordinator_run(bytes: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Value>(bytes).ok()?["accounting_run"]["run_id"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Takes the operation lock for a write to the state file of `run` and refuses a retired run.
+/// The caller keeps the returned lock until the write ends. A state file that names no run, or
+/// that is outside a Git worktree, has no terminal record to check.
+pub(crate) fn guard_run_state(
+    state: &Path,
+    run: Option<&str>,
+) -> Result<Option<fs::File>, CaptureError> {
+    let recorded = fs::read(state)
+        .ok()
+        .and_then(|bytes| coordinator_run(&bytes));
+    let Some(run) = run.or(recorded.as_deref()) else {
+        return Ok(None);
+    };
+    let state = std::path::absolute(state)?;
+    let Some(root) = state
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+    else {
+        return Ok(None);
+    };
+    let common = super::usage::git_common_dir_in(root).map_err(CaptureError)?;
+    let held = lock(&common)?;
+    refuse_retired_run(&common, run)?;
+    Ok(Some(held))
+}
+
+/// Guards one coordinator or documentation state write. The new bytes name the run, so a new run
+/// can replace the state of a retired one.
+pub(crate) fn guard_state_write(
+    state: &Path,
+    bytes: &[u8],
+) -> Result<Option<fs::File>, CaptureError> {
+    if !state
+        .file_name()
+        .is_some_and(|name| name == "coordinator.json" || name == "documentation-state.json")
+    {
+        return Ok(None);
+    }
+    match coordinator_run(bytes) {
+        Some(run) => guard_run_state(state, Some(&run)),
+        None => Ok(None),
+    }
+}
+
+/// Writes documentation state for `run`, which that state usually does not record.
+pub(crate) fn write_documentation_state(
+    state: &Path,
+    bytes: &[u8],
+    run: &str,
+) -> Result<(), String> {
+    // State that records its own run is guarded by the write itself, which takes the same lock.
+    let _held = match coordinator_run(bytes) {
+        Some(_) => None,
+        None => guard_run_state(state, Some(run)).map_err(|error| error.to_string())?,
+    };
+    super::pipeline_driver::atomic_write(state, bytes).map_err(|error| error.to_string())
+}
+
+/// Guards a projection journal write of the run that the coordinator beside the journal records.
+pub(crate) fn guard_run_journal(journal: &Path) -> Result<Option<fs::File>, String> {
+    guard_run_state(&journal.with_file_name("coordinator.json"), None)
+        .map_err(|error| error.to_string())
+}
+
+/// Recovers a projection journal unless its run is retired.
+pub(crate) fn recover_run_journal(journal: &Path) -> Result<(), String> {
+    let _held = guard_run_journal(journal)?;
+    pipeline::projection_journal::recover(journal)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Saves the immutable terminal record of one run, with its end time and evidence cutoff, and
+/// closes the run. A verified goal also stores the handoff that stays after cleanup. A repeated
+/// call keeps the first record.
+pub(crate) fn record_pipeline_terminal(
+    worktree: &Path,
+    prompt: &Path,
+    run: &str,
+    outcome: &str,
+) -> Result<Value, CaptureError> {
+    let root = worktree.canonicalize()?;
+    let common = super::usage::git_common_dir_in(&root)
+        .map_err(CaptureError)?
+        .canonicalize()?;
+    let scope = super::dispatch::resolve_scope(prompt).map_err(CaptureError)?;
+    let directory = root.join(".dev/pipeline").join(&scope);
+    let store = EvidenceStore::open(&common)?;
+    let _operation = lock(&common)?;
+    let content = match retired_record(&store, run)? {
+        Some(record) => {
+            if record.content["source_worktree"] != json!(root)
+                || record.content["plan_scope"] != json!(scope)
+                || record.content["outcome"] != json!(outcome)
+            {
+                return Err(archive_error("terminal record of this run differs"));
+            }
+            record.content
+        }
+        None => {
+            if lookup_run_generation(&common, &directory.join("preflight.receipt.md"), run)?
+                .is_none()
+            {
+                return Err(archive_error("run has no association at this scope"));
+            }
+            let _revision = super::pipeline_driver::EntryLock::acquire(
+                directory.join(".coordinator-revision-lock"),
+            )
+            .map_err(|error| {
+                archive_error(format!("coordinator revision lock unavailable: {error}"))
+            })?;
+            let handoff = (outcome == "goal-verified")
+                .then(|| terminal_handoff(&root, &directory, &scope, run))
+                .transpose()?;
+            let ended = now();
+            let content = json!({"run_id":run,"plan_scope":scope,"source_worktree":root,
+                "outcome":outcome,"end_unix_ms":ended,"cutoff_unix_ms":ended,"handoff":handoff});
+            let operation = format!("op-{}", &digest_bytes(run.as_bytes())[..16]);
+            let mut record = event(
+                run,
+                &operation,
+                TERMINAL_EVENT,
+                "pipeline",
+                TERMINAL_EVENT,
+                content,
+            );
+            record.recorded_at_unix_ms = ended;
+            store.publish(&record)?;
+            record.content
+        }
+    };
+    write_terminal_marker(&common, &root, run, &scope)?;
+    Ok(content)
+}
+
+/// The closure marker of one retired run. Its file identity includes the boundary, so it never
+/// replaces the marker that a finalize boundary writes for the same run and scope.
+fn write_terminal_marker(
+    common: &Path,
+    root: &Path,
+    run: &str,
+    scope: &str,
+) -> Result<(), CaptureError> {
+    let marker = archive_root(common).join("closures").join(format!(
+        "{}.json",
+        digest_bytes(&archive_json(&json!([root, run, scope, TERMINAL_EVENT]))?)
+    ));
+    check_archive_path(&marker)?;
+    if marker.try_exists()? {
+        return Ok(());
+    }
+    if let Some(parent) = marker.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    archive_replace(
+        &marker,
+        &archive_json(&json!({"source_worktree":root,"run_id":run,"scope":scope,
+            "boundary":TERMINAL_EVENT}))?,
+    )
+}
+
+/// Verifies the coordinator and both receipts of a verified goal on their original bytes, without
+/// taking a lock, and returns the minimal handoff with their redacted bytes.
+fn terminal_handoff(
+    root: &Path,
+    directory: &Path,
+    scope: &str,
+    run: &str,
+) -> Result<Value, CaptureError> {
+    let coordinator_path = directory.join("coordinator.json");
+    let coordinator = match fs::read(&coordinator_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let state = coordinator
+        .as_deref()
+        .map(serde_json::from_slice::<pipeline::coordinator::CoordinatorState>)
+        .transpose()
+        .map_err(|error| archive_error(format!("coordinator malformed: {error}")))?;
+    if state.as_ref().is_some_and(|state| {
+        state.plan_scope != scope
+            || state
+                .accounting_run
+                .as_ref()
+                .is_some_and(|accounting| accounting.run_id != run)
+    }) {
+        return Err(archive_error("coordinator scope or run mismatch"));
+    }
+    let preflight_path = directory.join("preflight.receipt.md");
+    let preflight = fs::read(&preflight_path)?;
+    let handback_path = directory.join("pipeline-handback-check.receipt.md");
+    let handback = fs::read(&handback_path)?;
+    let text = |bytes: &[u8]| {
+        String::from_utf8(bytes.to_vec()).map_err(|_| archive_error("receipt is not text"))
+    };
+    let preflight_text = text(&preflight)?;
+    let handback_text = text(&handback)?;
+    let field = |source: &str, name: &str| {
+        receipt_field(source, name)
+            .map(|value| value.map(str::to_owned))
+            .map_err(CaptureError)
+    };
+    verified_terminal_envelope(&preflight_text, root, scope, state.as_ref())?;
+    let envelope = verified_terminal_envelope(&handback_text, root, scope, state.as_ref())?;
+    if field(&preflight_text, "run_id")?.as_deref() != Some(run) {
+        return Err(archive_error("preflight receipt run mismatch"));
+    }
+    if field(&handback_text, "decision")?.as_deref() != Some("goal-verified") {
+        return Err(archive_error("handback receipt is not goal-verified"));
+    }
+    let head = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "HEAD"])
+        .output()?;
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    if head.is_empty() || field(&handback_text, "head")?.as_deref() != Some(head.as_str()) {
+        return Err(archive_error("handback receipt commit mismatch"));
+    }
+    let guarded = state.as_ref().is_some_and(|state| {
+        state
+            .activation_digest
+            .as_deref()
+            .is_some_and(|digest| !digest.trim().is_empty())
+    });
+    if guarded && !envelope.binding_scope.starts_with("coordinator:") {
+        return Err(archive_error("guarded run needs a coordinator receipt"));
+    }
+    if envelope.binding_scope.starts_with("coordinator:") {
+        let state = state
+            .as_ref()
+            .ok_or_else(|| archive_error("coordinator unavailable"))?;
+        let commit = state
+            .checkpoint
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.commit.as_deref())
+            .unwrap_or("none");
+        if field(&handback_text, "coordinator_revision")? != Some(state.revision.to_string())
+            || field(&handback_text, "coordinator_commit")?.as_deref() != Some(commit)
+        {
+            return Err(archive_error("handback receipt coordinator mismatch"));
+        }
+    }
+    let sealed = |path: &Path, bytes: &[u8]| -> Result<Value, CaptureError> {
+        let source = archived_source(SourceClass::Live, path, bytes)?;
+        Ok(
+            json!({"path":source.path,"original_sha256":source.original_sha256,
+            "original_length":source.original_length,"redacted_sha256":source.archived_sha256,
+            "redacted":source.content}),
+        )
+    };
+    Ok(
+        json!({"run_id":run,"plan_scope":scope,"source_worktree":root,"head":head,
+        "binding_scope":envelope.binding_scope,
+        "execution_binding_sha256":envelope.execution_binding_sha256,
+        "executable_path":envelope.executable_path,
+        "executable_sha256":envelope.executable_sha256,
+        "coordinator_revision":state.as_ref().map(|state| state.revision),
+        "coordinator":coordinator.as_deref().map(|bytes| sealed(&coordinator_path, bytes)).transpose()?,
+        "preflight":sealed(&preflight_path, &preflight)?,
+        "handback":sealed(&handback_path, &handback)?}),
+    )
+}
+
+/// A receipt envelope that agrees with its executable, this worktree, and the coordinator.
+fn verified_terminal_envelope(
+    text: &str,
+    root: &Path,
+    scope: &str,
+    state: Option<&pipeline::coordinator::CoordinatorState>,
+) -> Result<super::finalize_check::ReceiptEnvelope, CaptureError> {
+    let envelope = super::finalize_check::parse_receipt_envelope(text).map_err(CaptureError)?;
+    let executable_sha256 = digest_bytes(&fs::read(&envelope.executable_path)?);
+    let binding = pipeline::coordinator::ExecutionBinding {
+        version: pipeline::coordinator::ExecutionBinding::VERSION,
+        binding_scope: envelope.binding_scope.clone(),
+        worktree_root: super::pipeline_execution::binding_path_text(root),
+        executable_path: envelope.executable_path.clone(),
+        executable_sha256,
+    };
+    if binding.executable_sha256 != envelope.executable_sha256
+        || binding
+            .digest()
+            .map_err(|error| archive_error(error.to_string()))?
+            != envelope.execution_binding_sha256
+    {
+        return Err(archive_error("receipt execution binding mismatch"));
+    }
+    if envelope.binding_scope.starts_with("coordinator:") {
+        let path = root
+            .join(".dev/pipeline")
+            .join(scope)
+            .join("coordinator.json")
+            .canonicalize()?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if envelope.binding_scope != format!("coordinator:{scope}")
+            || envelope.coordinator_path.as_deref() != Some(path.as_str())
+            || state.and_then(|state| state.execution_binding.as_ref()) != Some(&binding)
+        {
+            return Err(archive_error("receipt coordinator binding mismatch"));
+        }
+    }
+    Ok(envelope)
+}
+
+/// What one ordinary preflight leaves in the evidence entry of its observation.
+pub(crate) struct EntryNote {
+    /// `preflight` or `precondition-refusal`.
+    pub kind: &'static str,
+    pub prompt_sha256: String,
+    /// Root of the bounded repair chain that this attempt continues.
+    pub root: Option<String>,
+    pub evidence: Value,
+}
+
+/// Refuses `root` unless it is an open, unbound refusal chain of this worktree and plan scope.
+pub(crate) fn check_entry_parent(
+    common: &Path,
+    worktree: &Path,
+    plan_scope: &str,
+    root: &str,
+) -> Result<(), CaptureError> {
+    let store = EvidenceStore::open(common)?;
+    let _lock = lock(common)?;
+    verify_entry_parent(&store, &fs::canonicalize(worktree)?, plan_scope, root)
+}
+
+fn verify_entry_parent(
+    store: &EvidenceStore,
+    worktree: &Path,
+    plan_scope: &str,
+    root: &str,
+) -> Result<(), CaptureError> {
+    let refuse = |why: &str| Err(CaptureError(format!("entry operation {root} {why}")));
+    let Ok(entry) = entry_id(root) else {
+        return refuse("is not an operation id");
+    };
+    let record = match store.read(&entry, &format!("{root}-preflight-entry")) {
+        Ok(record) => record,
+        Err(StoreError::NotFound(_)) => return refuse("has no recorded preflight entry"),
+        Err(error) => return Err(error.into()),
+    };
+    let content = &record.content;
+    if retired_record(store, &entry)?.is_some() {
+        return refuse("is closed");
+    }
+    if !content["root"].is_null() {
+        return refuse("is not the root of its chain");
+    }
+    if content["worktree"].as_str() != Some(worktree.to_string_lossy().as_ref())
+        || content["plan_scope"].as_str() != Some(plan_scope)
+    {
+        return refuse("belongs to another worktree or plan scope");
+    }
+    match store.read(&entry, "entry-bound") {
+        Ok(_) => return refuse("is already bound to a run"),
+        Err(StoreError::NotFound(_)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    if !content["run_id"].is_null() {
+        return refuse("is already bound to a run");
+    }
+    if content["outcome"].as_str() != Some("refused") {
+        return refuse("is not a refusal");
+    }
+    Ok(())
+}
+
+impl PipelineObservation {
+    /// Ends the observation like `finish`, then records the preflight entry and returns its
+    /// operation id. A passing attempt of a repair chain links the whole chain to its run.
+    pub(crate) fn finish_entry(
+        self,
+        exit: gal_engine::ExitCode,
+        detail: Value,
+        note: EntryNote,
+    ) -> Result<String, CaptureError> {
+        let common = self.common.clone();
+        let operation = self.operation.clone();
+        let plan_scope = self.plan_scope.clone();
+        let worktree = fs::canonicalize(&self.worktree)?;
+        let run = match &self.run {
+            RunAssociation::Bound(run) => Some(run.clone()),
+            _ => None,
+        };
+        self.finish(exit, detail);
+        let store = EvidenceStore::open(&common)?;
+        let entry = entry_id(&operation)?;
+        // The end record is the last one `finish` writes.
+        store.read(&entry, &format!("{operation}-end"))?;
+        let _lock = lock(&common)?;
+        if let Some(root) = &note.root {
+            let scope = plan_scope.as_deref().unwrap_or_default();
+            verify_entry_parent(&store, &worktree, scope, root)?;
+        }
+        let passed = exit == gal_engine::ExitCode::Success;
+        store.publish(&event(
+            &entry,
+            &operation,
+            &format!("{operation}-preflight-entry"),
+            "pipeline",
+            "preflight-entry",
+            json!({"kind":note.kind,"outcome":if passed { "pass" } else { "refused" },
+                "worktree":worktree.to_string_lossy(),"plan_scope":plan_scope,
+                "prompt_sha256":note.prompt_sha256,"root":note.root,"run_id":run,
+                "evidence":note.evidence}),
+        ))?;
+        let Some(root) = note.root else {
+            return Ok(operation);
+        };
+        let parent = entry_id(&root)?;
+        let sequence = store.read(&entry, &operation)?.content["sequence"].clone();
+        store.publish(&event(
+            &parent,
+            &operation,
+            &format!("{operation}-entry-attempt"),
+            "pipeline",
+            "entry-attempt",
+            json!({"root":root,"attempt":operation,"sequence":sequence}),
+        ))?;
+        let Some(run) = run.filter(|_| passed) else {
+            return Ok(operation);
+        };
+        let mut attempts: Vec<(u64, String)> = entries(&store, &parent)?
+            .into_iter()
+            .filter(|record| record.source_kind == "entry-attempt")
+            .map(|record| {
+                (
+                    record.content["sequence"].as_u64().unwrap_or_default(),
+                    record.operation_id,
+                )
+            })
+            .collect();
+        attempts.sort();
+        let members: Vec<&str> = std::iter::once(root.as_str())
+            .chain(attempts.iter().map(|(_, attempt)| attempt.as_str()))
+            .collect();
+        // The run record comes first: a chain marked bound always has its members listed.
+        store.publish(&event(
+            &run,
+            &operation,
+            &format!("{root}-entry-chain"),
+            "pipeline",
+            "entry-chain",
+            json!({"root":root,"members":members}),
+        ))?;
+        store.publish(&event(
+            &parent,
+            &operation,
+            "entry-bound",
+            "pipeline",
+            "entry-bound",
+            json!({"run_id":run}),
+        ))?;
+        Ok(operation)
+    }
+}
+
+/// The one execution that an archive belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ArchiveIdentity {
+    Run(String),
+    /// Root operation of a preflight refusal chain that never bound a run.
+    Entry(String),
+}
+
+impl ArchiveIdentity {
+    fn kind_and_id(&self) -> (&'static str, &str) {
+        match self {
+            Self::Run(run) => ("run", run),
+            Self::Entry(operation) => ("entry", operation),
+        }
+    }
+
+    fn evidence_scope(&self) -> Result<String, CaptureError> {
+        match self {
+            Self::Run(run) => {
+                correction_store_id(&json!(run))?;
+                Ok(run.clone())
+            }
+            Self::Entry(operation) => entry_id(operation),
+        }
+    }
+}
+
+/// One verified archive file.
+#[derive(Debug)]
+pub(crate) struct RunArchive {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+const SELECTION_EVENT: &str = "archive-selection";
+const RUN_ARCHIVE_SCHEMA: u32 = 1;
+const RUN_ARCHIVE_MANIFEST: &str = "manifest.json";
+const RUN_ARCHIVE_SUMMARY: &str = "summary.md";
+const SNAPSHOT_KEYS: [&str; 2] = ["source_snapshot", "prompt_snapshot"];
+
+fn run_archive_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, CaptureError> {
+    cleanup_git(root, args)
+        .ok_or_else(|| archive_error(format!("git {} failed", args.first().unwrap_or(&""))))
+}
+
+fn run_archive_git_line(root: &Path, args: &[&str]) -> Result<String, CaptureError> {
+    Ok(String::from_utf8_lossy(&run_archive_git(root, args)?)
+        .trim()
+        .to_owned())
+}
+
+/// The primary checkout of the repository that `common` belongs to. A candidate counts only when
+/// Git reports it as its own top level with `common` as its Git directory, so a linked worktree,
+/// the Git data directory and an unknown separate Git directory are never accepted.
+pub(crate) fn primary_checkout_root(
+    worktree: &Path,
+    common: &Path,
+) -> Result<PathBuf, CaptureError> {
+    let common = common.canonicalize()?;
+    let mut candidates = vec![worktree.to_path_buf()];
+    if let Some(configured) = cleanup_git(&common, &["config", "--local", "--get", "core.worktree"])
+    {
+        candidates.push(common.join(String::from_utf8_lossy(&configured).trim()));
+    }
+    if common.file_name().is_some_and(|name| name == ".git") {
+        candidates.extend(common.parent().map(Path::to_path_buf));
+    }
+    let mut verified = BTreeSet::new();
+    for candidate in candidates {
+        let Ok(candidate) = candidate.canonicalize() else {
+            continue;
+        };
+        let reported = |flag: &str| {
+            let bytes = cleanup_git(&candidate, &["rev-parse", flag])?;
+            candidate
+                .join(String::from_utf8_lossy(&bytes).trim())
+                .canonicalize()
+                .ok()
+        };
+        if reported("--show-toplevel").as_ref() == Some(&candidate)
+            && reported("--git-dir").as_ref() == Some(&common)
+        {
+            verified.insert(candidate);
+        }
+    }
+    match (verified.pop_first(), verified.is_empty()) {
+        (Some(root), true) => Ok(root),
+        _ => Err(archive_error(format!(
+            "primary checkout path is unverified for {}",
+            common.display()
+        ))),
+    }
+}
+
+/// Refs that keep a commit alive after the source worktree and its run records are gone. A run
+/// often loses its own feature branch, so only the integration branch that the plan declares, its
+/// remote copies and the tags count. The run records name no branch of their own.
+fn durable_refs(root: &Path, scope: &str) -> Result<Vec<String>, CaptureError> {
+    let declared = fs::read_to_string(root.join(".dev/plans").join(format!("{scope}.prompt.md")))
+        .ok()
+        .and_then(|text| super::integration_branch::declared(&text).ok())
+        .unwrap_or_else(|| super::integration_branch::DEFAULT_BRANCH.to_owned());
+    let mut patterns = vec!["refs/tags".to_owned()];
+    // A branch name with a glob character or a leading dash selects nothing.
+    if !declared.starts_with('-') && !declared.contains(['*', '?', '[', '\\']) {
+        patterns.push(format!("refs/heads/{declared}"));
+        patterns.push(format!("refs/remotes/*/{declared}"));
+    }
+    let mut args = vec!["for-each-ref", "--format=%(refname)"];
+    args.extend(patterns.iter().map(String::as_str));
+    Ok(run_archive_git_line(root, &args)?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// A commit on a durable ref that holds exactly these bytes at `relative`, with the blob id.
+fn durable_version(
+    root: &Path,
+    refs: &[String],
+    relative: &str,
+    sha256: &str,
+) -> Result<Option<(String, String)>, CaptureError> {
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let pathspec = format!(":(literal){relative}");
+    let mut args = vec!["log", "--full-history", "--format=%H"];
+    args.extend(refs.iter().map(String::as_str));
+    args.extend(["--", pathspec.as_str()]);
+    for commit in run_archive_git_line(root, &args)?.lines() {
+        let object = format!("{commit}:{relative}");
+        if cleanup_git(root, &["cat-file", "blob", &object])
+            .is_some_and(|bytes| digest_bytes(&bytes) == sha256)
+        {
+            let blob = run_archive_git_line(root, &["rev-parse", &object])?;
+            return Ok(Some((commit.to_owned(), blob)));
+        }
+    }
+    Ok(None)
+}
+
+fn run_archive_diff(root: &Path, base: &str, end: &str) -> Result<Vec<u8>, CaptureError> {
+    run_archive_git(
+        root,
+        &[
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            &format!("{base}..{end}"),
+        ],
+    )
+}
+
+/// A record without its embedded plan and prompt bodies. Each body is listed as a version.
+fn strip_snapshots(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                match value.as_str() {
+                    Some(text) if SNAPSHOT_KEYS.contains(&key.as_str()) => {
+                        *value = json!({"version_sha256":digest_bytes(text.as_bytes())});
+                    }
+                    _ => strip_snapshots(value),
+                }
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(strip_snapshots),
+        _ => {}
+    }
+}
+
+fn snapshot_texts<'a>(value: &'a Value, found: &mut Vec<(String, &'a str)>, pointer: &str) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                let child = format!("{pointer}/{}", key.replace('~', "~0").replace('/', "~1"));
+                match value.as_str() {
+                    Some(text) if SNAPSHOT_KEYS.contains(&key.as_str()) => {
+                        found.push((child, text));
+                    }
+                    _ => snapshot_texts(value, found, &child),
+                }
+            }
+        }
+        Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                snapshot_texts(value, found, &format!("{pointer}/{index}"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The unredacted bytes that one saved recipe stands for. A retry reads them again.
+fn recipe_bytes(common: &Path, root: &Path, recipe: &Value) -> Result<Vec<u8>, CaptureError> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| archive_error("malformed archive recipe"))
+    };
+    if let Some(inline) = recipe["inline"].as_str() {
+        return Ok(inline.as_bytes().to_vec());
+    }
+    if let Some(path) = recipe["file"].as_str() {
+        let path = Path::new(path);
+        check_archive_path(path)?;
+        return fs::read(path).map_err(|error| {
+            archive_error(format!(
+                "missing required source: {}: {error}",
+                path.display()
+            ))
+        });
+    }
+    if recipe["record"].is_array() || recipe["snapshot"].is_array() {
+        let snapshot = recipe["snapshot"].is_array();
+        let parts = &recipe[if snapshot { "snapshot" } else { "record" }];
+        let record = EvidenceStore::open(common)?.read(&text(&parts[0])?, &text(&parts[1])?)?;
+        let mut value =
+            serde_json::to_value(&record).map_err(|error| archive_error(error.to_string()))?;
+        if snapshot {
+            return value
+                .pointer(&text(&parts[2])?)
+                .and_then(Value::as_str)
+                .map(|body| body.as_bytes().to_vec())
+                .ok_or_else(|| archive_error("missing recorded snapshot"));
+        }
+        strip_snapshots(&mut value);
+        return serde_json::to_vec_pretty(&value).map_err(|error| archive_error(error.to_string()));
+    }
+    if recipe["diff"].is_array() {
+        let parts = &recipe["diff"];
+        return run_archive_diff(root, &text(&parts[0])?, &text(&parts[1])?);
+    }
+    if let Some(object) = recipe["blob"].as_str() {
+        return run_archive_git(root, &["cat-file", "blob", object]);
+    }
+    Err(archive_error("malformed archive recipe"))
+}
+
+/// Items of one archive while they are collected. Equal packaged bytes are stored once, and each
+/// origin keeps its own entry.
+struct ArchiveItems<'a> {
+    common: &'a Path,
+    root: &'a Path,
+    items: BTreeMap<String, Value>,
+}
+
+impl ArchiveItems<'_> {
+    fn add_archive_item(
+        &mut self,
+        name: Option<String>,
+        label: &str,
+        membership: &str,
+        recipe: Value,
+    ) -> Result<String, CaptureError> {
+        let raw = recipe_bytes(self.common, self.root, &recipe)?;
+        let sealed = archived_source(SourceClass::Live, Path::new(label), &raw)?;
+        let body = sealed.content.unwrap_or_default().into_bytes();
+        let sha256 = digest_bytes(&body);
+        let origin = json!({"source":label,"membership":membership,
+            "original_sha256":sealed.original_sha256,"original_length":sealed.original_length,
+            "recipe":recipe});
+        let name = match name {
+            Some(name) => name,
+            None => {
+                let existing = self.items.iter().find(|(name, item)| {
+                    name.starts_with("files/") && item["sha256"] == sha256.as_str()
+                });
+                match existing {
+                    Some((name, _)) => name.clone(),
+                    None => format!(
+                        "files/{}-{}",
+                        &sha256[..16],
+                        run_archive_name_part(label.rsplit(['/', '\\']).next().unwrap_or(label))
+                    ),
+                }
+            }
+        };
+        let item = self
+            .items
+            .entry(name.clone())
+            .or_insert_with(|| json!({"sha256":sha256,"length":body.len(),"origins":[]}));
+        if item["sha256"] != sha256.as_str() {
+            return Err(archive_error(format!("two sources share the name {name}")));
+        }
+        if let Some(origins) = item["origins"].as_array_mut() {
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        Ok(name)
+    }
+}
+
+/// An in-package name for a source: relative to the worktree, or only the file name outside it.
+fn run_archive_label(root: &Path, path: &Path) -> String {
+    match comparable_path(path).strip_prefix(comparable_path(root)) {
+        Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
+        Err(_) if path.is_relative() => path.to_string_lossy().replace('\\', "/"),
+        Err(_) => format!(
+            "external:{}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ),
+    }
+}
+
+/// A file name part that is safe on every platform.
+fn run_archive_name_part(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') => c,
+            _ => '-',
+        })
+        .take(80)
+        .collect()
+}
+
+/// Whether a path below a run scope is never evidence: lock nodes, caches, build directories,
+/// test evidence indexes and nested checkouts.
+fn excluded_run_source(root: &Path, path: &Path) -> bool {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let names: Vec<_> = relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    if names.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            ".operation-custody"
+                | ".coordinator-revision-lock"
+                | ".lock"
+                | "cache"
+                | ".cache"
+                | "node_modules"
+                | "target"
+                | "test-evidence"
+        ) || name.starts_with("cargo-target")
+    }) {
+        return true;
+    }
+    path.ancestors()
+        .skip(1)
+        .take_while(|ancestor| ancestor.starts_with(root) && *ancestor != root)
+        .any(|ancestor| ancestor.join(".git").exists())
+}
+
+fn run_scope_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut BTreeSet<PathBuf>,
+) -> Result<(), CaptureError> {
+    check_archive_path(directory)?;
+    let listing = match fs::read_dir(directory) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in listing {
+        let path = entry?.path();
+        if excluded_run_source(root, &path) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path)?;
+        if linked_metadata(&metadata) {
+            continue;
+        }
+        if metadata.is_dir() {
+            if !path.join(".git").exists() {
+                run_scope_files(root, &path, files)?;
+            }
+        } else {
+            files.insert(path);
+        }
+    }
+    Ok(())
+}
+
+/// One recorded or current version of a plan or prompt.
+struct PlanVersion {
+    path: PathBuf,
+    sha256: String,
+    /// Where the bytes still exist outside durable history.
+    recipe: Option<Value>,
+}
+
+/// Observation records name the receipts that a preflight or handback is expected to write. A
+/// refused execution may never write one, so an absent expectation is a gap, not a lost source.
+fn drop_unwritten_receipts(
+    root: &Path,
+    record: &EvidenceRecord,
+    content: &mut Value,
+    gaps: &mut BTreeSet<String>,
+) {
+    if !matches!(
+        record.source_kind.as_str(),
+        "verification-expected" | "transition"
+    ) {
+        return;
+    }
+    let mut written = |path: &Value| {
+        let Some(path) = path.as_str().filter(|path| !path.is_empty()) else {
+            return true;
+        };
+        if root.join(path).exists() {
+            return true;
+        }
+        gaps.insert(format!(
+            "expected receipt was never written: {}",
+            run_archive_label(root, Path::new(path))
+        ));
+        false
+    };
+    let Some(fields) = content.as_object_mut() else {
+        return;
+    };
+    if fields
+        .get("receipt_path")
+        .is_some_and(|path| !written(path))
+    {
+        fields.remove("receipt_path");
+    }
+    if let Some(Value::Array(paths)) = fields.get_mut("required_receipts") {
+        paths.retain(|path| written(path));
+    }
+}
+
+/// Collects the fixed source set of one ended execution and the first metric results.
+fn select_run_archive(
+    common: &Path,
+    root: &Path,
+    identity: &ArchiveIdentity,
+    terminal: &Value,
+) -> Result<Value, CaptureError> {
+    let store = EvidenceStore::open(common)?;
+    let (kind, id) = identity.kind_and_id();
+    let evidence_scope = identity.evidence_scope()?;
+    let number = |field: &str| {
+        terminal[field]
+            .as_u64()
+            .ok_or_else(|| archive_error(format!("terminal record lacks {field}")))
+    };
+    let (end, cutoff) = (number("end_unix_ms")?, number("cutoff_unix_ms")?);
+    let scope = terminal["plan_scope"]
+        .as_str()
+        .ok_or_else(|| archive_error("terminal record lacks plan_scope"))?;
+    correction_store_id(&json!(scope))?;
+    let mut items = ArchiveItems {
+        common,
+        root,
+        items: BTreeMap::new(),
+    };
+    let mut gaps = BTreeSet::new();
+    let receipt = root
+        .join(".dev/pipeline")
+        .join(scope)
+        .join("preflight.receipt.md");
+
+    // Evidence of this execution only: its own scope, its operations and its entry chain.
+    let in_time = |record: &EvidenceRecord| {
+        record.recorded_at_unix_ms <= cutoff && record.source_kind != SELECTION_EVENT
+    };
+    let mut records: BTreeMap<(String, String), (EvidenceRecord, &str)> = BTreeMap::new();
+    let own: Vec<_> = entries(&store, &evidence_scope)?
+        .into_iter()
+        .filter(in_time)
+        .collect();
+    let mut operations: BTreeSet<String> = own
+        .iter()
+        .map(|record| record.operation_id.clone())
+        .collect();
+    for record in own
+        .iter()
+        .filter(|record| record.source_kind == "entry-chain")
+    {
+        let members = record.content["members"]
+            .as_array()
+            .ok_or_else(|| archive_error("malformed entry chain"))?;
+        operations.extend(members.iter().filter_map(Value::as_str).map(str::to_owned));
+    }
+    for record in own {
+        records.insert(
+            (evidence_scope.clone(), record.event_id.clone()),
+            (record, "run"),
+        );
+    }
+    let mut entry_scopes: BTreeSet<String> = operations
+        .iter()
+        .filter_map(|operation| entry_id(operation).ok())
+        .collect();
+    if kind == "run" {
+        for directory in fs::read_dir(common.join("gal/evidence/v1"))? {
+            let directory = directory?;
+            let name = directory.file_name().to_string_lossy().into_owned();
+            if name.starts_with("entry-")
+                && !name.starts_with("entry-scope-")
+                && directory.file_type()?.is_dir()
+                && entries(&store, &name)?.iter().any(|record| {
+                    record.source_kind == "operation-begin"
+                        && record.content["run_id"].as_str() == Some(id)
+                })
+            {
+                entry_scopes.insert(name);
+            }
+        }
+        if let Some(association) = lookup_run_generation(common, &receipt, id)? {
+            records.insert(
+                (association.run_id.clone(), association.event_id.clone()),
+                (association, "run"),
+            );
+        }
+    }
+    for entry in &entry_scopes {
+        for record in entries(&store, entry)?.into_iter().filter(in_time) {
+            records.insert((entry.clone(), record.event_id.clone()), (record, "run"));
+        }
+    }
+    let frozen = match identity {
+        ArchiveIdentity::Run(run) => Some(
+            pipeline::report::freeze_inputs_at(common, run, cutoff)
+                .map_err(|error| archive_error(error.to_string()))?,
+        ),
+        ArchiveIdentity::Entry(_) => None,
+    };
+    for source in frozen.iter().flat_map(|frozen| &frozen.scoped_evidence) {
+        let key = (source.scope.clone(), source.event_id.clone());
+        if source.membership == EvidenceMembership::Context && !records.contains_key(&key) {
+            let record = store.read(&source.scope, &source.event_id)?;
+            records.insert(key, (record, "context"));
+        }
+    }
+
+    // Records, with the plan and prompt versions they name.
+    let mut versions: Vec<PlanVersion> = Vec::new();
+    let mut registered = BTreeSet::new();
+    let mut embedded = HistoricalSources::new();
+    let mut removed = RemovedSources {
+        prior: None,
+        referenced: BTreeMap::new(),
+        origin: None,
+    };
+    let mut timeline = Vec::new();
+    for ((record_scope, event_id), (record, membership)) in &records {
+        let folder = if *membership == "context" {
+            "context"
+        } else {
+            "records"
+        };
+        let name = format!(
+            "{folder}/{}/{}.json",
+            run_archive_name_part(record_scope),
+            run_archive_name_part(event_id)
+        );
+        items.add_archive_item(
+            Some(name.clone()),
+            &format!("evidence:{record_scope}/{event_id}"),
+            membership,
+            json!({"record":[record_scope, event_id]}),
+        )?;
+        if *membership == "context" {
+            continue;
+        }
+        timeline.push((record.recorded_at_unix_ms, name, record));
+        let value =
+            serde_json::to_value(record).map_err(|error| archive_error(error.to_string()))?;
+        let mut snapshots = Vec::new();
+        snapshot_texts(&value, &mut snapshots, "");
+        let mut content = record.content.clone();
+        if matches!(record.source_kind.as_str(), "run" | "criterion-manifest") {
+            for field in ["source", "prompt"] {
+                let (Some(path), Some(sha256)) = (
+                    record.content[format!("{field}_path")]
+                        .as_str()
+                        .filter(|path| !path.is_empty()),
+                    record.content[format!("{field}_sha256")].as_str(),
+                ) else {
+                    continue;
+                };
+                versions.push(PlanVersion {
+                    path: root.join(path),
+                    sha256: sha256.to_owned(),
+                    recipe: None,
+                });
+                if let Some(fields) = content.as_object_mut() {
+                    fields.remove(&format!("{field}_path"));
+                }
+            }
+        }
+        for (pointer, text) in snapshots {
+            let sha256 = digest_bytes(text.as_bytes());
+            let field = if pointer.ends_with("/source_snapshot") {
+                "source"
+            } else {
+                "prompt"
+            };
+            let path = record.content[format!("{field}_path")]
+                .as_str()
+                .or_else(|| {
+                    record.content["documentation_binding"][format!("{field}_path")].as_str()
+                });
+            let fallback = match field {
+                "source" => format!(".dev/plans/{scope}.md"),
+                _ => format!(".dev/plans/{scope}.prompt.md"),
+            };
+            versions.push(PlanVersion {
+                path: root.join(path.unwrap_or(&fallback)),
+                sha256,
+                recipe: Some(json!({"snapshot":[record_scope, event_id, pointer]})),
+            });
+        }
+        drop_unwritten_receipts(root, record, &mut content, &mut gaps);
+        registered_archive_paths(
+            &content,
+            root,
+            &mut registered,
+            &mut embedded,
+            &mut removed,
+            None,
+        )?;
+    }
+
+    // Usage records inside the cutoff.
+    if let Some(frozen) = &frozen {
+        let mut usage = BTreeSet::new();
+        archive_files(
+            &common.join("gal/usage/v1").join(id),
+            &mut usage,
+            true,
+            None,
+        )?;
+        for path in usage {
+            let (Some(record), Some(folder)) = (
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".record.json")),
+                path.parent()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str()),
+            ) else {
+                continue;
+            };
+            if frozen.usage_evidence_ids.contains_key(record)
+                || frozen.snapshot_ids.contains_key(record)
+            {
+                items.add_archive_item(
+                    Some(format!(
+                        "usage/{}/{}.json",
+                        run_archive_name_part(folder),
+                        run_archive_name_part(record)
+                    )),
+                    &format!("usage:{id}/{record}"),
+                    "run",
+                    json!({"file":path}),
+                )?;
+            }
+        }
+    }
+
+    // Runtime files of the scope, then outputs that the records of this execution registered.
+    let generations = run_generations(&store, &receipt)?;
+    // The receipt of the last handback names no run. The latest generation owns it.
+    let handback = generations
+        .last()
+        .filter(|record| record.content["run_id"].as_str() == Some(id))
+        .map(|_| receipt.with_file_name("pipeline-handback-check.receipt.md"));
+    let others: Vec<String> = generations
+        .iter()
+        .filter_map(|record| record.content["run_id"].as_str())
+        .filter(|run| *run != id)
+        .map(str::to_owned)
+        .collect();
+    let own_run = (kind == "run").then_some(id);
+    let mut files = BTreeSet::new();
+    if own_run.is_some() {
+        run_scope_files(root, &root.join(".dev/pipeline").join(scope), &mut files)?;
+    }
+    files.extend(registered.iter().cloned());
+    let plans = root.join(".dev/plans");
+    let mut pending: Vec<PathBuf> = files.into_iter().collect();
+    let mut inspected = BTreeSet::new();
+    // Snapshots and specs that a proven host close may have removed.
+    let mut host_removed = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if !inspected.insert(path.clone())
+            || path.starts_with(&plans)
+            || path.starts_with(common)
+            || excluded_run_source(root, &path)
+        {
+            continue;
+        }
+        // A recorded receipt text stays in its record when its file is gone.
+        if !path.exists() && embedded.keys().any(|(known, _)| *known == path) {
+            continue;
+        }
+        if !path.exists() && host_removed.contains(&path) {
+            gaps.insert(format!(
+                "removed by the host close: {}",
+                run_archive_label(root, &path)
+            ));
+            continue;
+        }
+        let raw = recipe_bytes(common, root, &json!({"file":path}))?;
+        let text = String::from_utf8_lossy(&raw);
+        let label = run_archive_label(root, &path);
+        let names_own = own_run.is_some_and(|run| text.contains(run));
+        let foreign = !names_own && others.iter().any(|run| text.contains(run.as_str()));
+        let unattributed = !names_own
+            && !others.is_empty()
+            && !registered.contains(&path)
+            && handback.as_ref() != Some(&path);
+        if foreign || unattributed {
+            if !foreign {
+                gaps.insert(format!("unattributed shared file left in place: {label}"));
+            }
+            continue;
+        }
+        if path.to_string_lossy().ends_with(".prompt.bak") {
+            versions.push(PlanVersion {
+                path: root.join(format!(".dev/plans/{scope}.prompt.md")),
+                sha256: digest_bytes(&raw),
+                recipe: Some(json!({"file":path})),
+            });
+            continue;
+        }
+        items.add_archive_item(None, &label, "run", json!({"file":path}))?;
+        let parsed = if captured_process_output(&path) {
+            None
+        } else {
+            serde_json::from_slice::<Value>(&raw).ok()
+        };
+        if let Some(mut value) = parsed {
+            let mut named = BTreeSet::new();
+            if let Some(run) = own_run {
+                if let Some(cleaned) = cleaned_host_artifacts(&path, &raw, root, run, scope)? {
+                    let state = std::mem::take(&mut value["state"]);
+                    registered_archive_paths(
+                        &state,
+                        root,
+                        &mut named,
+                        &mut embedded,
+                        &mut removed,
+                        Some(&cleaned),
+                    )?;
+                    host_removed.extend([cleaned.snapshot, cleaned.spec]);
+                }
+            }
+            registered_archive_paths(&value, root, &mut named, &mut embedded, &mut removed, None)?;
+            registered.extend(named.iter().cloned());
+            pending.extend(named);
+        }
+    }
+    for (path, bytes, _) in gap_markers(root)? {
+        gaps.insert(format!(
+            "unowned usage-gap marker left in place: {} sha256 {}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            digest_bytes(&bytes)
+        ));
+    }
+
+    // Code and plan versions: a reference when durable history keeps it, otherwise its bytes.
+    let refs = durable_refs(root, scope)?;
+    let code = if kind == "run" {
+        let base = store
+            .read(id, "run")
+            .ok()
+            .and_then(|record| record.content["git_base"].as_str().map(str::to_owned))
+            .filter(|base| base != "unknown");
+        let last = match terminal["handoff"]["head"].as_str() {
+            Some(head) => head.to_owned(),
+            None => run_archive_git_line(root, &["rev-parse", "HEAD"])?,
+        };
+        let kept = refs
+            .iter()
+            .find(|name| cleanup_git(root, &["merge-base", "--is-ancestor", &last, name]).is_some())
+            .cloned();
+        if kept.is_none() {
+            let base = base.as_deref().ok_or_else(|| {
+                archive_error("unreachable final commit has no recorded base commit")
+            })?;
+            items.add_archive_item(
+                Some("git/changes.diff".into()),
+                "git:diff",
+                "run",
+                json!({"diff":[base, last]}),
+            )?;
+        }
+        json!({"base_commit":base,"final_commit":last,"final_reachable_from":kept})
+    } else {
+        json!({"not_applicable":"no run is bound to this entry"})
+    };
+    for suffix in [".md", ".prompt.md"] {
+        let path = plans.join(format!("{scope}{suffix}"));
+        if path.is_file() {
+            versions.push(PlanVersion {
+                sha256: digest_bytes(&fs::read(&path)?),
+                recipe: Some(json!({"file":path})),
+                path,
+            });
+        }
+    }
+    if kind == "entry" {
+        for (record, _) in records.values() {
+            let Some(sha256) = record.content["prompt_sha256"].as_str() else {
+                continue;
+            };
+            if record.source_kind == "preflight-entry"
+                && !versions.iter().any(|version| version.sha256 == sha256)
+            {
+                let path = plans.join(format!("{scope}.prompt.md"));
+                let relative = format!(".dev/plans/{scope}.prompt.md");
+                if durable_version(root, &refs, &relative, sha256)?.is_some() {
+                    versions.push(PlanVersion {
+                        path,
+                        sha256: sha256.to_owned(),
+                        recipe: None,
+                    });
+                } else {
+                    gaps.insert(format!("prompt version not retained: sha256 {sha256}"));
+                }
+            }
+        }
+    }
+    let mut grouped: BTreeMap<(String, PathBuf), Vec<Value>> = BTreeMap::new();
+    for version in versions {
+        grouped
+            .entry((version.sha256, version.path))
+            .or_default()
+            .extend(version.recipe);
+    }
+    let mut referenced = Vec::new();
+    for ((sha256, path), recipes) in grouped {
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| archive_error("recorded plan path is outside the worktree"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Some((commit, blob)) = durable_version(root, &refs, &relative, &sha256)? {
+            referenced.push(json!({"path":relative,"sha256":sha256,"commit":commit,"blob":blob}));
+            continue;
+        }
+        let matches = |recipe: &Value| {
+            recipe_bytes(common, root, recipe).is_ok_and(|bytes| digest_bytes(&bytes) == sha256)
+        };
+        let recipe = recipes
+            .into_iter()
+            .chain([json!({"file":path})])
+            .find(|recipe| matches(recipe))
+            .or_else(|| {
+                let commits = cleanup_git(root, &["log", "--format=%H", "HEAD", "--", &relative])?;
+                String::from_utf8_lossy(&commits)
+                    .lines()
+                    .map(|commit| json!({"blob":format!("{commit}:{relative}")}))
+                    .find(|recipe| matches(recipe))
+            })
+            .ok_or_else(|| {
+                archive_error(format!(
+                    "missing required source version: {relative} sha256 {sha256}"
+                ))
+            })?;
+        let name = items.add_archive_item(
+            Some(format!(
+                "versions/{}-{}",
+                &sha256[..16.min(sha256.len())],
+                run_archive_name_part(relative.rsplit('/').next().unwrap_or(&relative))
+            )),
+            &relative,
+            "run",
+            recipe,
+        )?;
+        referenced.push(json!({"path":relative,"sha256":sha256,"stored":name}));
+    }
+
+    // Governance results are computed once. A retry reads these saved items.
+    let metrics = match &frozen {
+        Some(frozen) => {
+            for (name, mut text) in run_archive_metrics(root, frozen)? {
+                // A result can quote a record, and a record can embed a plan or prompt body.
+                for record in &frozen.records {
+                    let mut snapshots = Vec::new();
+                    snapshot_texts(&record.content, &mut snapshots, "");
+                    for (_, body) in snapshots {
+                        let reference = format!("version_sha256 {}", digest_bytes(body.as_bytes()));
+                        text = text.replace(&format!("{body:?}"), &format!("{reference:?}"));
+                    }
+                }
+                items.add_archive_item(
+                    Some(format!("metrics/{name}.txt")),
+                    &format!("metric:{name}"),
+                    "run",
+                    json!({"inline":text}),
+                )?;
+            }
+            for gap in &frozen.missing_references {
+                gaps.insert(format!(
+                    "missing reference: {} from {}/{}: {}",
+                    gap.reference, gap.source_scope, gap.source_id, gap.reason
+                ));
+            }
+            json!("metrics/")
+        }
+        None => json!({"not_applicable":"no run is bound to this entry"}),
+    };
+
+    let manifest = json!({"schema_version":RUN_ARCHIVE_SCHEMA,
+        "identity":{"kind":kind,"id":id},"plan":scope,"source_worktree":root,
+        "outcome":terminal["outcome"],"end_unix_ms":end,"cutoff_unix_ms":cutoff,
+        "gal_version":env!("CARGO_PKG_VERSION"),
+        "boundary_note":"Archive cost and results recorded after the cutoff are not included.",
+        "code":code,"versions":referenced,"metrics":metrics,"gaps":gaps});
+    let usage = frozen
+        .as_ref()
+        .map(|frozen| frozen.observations.as_slice())
+        .unwrap_or_default();
+    let summary = run_archive_summary(&manifest, &mut timeline, usage, &items.items);
+    items.add_archive_item(
+        Some(RUN_ARCHIVE_SUMMARY.into()),
+        "summary",
+        "run",
+        json!({"inline":summary}),
+    )?;
+    let mut manifest = manifest;
+    manifest["items"] =
+        serde_json::to_value(&items.items).map_err(|error| archive_error(error.to_string()))?;
+    Ok(manifest)
+}
+
+fn run_archive_metrics(
+    root: &Path,
+    frozen: &FrozenInputs,
+) -> Result<Vec<(&'static str, String)>, CaptureError> {
+    use pipeline::report::metrics;
+    let input =
+        MetricInput::from_frozen(frozen).map_err(|error| archive_error(error.to_string()))?;
+    let roster =
+        match fs::read_to_string(root.join("plugins/gal-core/conventions/governance-report.md")) {
+            Ok(text) => text,
+            Err(_) => pipeline::report::evidence::embedded_roster().to_owned(),
+        };
+    fn shown<T: std::fmt::Debug, E: std::fmt::Display>(result: Result<T, E>) -> String {
+        match result {
+            Ok(value) => format!("{value:#?}\n"),
+            Err(error) => format!("error: {error}\n"),
+        }
+    }
+    let population = "actual";
+    Ok(vec![
+        (
+            "state-consistency",
+            format!("{:#?}\n", metrics::state_consistency(&input, population)),
+        ),
+        (
+            "receipt-rejection",
+            format!("{:#?}\n", metrics::receipt_rejection(&input, population)),
+        ),
+        ("security", shown(metrics::security(&input, population))),
+        (
+            "correctness",
+            shown(metrics::correctness(&input, population)),
+        ),
+        (
+            "cost-efficiency",
+            shown(metrics::cost_efficiency(&input, population)),
+        ),
+        (
+            "failure-recovery",
+            shown(metrics::failure_recovery(&input, population)),
+        ),
+        (
+            "correction-effectiveness",
+            shown(correction_effectiveness(
+                &input,
+                population,
+                CorrectionScope::Run,
+            )),
+        ),
+        (
+            "design-effectiveness",
+            shown(pipeline::report::design::design_effectiveness(
+                &input, population, &roster,
+            )),
+        ),
+    ])
+}
+
+fn run_archive_summary(
+    manifest: &Value,
+    timeline: &mut [(u64, String, &EvidenceRecord)],
+    usage: &[pipeline::usage::reconcile::ObservationRecord],
+    items: &BTreeMap<String, Value>,
+) -> String {
+    timeline.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let shown = |value: &Value| match value {
+        Value::String(text) => text.clone(),
+        value => value.to_string(),
+    };
+    let mut text = String::from("# Execution summary\n\n");
+    for field in [
+        "identity",
+        "plan",
+        "outcome",
+        "end_unix_ms",
+        "cutoff_unix_ms",
+        "gal_version",
+        "code",
+        "boundary_note",
+    ] {
+        text.push_str(&format!("- {field}: {}\n", shown(&manifest[field])));
+    }
+    text.push_str("\n## Records in order\n\n");
+    text.push_str("Records with the same time have no confirmed order.\n\n");
+    text.push_str("| Time (ms) | Phase | Task | Attempt | Kind | Record |\n");
+    text.push_str("| --- | --- | --- | --- | --- | --- |\n");
+    let mut attempts: Vec<&str> = Vec::new();
+    for (time, name, record) in timeline.iter() {
+        let attempt = record.attempt_id.as_deref();
+        if let Some(attempt) = attempt.filter(|attempt| !attempts.contains(attempt)) {
+            attempts.push(attempt);
+        }
+        text.push_str(&format!(
+            "| {time} | {} | {} | {} | {} | [{}]({name}) |\n",
+            record.phase,
+            record.task_id.as_deref().unwrap_or("-"),
+            attempt.unwrap_or("-"),
+            record.source_kind,
+            record.event_id,
+        ));
+    }
+    text.push_str("\n## Usage by attempt\n\n| Attempt | Usage |\n| --- | --- |\n");
+    for attempt in attempts {
+        let count = usage
+            .iter()
+            .filter(|record| record.observation.identity.attempt_id.as_deref() == Some(attempt))
+            .count();
+        let value = match count {
+            0 => "not provided".to_owned(),
+            count => format!("{count} observation(s)"),
+        };
+        text.push_str(&format!("| {attempt} | {value} |\n"));
+    }
+    text.push_str("\n## Plan and prompt versions\n\n");
+    for version in manifest["versions"].as_array().into_iter().flatten() {
+        match version["stored"].as_str() {
+            Some(name) => text.push_str(&format!(
+                "- {}: [{name}]({name})\n",
+                shown(&version["path"])
+            )),
+            None => text.push_str(&format!(
+                "- {}: commit {} blob {}\n",
+                shown(&version["path"]),
+                shown(&version["commit"]),
+                shown(&version["blob"])
+            )),
+        }
+    }
+    text.push_str("\n## Evidence files\n\n");
+    for name in items.keys().filter(|name| !name.starts_with("records/")) {
+        text.push_str(&format!("- [{name}]({name})\n"));
+    }
+    text.push_str("\n## Known gaps\n\n");
+    let gaps: Vec<_> = manifest["gaps"].as_array().into_iter().flatten().collect();
+    if gaps.is_empty() {
+        text.push_str("None recorded.\n");
+    }
+    for gap in gaps {
+        text.push_str(&format!("- {}\n", shown(gap)));
+    }
+    text
+}
+
+/// The package bytes of each item of a saved selection. A changed or missing source refuses.
+fn run_archive_bodies(
+    common: &Path,
+    root: &Path,
+    manifest: &Value,
+) -> Result<BTreeMap<String, Vec<u8>>, CaptureError> {
+    let items = manifest["items"]
+        .as_object()
+        .ok_or_else(|| archive_error("archive selection lacks items"))?;
+    let mut bodies = BTreeMap::new();
+    for (name, item) in items {
+        let origins = item["origins"]
+            .as_array()
+            .filter(|origins| !origins.is_empty())
+            .ok_or_else(|| archive_error("archive item lacks an origin"))?;
+        for origin in origins {
+            let raw = recipe_bytes(common, root, &origin["recipe"])?;
+            let label = origin["source"].as_str().unwrap_or(name);
+            let sealed = archived_source(SourceClass::Live, Path::new(label), &raw)?;
+            if sealed.original_sha256.as_deref() != origin["original_sha256"].as_str()
+                || sealed.archived_sha256.as_deref() != item["sha256"].as_str()
+            {
+                return Err(archive_error(format!(
+                    "archive source changed after selection: {label}"
+                )));
+            }
+            bodies.insert(
+                name.clone(),
+                sealed.content.unwrap_or_default().into_bytes(),
+            );
+        }
+    }
+    Ok(bodies)
+}
+
+/// The manifest inside the ZIP. It keeps identities and digests and leaves out the local paths
+/// and recipes that only a retry needs.
+fn published_manifest(selection: &Value) -> Value {
+    let mut manifest = selection.clone();
+    if let Some(fields) = manifest.as_object_mut() {
+        fields.remove("source_worktree");
+    }
+    for item in manifest["items"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|items| items.values_mut())
+    {
+        for origin in item["origins"].as_array_mut().into_iter().flatten() {
+            if let Some(fields) = origin.as_object_mut() {
+                fields.remove("recipe");
+            }
+        }
+    }
+    manifest
+}
+
+fn run_archive_zip(
+    manifest: &Value,
+    bodies: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, CaptureError> {
+    use std::io::Write;
+    let failed = |error: &dyn std::fmt::Display| archive_error(format!("ZIP write: {error}"));
+    // Fixed order, time and method make a retry produce the same bytes.
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default())
+        .unix_permissions(0o644);
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let manifest = serde_json::to_vec_pretty(&published_manifest(manifest))
+        .map_err(|error| archive_error(error.to_string()))?;
+    for (name, body) in std::iter::once((RUN_ARCHIVE_MANIFEST, &manifest))
+        .chain(bodies.iter().map(|(name, body)| (name.as_str(), body)))
+    {
+        writer
+            .start_file(name, options)
+            .map_err(|error| failed(&error))?;
+        writer.write_all(body).map_err(|error| failed(&error))?;
+    }
+    Ok(writer
+        .finish()
+        .map_err(|error| failed(&error))?
+        .into_inner())
+}
+
+/// Reads every entry of an archive back and compares it with the saved selection.
+fn check_run_archive_bytes(bytes: &[u8], manifest: &Value) -> Result<(), CaptureError> {
+    use std::io::Read;
+    let failed = |error: &dyn std::fmt::Display| archive_error(format!("ZIP read: {error}"));
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|error| failed(&error))?;
+    let items = manifest["items"]
+        .as_object()
+        .ok_or_else(|| archive_error("archive selection lacks items"))?;
+    let mut contents = BTreeMap::new();
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).map_err(|error| failed(&error))?;
+        let name = file.name().map_err(|error| failed(&error))?.into_owned();
+        let mut body = Vec::new();
+        file.read_to_end(&mut body)
+            .map_err(|error| failed(&error))?;
+        if contents.insert(name, body).is_some() {
+            return Err(archive_error("archive holds a duplicate entry"));
+        }
+    }
+    let stored: Value = contents
+        .remove(RUN_ARCHIVE_MANIFEST)
+        .and_then(|body| serde_json::from_slice(&body).ok())
+        .ok_or_else(|| archive_error("archive manifest is unreadable"))?;
+    if stored != published_manifest(manifest) {
+        return Err(archive_error(
+            "archive manifest differs from the saved selection",
+        ));
+    }
+    if !contents.keys().eq(items.keys()) {
+        return Err(archive_error("archive entries differ from its manifest"));
+    }
+    for (name, body) in &contents {
+        if items[name]["sha256"].as_str() != Some(digest_bytes(body).as_str()) {
+            return Err(archive_error(format!("archive entry changed: {name}")));
+        }
+    }
+    let summary = contents
+        .get(RUN_ARCHIVE_SUMMARY)
+        .map(|body| String::from_utf8_lossy(body))
+        .ok_or_else(|| archive_error("archive lacks its summary"))?;
+    for link in summary.split("](").skip(1) {
+        let target = link.split(')').next().unwrap_or_default();
+        if !contents.contains_key(target) {
+            return Err(archive_error(format!(
+                "summary reference is outside the archive: {target}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn run_archive_file_name(manifest: &Value) -> Result<String, CaptureError> {
+    let field = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty() && run_archive_name_part(text) == *text)
+            .map(str::to_owned)
+            .ok_or_else(|| archive_error("unsafe archive name field"))
+    };
+    let end = manifest["end_unix_ms"]
+        .as_u64()
+        .ok_or_else(|| archive_error("missing archive end time"))?;
+    let time = super::test_engine::utc_rfc3339(UNIX_EPOCH + std::time::Duration::from_millis(end))
+        .replace(['-', ':', '.'], "");
+    Ok(format!(
+        "{time}__{}__{}.zip",
+        field(&manifest["plan"])?,
+        field(&manifest["identity"]["id"])?
+    ))
+}
+
+/// Writes a temporary file, reads it back and publishes it without replacing any file.
+fn publish_run_archive(
+    primary: &Path,
+    manifest: &Value,
+    bytes: &[u8],
+) -> Result<PathBuf, CaptureError> {
+    let directory = primary.join(".dev/reports/evidences");
+    let target = directory.join(run_archive_file_name(manifest)?);
+    check_archive_path(&target)?;
+    let existing = |target: &Path| -> Result<(), CaptureError> {
+        if fs::read(target)? != bytes {
+            return Err(archive_error(format!(
+                "a different archive already has the name {}",
+                target.display()
+            )));
+        }
+        check_run_archive_bytes(bytes, manifest)
+    };
+    if target.try_exists()? {
+        existing(&target)?;
+        return Ok(target);
+    }
+    let temporary = target.with_extension(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let published = (|| -> Result<(), CaptureError> {
+        archive_write(&temporary, bytes)?;
+        #[cfg(test)]
+        tests::run_archive_write_hook(&temporary);
+        let written = fs::read(&temporary)?;
+        if written != bytes {
+            return Err(archive_error("archive read-back differs"));
+        }
+        check_run_archive_bytes(&written, manifest)?;
+        match fs::hard_link(&temporary, &target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => existing(&target),
+            Err(error) => Err(error.into()),
+        }
+    })();
+    match fs::remove_file(&temporary) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound && published.is_ok() => {
+            return Err(error.into())
+        }
+        _ => {}
+    }
+    published.map(|()| target)
+}
+
+fn run_archive_context(
+    worktree: &Path,
+    identity: &ArchiveIdentity,
+) -> Result<(PathBuf, PathBuf, String, Value), CaptureError> {
+    check_archive_path(worktree)?;
+    let root = worktree.canonicalize()?;
+    let common = super::usage::git_common_dir_in(&root)
+        .map_err(CaptureError)?
+        .canonicalize()?;
+    let scope = identity.evidence_scope()?;
+    let terminal = retired_record(&EvidenceStore::open(&common)?, &scope)?
+        .ok_or_else(|| archive_error("this execution has no terminal record"))?
+        .content;
+    if terminal["source_worktree"] != json!(root) {
+        return Err(archive_error("terminal record names another worktree"));
+    }
+    Ok((root, common, scope, terminal))
+}
+
+fn saved_selection(common: &Path, scope: &str) -> Result<Option<Value>, CaptureError> {
+    match EvidenceStore::open(common)?.read(scope, SELECTION_EVENT) {
+        Ok(record) => Ok(Some(record.content)),
+        Err(StoreError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Builds the single ZIP of one ended execution in the primary checkout. The first successful
+/// source selection is saved, so a retry reuses its name, end time, sources and results. It
+/// removes no source.
+pub(crate) fn assemble_run_archive(
+    worktree: &Path,
+    identity: &ArchiveIdentity,
+) -> Result<RunArchive, CaptureError> {
+    let (root, common, scope, terminal) = run_archive_context(worktree, identity)?;
+    let primary = primary_checkout_root(&root, &common)?;
+    let _operation = lock(&common)?;
+    let manifest = match saved_selection(&common, &scope)? {
+        Some(manifest) => manifest,
+        None => {
+            let manifest = select_run_archive(&common, &root, identity, &terminal)?;
+            let operation = format!("op-{}", &digest_bytes(scope.as_bytes())[..16]);
+            let mut record = event(
+                &scope,
+                &operation,
+                SELECTION_EVENT,
+                "pipeline",
+                SELECTION_EVENT,
+                manifest.clone(),
+            );
+            record.recorded_at_unix_ms = record
+                .recorded_at_unix_ms
+                .max(manifest["cutoff_unix_ms"].as_u64().unwrap_or_default() + 1);
+            EvidenceStore::open(&common)?.publish(&record)?;
+            manifest
+        }
+    };
+    let bodies = run_archive_bodies(&common, &root, &manifest)?;
+    let bytes = run_archive_zip(&manifest, &bodies)?;
+    let path = publish_run_archive(&primary, &manifest, &bytes)?;
+    Ok(RunArchive {
+        path,
+        sha256: digest_bytes(&bytes),
+    })
+}
+
+/// Verifies the published ZIP of exactly this execution against its saved selection. It writes
+/// nothing.
+pub(crate) fn verify_run_archive(
+    worktree: &Path,
+    identity: &ArchiveIdentity,
+) -> Result<RunArchive, CaptureError> {
+    let (root, common, scope, _) = run_archive_context(worktree, identity)?;
+    let primary = primary_checkout_root(&root, &common)?;
+    let manifest = saved_selection(&common, &scope)?
+        .ok_or_else(|| archive_error("this execution has no saved archive selection"))?;
+    let (kind, id) = identity.kind_and_id();
+    if manifest["identity"] != json!({"kind":kind,"id":id})
+        || manifest["source_worktree"] != json!(root)
+    {
+        return Err(archive_error("archive identity mismatch"));
+    }
+    let path = primary
+        .join(".dev/reports/evidences")
+        .join(run_archive_file_name(&manifest)?);
+    check_archive_path(&path)?;
+    let bytes = fs::read(&path).map_err(|error| {
+        archive_error(format!("archive unavailable: {}: {error}", path.display()))
+    })?;
+    check_run_archive_bytes(&bytes, &manifest)?;
+    Ok(RunArchive {
+        path,
+        sha256: digest_bytes(&bytes),
+    })
+}
+
+/// What one cleanup of an archived execution did.
+#[derive(Debug, Default)]
+pub(crate) struct ArchivedCleanup {
+    pub removed: Vec<PathBuf>,
+    /// Items that stay because they could not be proven to be this execution's unchanged records,
+    /// or could not be removed. A later call tries them again.
+    pub incomplete: Vec<String>,
+}
+
+/// A file is possibly a write of a newer run when it changed after that run was associated. File
+/// times can lag the clock of the record by a few milliseconds, so the margin keeps such files.
+const REUSE_MARGIN_MS: u128 = 100;
+
+/// Removes the runtime files of one archived execution. Only members that the verified ZIP lists
+/// below `.dev/pipeline/` and that still hold the archived bytes are removed. The ZIP, the plan,
+/// the prompt, Context records, external outputs and live lock nodes are never touched. The
+/// operation lock is held until the cleanup ends. A repeated call finishes what is left.
+pub(crate) fn clean_archived_run(
+    worktree: &Path,
+    identity: &ArchiveIdentity,
+) -> Result<ArchivedCleanup, CaptureError> {
+    let (root, common, scope, terminal) = run_archive_context(worktree, identity)?;
+    let _operation = archive_operation_lock(&common)?;
+    verify_run_archive(&root, identity)?;
+    let selection = saved_selection(&common, &scope)?
+        .ok_or_else(|| archive_error("this execution has no saved archive selection"))?;
+    let plan = terminal["plan_scope"]
+        .as_str()
+        .ok_or_else(|| archive_error("terminal record lacks plan_scope"))?;
+    correction_store_id(&json!(plan))?;
+    let end = terminal["end_unix_ms"]
+        .as_u64()
+        .ok_or_else(|| archive_error("terminal record lacks end_unix_ms"))?;
+    let store = EvidenceStore::open(&common)?;
+    let pipeline_root = root.join(".dev").join("pipeline");
+    let directory = pipeline_root.join(plan);
+    let (kind, id) = identity.kind_and_id();
+
+    let writers = if kind == "run" {
+        archive_evidence_entries(&common, &root, id, plan)?
+    } else {
+        let mut writers = BTreeSet::from([scope.clone()]);
+        writers.extend(chain_writer_entries(&store, &scope)?);
+        writers
+    };
+    archive_writers_stopped(&common, &writers, &root, plan)?;
+
+    let generations = run_generations(&store, &directory.join("preflight.receipt.md"))?;
+    let newer = generations
+        .iter()
+        .filter(|record| {
+            record.content["run_id"].as_str() != Some(id) && record.recorded_at_unix_ms >= end
+        })
+        .map(|record| u128::from(record.recorded_at_unix_ms))
+        .min();
+    // Link nodes are not ZIP members. Only a run that is the sole run of its scope owns them.
+    // All of them are classified here, so an unsupported node refuses before any removal.
+    let sole = kind == "run"
+        && !generations.is_empty()
+        && generations
+            .iter()
+            .all(|record| record.content["run_id"].as_str() == Some(id));
+    check_archive_path(&directory)?;
+    let mut links = if kind == "run" && directory.is_dir() {
+        super::pipeline_clean::scope_link_nodes(&directory).map_err(archive_error)?
+    } else {
+        Vec::new()
+    };
+    links.retain(|(path, _)| !excluded_run_source(&root, path));
+
+    let mut members: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    let items = selection["items"]
+        .as_object()
+        .ok_or_else(|| archive_error("archive selection lacks items"))?;
+    for origin in items
+        .values()
+        .flat_map(|item| item["origins"].as_array().into_iter().flatten())
+        .filter(|origin| origin["membership"] == "run")
+    {
+        let (Some(path), Some(sha256)) = (
+            origin["recipe"]["file"].as_str(),
+            origin["original_sha256"].as_str(),
+        ) else {
+            continue;
+        };
+        let path = Path::new(path);
+        let Ok(relative) = comparable_path(path)
+            .strip_prefix(comparable_path(&pipeline_root))
+            .map(Path::to_path_buf)
+        else {
+            continue;
+        };
+        let plain = relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        let path = pipeline_root.join(relative);
+        if plain && !excluded_run_source(&root, &path) {
+            members.entry(path).or_default().insert(sha256.to_owned());
+        }
+    }
+
+    let unchanged_terminal = || -> Result<(), CaptureError> {
+        if retired_record(&store, &scope)?.is_none_or(|record| record.content != terminal) {
+            return Err(archive_error("the terminal record changed during cleanup"));
+        }
+        Ok(())
+    };
+    let mut cleanup = ArchivedCleanup::default();
+    for (path, digests) in &members {
+        unchanged_terminal()?;
+        match remove_archived_member(path, digests, newer) {
+            Ok(true) => cleanup.removed.push(path.clone()),
+            Ok(false) => {}
+            Err(reason) => cleanup
+                .incomplete
+                .push(format!("{}: {reason}", run_archive_label(&root, path))),
+        }
+    }
+    // A link at a member path, or above one, replaced an archived record. Its member reports it.
+    links.retain(|(path, _)| !members.keys().any(|member| member.starts_with(path)));
+    for (path, node) in links {
+        unchanged_terminal()?;
+        let label = run_archive_label(&root, &path);
+        if !sole {
+            cleanup
+                .incomplete
+                .push(format!("{label}: link node of a shared scope"));
+            continue;
+        }
+        match node.remove(&path) {
+            Ok(()) => cleanup.removed.push(path),
+            Err(error) => cleanup.incomplete.push(format!("{label}: {error}")),
+        }
+    }
+
+    // Directories that this cleanup emptied. The scope directory and the lock nodes stay.
+    if newer.is_none() {
+        for path in members.keys().chain(&cleanup.removed) {
+            for parent in path.ancestors().skip(1) {
+                let below_scope = parent
+                    .strip_prefix(&pipeline_root)
+                    .is_ok_and(|relative| relative.components().count() > 1);
+                // `remove_dir` fails on a directory that still holds anything.
+                if !below_scope
+                    || check_archive_path(parent).is_err()
+                    || (parent.exists() && fs::remove_dir(parent).is_err())
+                {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(cleanup)
+}
+
+/// Removes one archived member. `false` means that it is already gone.
+fn remove_archived_member(
+    path: &Path,
+    digests: &BTreeSet<String>,
+    newer: Option<u128>,
+) -> Result<bool, CaptureError> {
+    check_archive_path(path)?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() {
+        return Err(archive_error("the path no longer names a file"));
+    }
+    if let Some(newer) = newer {
+        let modified = metadata
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| archive_error(error.to_string()))?
+            .as_millis();
+        if modified + REUSE_MARGIN_MS >= newer {
+            return Err(archive_error("a newer run may have reused the path"));
+        }
+    }
+    if !digests.contains(&digest_bytes(&fs::read(path)?)) {
+        return Err(archive_error("the content changed after the archive"));
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The evidence entries of every operation of one preflight refusal chain.
+fn chain_writer_entries(
+    store: &EvidenceStore,
+    root_entry: &str,
+) -> Result<BTreeSet<String>, CaptureError> {
+    Ok(entries(store, root_entry)?
+        .iter()
+        .filter_map(|record| entry_id(&record.operation_id).ok())
+        .collect())
+}
+
+/// Publishes the ZIP of an execution that has a terminal record, then removes its runtime files.
+/// A ZIP that already verifies is kept, so a retry finishes the cleanup from it.
+pub(crate) fn archive_pipeline_terminal(
+    worktree: &Path,
+    identity: &ArchiveIdentity,
+) -> Result<(RunArchive, ArchivedCleanup), CaptureError> {
+    let archive = match verify_run_archive(worktree, identity) {
+        Ok(archive) => archive,
+        Err(_) => assemble_run_archive(worktree, identity)?,
+    };
+    let cleanup = clean_archived_run(worktree, identity)?;
+    Ok((archive, cleanup))
+}
+
+/// Archives on request, for an interrupted closeout, an abandoned run or a refused preflight
+/// chain. Only an abandonment and a refusal chain create the terminal record here.
+pub(crate) fn request_terminal_archive(
+    worktree: &Path,
+    prompt: &Path,
+    identity: &ArchiveIdentity,
+    abandon: bool,
+) -> Result<(RunArchive, ArchivedCleanup), CaptureError> {
+    let root = worktree.canonicalize()?;
+    let common = super::usage::git_common_dir_in(&root)
+        .map_err(CaptureError)?
+        .canonicalize()?;
+    let scope = super::dispatch::resolve_scope(prompt).map_err(CaptureError)?;
+    let evidence_scope = identity.evidence_scope()?;
+    let store = EvidenceStore::open(&common)?;
+    let recorded = retired_record(&store, &evidence_scope)?;
+    if recorded
+        .as_ref()
+        .is_some_and(|record| record.content["plan_scope"] != json!(scope))
+    {
+        return Err(archive_error("the terminal record names another plan"));
+    }
+    match identity {
+        ArchiveIdentity::Run(run) if abandon => {
+            if recorded.is_none() {
+                let writers = archive_evidence_entries(&common, &root, run, &scope)?;
+                archive_writers_stopped(&common, &writers, &root, &scope)?;
+            }
+            record_pipeline_terminal(&root, prompt, run, "abandoned")?;
+        }
+        ArchiveIdentity::Run(_) if recorded.is_none() => {
+            return Err(archive_error(
+                "this run has no terminal record; only --abandon ends a resumable run",
+            ));
+        }
+        ArchiveIdentity::Entry(operation) if recorded.is_none() => {
+            let _operation = lock(&common)?;
+            verify_entry_parent(&store, &root, &scope, operation)?;
+            let writers = chain_writer_entries(&store, &evidence_scope)?;
+            archive_writers_stopped(&common, &writers, &root, &scope)?;
+            let ended = now();
+            let mut record = event(
+                &evidence_scope,
+                operation,
+                TERMINAL_EVENT,
+                "pipeline",
+                TERMINAL_EVENT,
+                json!({"plan_scope":scope,"source_worktree":root,"outcome":"refused",
+                    "end_unix_ms":ended,"cutoff_unix_ms":ended}),
+            );
+            record.recorded_at_unix_ms = ended;
+            store.publish(&record)?;
+        }
+        _ => {}
+    }
+    archive_pipeline_terminal(&root, identity)
+}
+
+/// Prints the result of a terminal archive step. A failure keeps the identity and a retry
+/// command in view. `true` means that the ZIP exists and nothing of this execution is left.
+pub(crate) fn report_terminal_archive(
+    prompt: &Path,
+    identity: &ArchiveIdentity,
+    result: Result<(RunArchive, ArchivedCleanup), CaptureError>,
+) -> bool {
+    let (kind, id) = identity.kind_and_id();
+    let (field, option) = match kind {
+        "run" => ("run_id", "--run"),
+        _ => ("entry_operation_id", "--entry-operation"),
+    };
+    let retry = format!(
+        "retry: gal finalize-check {} --archive --boundary pipeline-terminal {option} {id}",
+        prompt.display()
+    );
+    match result {
+        Ok((archive, cleanup)) => {
+            println!("evidence_zip: {}", archive.path.display());
+            for item in &cleanup.incomplete {
+                eprintln!("cleanup_incomplete: {item}");
+            }
+            if !cleanup.incomplete.is_empty() {
+                eprintln!("{retry}");
+            }
+            cleanup.incomplete.is_empty()
+        }
+        Err(error) => {
+            eprintln!("pipeline archive failed: {error}");
+            eprintln!("{field}: {id}");
+            eprintln!("{retry}");
+            false
+        }
+    }
+}
+
+/// The run of the latest generation at the receipt location of `scope`, retired or not. `None`
+/// means that no run is associated with that location.
+pub(crate) fn latest_scope_run(
+    worktree: &Path,
+    scope: &str,
+) -> Result<Option<String>, CaptureError> {
+    let root = worktree.canonicalize()?;
+    let common = super::usage::git_common_dir_in(&root).map_err(CaptureError)?;
+    let receipt = root
+        .join(".dev/pipeline")
+        .join(scope)
+        .join("preflight.receipt.md");
+    Ok(run_generations(&EvidenceStore::open(&common)?, &receipt)?
+        .pop()
+        .and_then(|record| record.content["run_id"].as_str().map(str::to_owned)))
+}
+
+/// Whether a handback check of `run` observed exactly this receipt text. A receipt that an
+/// earlier run left at the same scope has no such observation.
+pub(crate) fn handback_observed(
+    worktree: &Path,
+    run: &str,
+    receipt: &str,
+) -> Result<bool, CaptureError> {
+    let common = super::usage::git_common_dir_in(worktree).map_err(CaptureError)?;
+    Ok(entries(&EvidenceStore::open(&common)?, run)?
+        .iter()
+        .any(|record| {
+            record.source_kind == "transition"
+                && record.content["request"]["command"] == "pipeline-handback-check"
+                && record.content["detail"]["receipt_text"] == receipt
+        }))
+}
+
+/// The archived handback receipt of the latest run at `scope` when it ended with a design defect,
+/// with the path of its verified ZIP. The receipt is for display only: it authorizes nothing.
+pub(crate) fn read_archived_stop_receipt(
+    worktree: &Path,
+    scope: &str,
+) -> Result<Option<(Vec<u8>, PathBuf)>, CaptureError> {
+    let Ok(root) = worktree.canonicalize() else {
+        return Ok(None);
+    };
+    let Ok(common) = super::usage::git_common_dir_in(&root) else {
+        return Ok(None);
+    };
+    if !common.join("gal/evidence/v1").is_dir() {
+        return Ok(None);
+    }
+    let common = common.canonicalize()?;
+    let Some(run) = latest_scope_run(&root, scope)? else {
+        return Ok(None);
+    };
+    let store = EvidenceStore::open(&common)?;
+    if retired_record(&store, &run)?
+        .is_none_or(|record| record.content["outcome"] != "design-defect")
+    {
+        return Ok(None);
+    }
+    let archive = verify_run_archive(&root, &ArchiveIdentity::Run(run.clone()))?;
+    let selection = saved_selection(&common, &run)?
+        .ok_or_else(|| archive_error("this execution has no saved archive selection"))?;
+    let items = selection["items"]
+        .as_object()
+        .ok_or_else(|| archive_error("archive selection lacks items"))?;
+    let bytes = fs::read(&archive.path)?;
+    if digest_bytes(&bytes) != archive.sha256 {
+        return Err(archive_error("archive changed while it was read"));
+    }
+    let receipt = archived_scope_files(&root, scope, &bytes, items)?
+        .remove("pipeline-handback-check.receipt.md")
+        .ok_or_else(|| archive_error("the archive holds no handback receipt"))?;
+    // Only a receipt of the design stop itself is replayed. Any other decision keeps the
+    // success handoff rules, which refuse this run.
+    let design = String::from_utf8_lossy(&receipt)
+        .lines()
+        .any(|line| line == "decision: design-defect");
+    Ok(design.then_some((receipt, archive.path)))
+}
+
+/// The verified success handoff of the retired run at one scope, with the files that stay
+/// readable after its live scope is gone.
+pub(crate) struct ArchivedHandoff {
+    pub run_id: String,
+    /// Digest that later operations cite as their success handoff.
+    pub sha256: String,
+    pub coordinator_path: Option<String>,
+    coordinator_revision: Option<u64>,
+    coordinator_commit: Option<String>,
+    head: String,
+    /// Original and stored digests of the two pipeline receipts.
+    receipts: Vec<(&'static str, [String; 2])>,
+    /// Archived bytes by path below the scope directory.
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl ArchivedHandoff {
+    pub(crate) fn archived_coordinator(
+        &self,
+    ) -> Result<pipeline::coordinator::CoordinatorState, CaptureError> {
+        let bytes = self
+            .files
+            .get("coordinator.json")
+            .ok_or_else(|| archive_error("the success handoff holds no coordinator"))?;
+        serde_json::from_slice(bytes)
+            .map_err(|error| archive_error(format!("coordinator malformed: {error}")))
+    }
+
+    pub(crate) fn handback_receipt(&self) -> Option<&[u8]> {
+        self.files
+            .get("pipeline-handback-check.receipt.md")
+            .map(Vec::as_slice)
+    }
+
+    /// Refuses receipt text that disagrees with the success handoff. `name` is the file name of
+    /// the receipt: a pipeline receipt must also be the exact archived receipt.
+    pub(crate) fn check_receipt(&self, name: &str, text: &str) -> Result<(), CaptureError> {
+        if let Some((_, digests)) = self.receipts.iter().find(|(known, _)| *known == name) {
+            if !digests.contains(&digest_bytes(text.as_bytes())) {
+                return Err(archive_error("receipt differs from the success handoff"));
+            }
+        }
+        let field = |name: &str| receipt_field(text, name).map_err(CaptureError);
+        let revision = self.coordinator_revision.map(|value| value.to_string());
+        // Only the handback receipt carries a decision, and only its head is the verified one.
+        let head = field("decision")?.map(|_| self.head.as_str());
+        for (key, expected) in [
+            ("run_id", Some(self.run_id.as_str())),
+            ("coordinator_revision", revision.as_deref()),
+            ("coordinator_commit", self.coordinator_commit.as_deref()),
+            ("head", head),
+        ] {
+            if let (Some(actual), Some(expected)) = (field(key)?, expected) {
+                if actual != expected {
+                    return Err(archive_error(format!(
+                        "receipt {key} differs from the success handoff"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns the success handoff of the retired run at `scope` after both its ZIP and the handoff
+/// verify. `None` means that no run at this scope was retired, so live-file rules apply. A
+/// retired run that fails any check is an error and never falls back to another binding.
+pub(crate) fn read_archived_handoff(
+    worktree: &Path,
+    scope: &str,
+) -> Result<Option<ArchivedHandoff>, CaptureError> {
+    let Ok(root) = worktree.canonicalize() else {
+        return Ok(None);
+    };
+    let Ok(common) = super::usage::git_common_dir_in(&root) else {
+        return Ok(None);
+    };
+    if !common.join("gal/evidence/v1").is_dir() {
+        return Ok(None);
+    }
+    let common = common.canonicalize()?;
+    let directory = root.join(".dev").join("pipeline").join(scope);
+    let store = EvidenceStore::open(&common)?;
+    let generations = run_generations(&store, &directory.join("preflight.receipt.md"))?;
+    let mut retired = None;
+    for (index, generation) in generations.iter().enumerate() {
+        let Some(run) = generation.content["run_id"].as_str() else {
+            continue;
+        };
+        if let Some(record) = retired_record(&store, run)? {
+            retired = Some((index, run.to_owned(), record.content));
+        } else if saved_selection(&common, run)?.is_some() {
+            // Only an ended run has a selection, so its terminal record was removed.
+            return Err(archive_error("the success handoff is missing"));
+        }
+    }
+    let Some((index, run, terminal)) = retired else {
+        return Ok(None);
+    };
+    if index + 1 != generations.len() {
+        return Err(archive_error("a newer run generation exists at this scope"));
+    }
+    let handoff = &terminal["handoff"];
+    if terminal["outcome"] != "goal-verified" || !handoff.is_object() {
+        return Err(archive_error("the retired run has no success handoff"));
+    }
+    if [&terminal, handoff].iter().any(|content| {
+        content["run_id"] != json!(run)
+            || content["plan_scope"] != json!(scope)
+            || content["source_worktree"] != json!(root)
+    }) {
+        return Err(archive_error(
+            "success handoff scope, run or worktree mismatch",
+        ));
+    }
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| archive_error("malformed success handoff"))
+    };
+
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let binding = pipeline::coordinator::ExecutionBinding {
+        version: pipeline::coordinator::ExecutionBinding::VERSION,
+        binding_scope: text(&handoff["binding_scope"])?,
+        worktree_root: super::pipeline_execution::binding_path_text(&root),
+        executable_path: super::pipeline_execution::binding_path_text(&executable),
+        executable_sha256: digest_bytes(&fs::read(&executable)?),
+    };
+    if handoff["executable_path"] != json!(binding.executable_path)
+        || handoff["executable_sha256"] != json!(binding.executable_sha256)
+        || handoff["execution_binding_sha256"]
+            != json!(binding
+                .digest()
+                .map_err(|error| archive_error(error.to_string()))?)
+    {
+        return Err(archive_error("success handoff executable binding mismatch"));
+    }
+    // Finalize commits on top of the verified head, so the head only has to stay in history.
+    let head = text(&handoff["head"])?;
+    if cleanup_git(&root, &["merge-base", "--is-ancestor", &head, "HEAD"]).is_none() {
+        return Err(archive_error("success handoff commit mismatch"));
+    }
+
+    let identity = ArchiveIdentity::Run(run.clone());
+    let archive = verify_run_archive(&root, &identity)?;
+    let bytes = fs::read(&archive.path)?;
+    if digest_bytes(&bytes) != archive.sha256 {
+        return Err(archive_error("archive changed while it was read"));
+    }
+    let selection = saved_selection(&common, &run)?
+        .ok_or_else(|| archive_error("this execution has no saved archive selection"))?;
+    let items = selection["items"]
+        .as_object()
+        .ok_or_else(|| archive_error("archive selection lacks items"))?;
+    let mut files = archived_scope_files(&root, scope, &bytes, items)?;
+
+    let mut receipts = Vec::new();
+    for (key, name) in [
+        ("coordinator", "coordinator.json"),
+        ("preflight", "preflight.receipt.md"),
+        ("handback", "pipeline-handback-check.receipt.md"),
+    ] {
+        let sealed = &handoff[key];
+        if key == "coordinator" && sealed.is_null() {
+            files.remove(name);
+            continue;
+        }
+        let body = text(&sealed["redacted"])?.into_bytes();
+        if sealed["redacted_sha256"] != json!(digest_bytes(&body)) {
+            return Err(archive_error(format!("success handoff {key} changed")));
+        }
+        if key != "coordinator" {
+            receipts.push((
+                name,
+                [
+                    text(&sealed["original_sha256"])?,
+                    text(&sealed["redacted_sha256"])?,
+                ],
+            ));
+        }
+        files.insert(name.to_owned(), body);
+    }
+    let receipt = |name: &str, key: &str| -> Result<Option<String>, CaptureError> {
+        let body = files
+            .get(name)
+            .map(|body| String::from_utf8_lossy(body))
+            .unwrap_or_default();
+        receipt_field(&body, key)
+            .map(|value| value.map(str::to_owned))
+            .map_err(CaptureError)
+    };
+    let preflight = files
+        .get("preflight.receipt.md")
+        .map(|body| String::from_utf8_lossy(body))
+        .unwrap_or_default();
+    let envelope =
+        super::finalize_check::parse_receipt_envelope(&preflight).map_err(CaptureError)?;
+    let handback = "pipeline-handback-check.receipt.md";
+    if envelope.binding_scope != binding.binding_scope
+        || receipt("preflight.receipt.md", "run_id")?.as_deref() != Some(run.as_str())
+        || receipt(handback, "decision")?.as_deref() != Some("goal-verified")
+        || receipt(handback, "head")?.as_deref() != Some(head.as_str())
+    {
+        return Err(archive_error("success handoff receipt mismatch"));
+    }
+    let coordinator_revision = handoff["coordinator_revision"].as_u64();
+    let coordinator_commit = receipt(handback, "coordinator_commit")?;
+    let found = ArchivedHandoff {
+        sha256: digest_bytes(&archive_json(handoff)?),
+        coordinator_path: envelope.coordinator_path,
+        run_id: run,
+        coordinator_revision,
+        coordinator_commit,
+        head,
+        receipts,
+        files,
+    };
+    if !handoff["coordinator"].is_null() {
+        let stored = found.archived_coordinator()?;
+        if stored.plan_scope != scope || Some(stored.revision) != coordinator_revision {
+            return Err(archive_error(
+                "success handoff coordinator revision mismatch",
+            ));
+        }
+    }
+    // A coordinator that is still live must be the one that the handoff verified.
+    match fs::read(directory.join("coordinator.json")) {
+        Ok(live) => {
+            let live: pipeline::coordinator::CoordinatorState = serde_json::from_slice(&live)
+                .map_err(|error| archive_error(format!("coordinator malformed: {error}")))?;
+            if Some(live.revision) != coordinator_revision
+                || live
+                    .accounting_run
+                    .is_some_and(|accounting| accounting.run_id != found.run_id)
+            {
+                return Err(archive_error(
+                    "the coordinator advanced past the success handoff",
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some(found))
+}
+
+/// The entries of a verified ZIP that were selected from files below the run scope.
+fn archived_scope_files(
+    root: &Path,
+    scope: &str,
+    bytes: &[u8],
+    items: &serde_json::Map<String, Value>,
+) -> Result<BTreeMap<String, Vec<u8>>, CaptureError> {
+    use std::io::Read;
+    let failed = |error: &dyn std::fmt::Display| archive_error(format!("ZIP read: {error}"));
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|error| failed(&error))?;
+    let prefix = format!(".dev/pipeline/{scope}/");
+    let directory = root.join(".dev").join("pipeline").join(scope);
+    let mut files = BTreeMap::new();
+    for (name, item) in items {
+        let selected = item["origins"].as_array().into_iter().flatten();
+        for origin in selected.filter(|origin| origin["recipe"]["file"].is_string()) {
+            let Some(relative) = origin["source"]
+                .as_str()
+                .and_then(|source| source.strip_prefix(&prefix))
+            else {
+                continue;
+            };
+            let mut body = Vec::new();
+            archive
+                .by_name(name)
+                .map_err(|error| failed(&error))?
+                .read_to_end(&mut body)
+                .map_err(|error| failed(&error))?;
+            if files
+                .insert(relative.to_owned(), body.clone())
+                .is_some_and(|other| other != body)
+            {
+                return Err(archive_error(format!(
+                    "two archived versions of {}",
+                    directory.join(relative).display()
+                )));
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Splits a path below `.dev/pipeline/<scope>/` of a Git worktree into the worktree, the scope
+/// and the path below the scope.
+fn split_scope_path(path: &Path) -> Option<(PathBuf, String, String)> {
+    let absolute = std::path::absolute(path).ok()?;
+    let text = absolute.to_string_lossy().replace('\\', "/");
+    let (root, below) = text.rsplit_once("/.dev/pipeline/")?;
+    let (scope, name) = below.split_once('/')?;
+    let root = PathBuf::from(root.strip_prefix("//?/").unwrap_or(root));
+    root.join(".git")
+        .exists()
+        .then(|| (root, scope.to_owned(), name.to_owned()))
+}
+
+/// The success handoff that can stand in for the missing file at `path`.
+pub(crate) fn archived_handoff_for(path: &Path) -> Result<Option<ArchivedHandoff>, String> {
+    let Some((root, scope, _)) = split_scope_path(path) else {
+        return Ok(None);
+    };
+    read_archived_handoff(&root, &scope).map_err(|error| error.to_string())
+}
+
+/// Reads a file of a run scope. A live file always wins. A missing file is answered only by a
+/// verified success handoff and its ZIP; `None` means that neither holds it.
+pub(crate) fn read_scope_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => return Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let Some((_, _, name)) = split_scope_path(path) else {
+        return Ok(None);
+    };
+    Ok(archived_handoff_for(path)?.and_then(|mut handoff| handoff.files.remove(&name)))
 }
 
 fn lock(common_dir: &Path) -> Result<fs::File, CaptureError> {
@@ -2161,21 +4797,19 @@ fn import_markers(
     run: &str,
     op: &str,
     input: &BeginInput,
-) -> Result<(), CaptureError> {
-    let dir = input.worktree.join(".dev/pipeline/usage-gap");
-    let files = match fs::read_dir(dir) {
-        Ok(files) => files,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    for file in files {
-        let path = file?.path();
-        if !path.is_file() {
+    operation_begin: &Value,
+) -> Result<Vec<PathBuf>, CaptureError> {
+    // Only markers written by an invocation of this operation are imported and removed: the
+    // current one, or the one in `operation_begin`. Other markers stay and are returned as gaps.
+    let mut gaps = Vec::new();
+    for (path, bytes, content) in gap_markers(&input.worktree)? {
+        let owned = content["invocation_id"].as_str().is_some_and(|id| {
+            id == input.invocation_id || operation_begin["invocation_id"].as_str() == Some(id)
+        });
+        if !owned {
+            gaps.push(path);
             continue;
         }
-        let bytes = fs::read(&path)?;
-        let content: Value =
-            serde_json::from_slice(&bytes).map_err(|e| CaptureError(e.to_string()))?;
         let id = format!("gap-{}", &digest_bytes(&bytes)[..16]);
         let record = event(run, op, &id, &input.phase, "capture-gap", content);
         match store.read(run, &id) {
@@ -2187,7 +4821,29 @@ fn import_markers(
         };
         fs::remove_file(path)?;
     }
-    Ok(())
+    Ok(gaps)
+}
+
+/// The usage-gap markers of one worktree in path order, each with its original bytes and parsed
+/// content. A body that is not JSON parses as null, so no invocation can claim it.
+fn gap_markers(worktree: &Path) -> Result<Vec<(PathBuf, Vec<u8>, Value)>, CaptureError> {
+    let files = match fs::read_dir(worktree.join(".dev/pipeline/usage-gap")) {
+        Ok(files) => files,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut markers = Vec::new();
+    for file in files {
+        let path = file?.path();
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&path)?;
+        let content = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        markers.push((path, bytes, content));
+    }
+    markers.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(markers)
 }
 
 pub(crate) fn begin(common_dir: &Path, input: BeginInput) -> Result<BeginOutcome, CaptureError> {
@@ -2202,7 +4858,22 @@ pub(crate) fn begin(common_dir: &Path, input: BeginInput) -> Result<BeginOutcome
 fn begin_inner(common_dir: &Path, input: &BeginInput) -> Result<BeginOutcome, CaptureError> {
     let store = EvidenceStore::open(common_dir)?;
     let _lock = lock(common_dir)?;
-    refuse_closed_worktree(common_dir, &input.worktree, input.plan_scope.as_deref())?;
+    let mut closure_run = input.run_id.as_deref();
+    if let Some(run) = closure_run.filter(|_| input.phase == "finalize") {
+        if retired_record(&store, run)?.is_some() {
+            admit_retired_finalize(common_dir, input, run).map_err(|error| {
+                archive_error(format!("Closed: pipeline run is retired: {error}"))
+            })?;
+            // The run's own terminal closure does not cover its admitted finalize accounting.
+            closure_run = None;
+        }
+    }
+    refuse_closed_worktree(
+        common_dir,
+        &input.worktree,
+        input.plan_scope.as_deref(),
+        closure_run,
+    )?;
     let sequence = inspect_unfinished(&store, common_dir)?
         .checked_add(1)
         .ok_or_else(|| CaptureError("operation sequence exhausted".into()))?;
@@ -2233,7 +4904,7 @@ fn begin_inner(common_dir: &Path, input: &BeginInput) -> Result<BeginOutcome, Ca
                 linked.run_id = run.clone();
                 linked.event_id = format!("{}-{}", input.phase, record.operation_id);
                 store.publish(&linked)?;
-                import_markers(&store, &entry, &record.operation_id, input)?;
+                import_markers(&store, &entry, &record.operation_id, input, &record.content)?;
                 return Ok(BeginOutcome {
                     operation_id: record.operation_id,
                     binding: record.content["binding"].clone(),
@@ -2246,7 +4917,13 @@ fn begin_inner(common_dir: &Path, input: &BeginInput) -> Result<BeginOutcome, Ca
                 match store.read(&entry, &format!("{}-end", record.operation_id)) {
                     Ok(_) => {}
                     Err(StoreError::NotFound(_)) => {
-                        import_markers(&store, &entry, &record.operation_id, input)?;
+                        import_markers(
+                            &store,
+                            &entry,
+                            &record.operation_id,
+                            input,
+                            &record.content,
+                        )?;
                         return Ok(BeginOutcome {
                             operation_id: record.operation_id,
                             binding: record.content["binding"].clone(),
@@ -2277,7 +4954,7 @@ fn begin_inner(common_dir: &Path, input: &BeginInput) -> Result<BeginOutcome, Ca
                 linked.event_id = format!("{}-{op}", input.phase);
                 store.publish(&linked)?;
             }
-            import_markers(&store, &entry, &op, input)?;
+            import_markers(&store, &entry, &op, input, &record.content)?;
             return Ok(BeginOutcome {
                 operation_id: op,
                 binding: record.content["binding"].clone(),
@@ -2297,7 +4974,7 @@ fn begin_inner(common_dir: &Path, input: &BeginInput) -> Result<BeginOutcome, Ca
         linked.event_id = format!("{}-{op}", input.phase);
         store.publish(&linked)?;
     }
-    import_markers(&store, &entry, &op, input)?;
+    import_markers(&store, &entry, &op, input, &record.content)?;
     Ok(BeginOutcome {
         operation_id: op,
         binding,
@@ -2316,6 +4993,11 @@ pub(crate) struct ArchiveRequest {
 
 /// Proof schema written by this binary. Schema 1 proofs stay readable with their original digest.
 const ARCHIVE_SCHEMA: u32 = 2;
+/// Schema of a boundary proof of a retired run. It reuses the terminal ZIP, so its items carry
+/// digests only and later bodies stay in `EvidenceStore`.
+const BOUNDARY_SCHEMA: u32 = 3;
+/// Event identity of the reused ZIP in the evidence entry of a boundary.
+const BOUNDARY_ARCHIVE_EVENT: &str = "boundary-archive";
 
 /// Whether an archived item holds the current file, one earlier recorded version of it, or the
 /// description of an auxiliary link node.
@@ -2409,19 +5091,25 @@ impl ArchiveProof {
         let schema_version = value["schema_version"]
             .as_u64()
             .and_then(|value| u32::try_from(value).ok())
-            .filter(|version| (1..=ARCHIVE_SCHEMA).contains(version))
+            .filter(|version| (1..=BOUNDARY_SCHEMA).contains(version))
             .ok_or_else(|| archive_error("invalid archive schema"))?;
         let mut archive_set = Vec::new();
         for source in sources {
             let class = match (schema_version, source.get("class")) {
                 (1, None) => SourceClass::Live,
-                (ARCHIVE_SCHEMA, Some(Value::String(label))) if label == "live" => {
+                (ARCHIVE_SCHEMA | BOUNDARY_SCHEMA, Some(Value::String(label)))
+                    if label == "live" =>
+                {
                     SourceClass::Live
                 }
-                (ARCHIVE_SCHEMA, Some(Value::String(label))) if label == "historical" => {
+                (ARCHIVE_SCHEMA | BOUNDARY_SCHEMA, Some(Value::String(label)))
+                    if label == "historical" =>
+                {
                     SourceClass::Historical
                 }
-                (ARCHIVE_SCHEMA, Some(Value::String(label))) if label == "link" => {
+                (ARCHIVE_SCHEMA | BOUNDARY_SCHEMA, Some(Value::String(label)))
+                    if label == "link" =>
+                {
                     SourceClass::Link
                 }
                 _ => return Err(archive_error("unknown archive source class")),
@@ -2446,7 +5134,7 @@ impl ArchiveProof {
         }
         if schema_version >= ARCHIVE_SCHEMA {
             for (source, item) in sources.iter().zip(&archive_set) {
-                check_archive_item(source, item)?;
+                check_archive_item(source, item, schema_version == BOUNDARY_SCHEMA)?;
             }
         }
         Ok(Self {
@@ -2472,7 +5160,11 @@ impl ArchiveProof {
 }
 
 /// Refuses a schema 2 item with unknown fields or fields that contradict its class.
-fn check_archive_item(value: &Value, item: &ArchivedSource) -> Result<(), CaptureError> {
+fn check_archive_item(
+    value: &Value,
+    item: &ArchivedSource,
+    stripped: bool,
+) -> Result<(), CaptureError> {
     const FIELDS: [&str; 6] = [
         "class",
         "path",
@@ -2487,9 +5179,18 @@ fn check_archive_item(value: &Value, item: &ArchivedSource) -> Result<(), Captur
     {
         return Err(archive_error("unknown archive source field"));
     }
+    // A boundary proof keeps the content of link descriptors only.
+    let body = stripped && item.class != SourceClass::Link;
+    if body && item.content.is_some() {
+        return Err(archive_error("contradictory archive source"));
+    }
     let present = [
         item.original_sha256.is_some(),
-        item.content.is_some(),
+        if body {
+            item.original_sha256.is_some()
+        } else {
+            item.content.is_some()
+        },
         item.archived_sha256.is_some(),
     ];
     let complete = present.iter().all(|present| *present);
@@ -2875,13 +5576,19 @@ fn closure_boundary_to_record(
 }
 
 /// Refuses work that a closure marker covers. A `pipeline-clean` marker closes its own plan scope,
-/// so another scope and a call without a scope pass. Every other marker, including one whose
+/// so another scope and a call without a scope pass. A `pipeline-terminal` marker closes only its
+/// own run, so other runs and a call without a run pass. Every other marker, including one whose
 /// boundary cannot be proven, closes the whole source worktree.
 pub(crate) fn refuse_closed_worktree(
     common: &Path,
     worktree: &Path,
     plan_scope: Option<&str>,
+    run: Option<&str>,
 ) -> Result<(), CaptureError> {
+    // The terminal record exists before its marker, so it also covers an interrupted closure.
+    if let Some(run) = run {
+        refuse_retired_run(common, run)?;
+    }
     let root = worktree.canonicalize()?;
     let common = common.canonicalize()?;
     let directory = archive_root(&common).join("closures");
@@ -2906,7 +5613,11 @@ pub(crate) fn refuse_closed_worktree(
         };
         let archived = value["scope"].as_str().filter(|scope| !scope.is_empty());
         let outside = boundary.as_deref() == Some("pipeline-clean")
-            && archived.is_some_and(|archived| plan_scope != Some(archived));
+            && archived.is_some_and(|archived| plan_scope != Some(archived))
+            || boundary.as_deref() == Some(TERMINAL_EVENT)
+                && value["run_id"]
+                    .as_str()
+                    .is_some_and(|retired| run != Some(retired));
         if !outside {
             return Err(archive_error("Closed: source worktree is archived"));
         }
@@ -3123,6 +5834,25 @@ fn cleaned_host_artifacts(
         spec,
         may_lack_receipt: review == [true, true] && terminal == Some(HostTerminalState::Abandoned),
     }))
+}
+
+/// Whether `path` is the captured stdout or stderr of a process of a test run, a `stdout.log` or
+/// `stderr.log` under the `stages` or `units` folder of a `test-runs` folder. Such a file holds
+/// process output, which can name paths that no longer exist, so it registers no pointer.
+fn captured_process_output(path: &Path) -> bool {
+    let named = path
+        .file_name()
+        .is_some_and(|name| name == "stdout.log" || name == "stderr.log");
+    let mut in_test_runs = false;
+    let mut captured = false;
+    for component in path.components() {
+        let component = component.as_os_str();
+        if in_test_runs && (component == "stages" || component == "units") {
+            captured = true;
+        }
+        in_test_runs |= component == "test-runs";
+    }
+    named && captured
 }
 
 fn registered_archive_paths(
@@ -3662,6 +6392,12 @@ fn removed_source_path(prior: &ArchiveProof, path: &Path) -> bool {
         && !prior.source_worktree.exists()
 }
 
+/// Whether a proof holds the bytes of an item, itself or through its verified bodies.
+fn holds_source(proof: &ArchiveProof, source: &ArchivedSource) -> bool {
+    source.content.is_some()
+        || proof.schema_version == BOUNDARY_SCHEMA && source.original_sha256.is_some()
+}
+
 /// The prior item that stands for a path of the removed source worktree. A recorded digest must
 /// match an item of the prior proof, current or earlier.
 fn prior_source<'a>(
@@ -3672,7 +6408,7 @@ fn prior_source<'a>(
     let path = comparable_path(path);
     prior.archive_set.iter().find(|source| {
         comparable_path(&source.path) == path
-            && source.content.is_some()
+            && holds_source(prior, source)
             && match expected {
                 Some(expected) => source.original_sha256.as_deref() == Some(expected),
                 None => source.class == SourceClass::Live,
@@ -3689,6 +6425,9 @@ struct RemovedSources<'a> {
     /// to that worktree.
     origin: Option<PathBuf>,
 }
+
+/// Key label of a terminal ZIP member that no record has named yet. It is never a proof source.
+const ARCHIVED_CANDIDATE: &str = "terminal-zip-member";
 
 impl RemovedSources<'_> {
     /// Notes whether the record is one the prior proof already holds unchanged.
@@ -3709,9 +6448,34 @@ impl RemovedSources<'_> {
         }
     }
 
-    /// Returns whether the path belongs to the removed worktree. Such a path that the prior
-    /// proof does not hold with the recorded digest refuses.
+    /// Returns whether another verified archive answers for the path. An absent runtime file
+    /// that the terminal ZIP lists with the recorded digest is covered by it. A path of the
+    /// removed worktree that the prior proof does not hold with the recorded digest refuses.
     fn refer(&mut self, path: &Path, expected: Option<&str>) -> Result<bool, CaptureError> {
+        let archived = self
+            .referenced
+            .iter()
+            .find(|((member, label, digest), _)| {
+                *label == ARCHIVED_CANDIDATE
+                    && comparable_path(member) == comparable_path(path)
+                    && expected.is_none_or(|expected| digest.as_deref() == Some(expected))
+            })
+            .map(|(_, source)| source.clone());
+        if let Some(source) = archived {
+            if fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                self.referenced.insert(
+                    (
+                        source.path.clone(),
+                        source.class.label(),
+                        source.original_sha256.clone(),
+                    ),
+                    source,
+                );
+                return Ok(true);
+            }
+        }
         let Some(prior) = self.prior.filter(|prior| removed_source_path(prior, path)) else {
             return Ok(false);
         };
@@ -3732,6 +6496,71 @@ impl RemovedSources<'_> {
         Ok(true)
     }
 }
+/// Sources that a proof refers to without reading them, by path, class label and digest.
+type ReferencedSources = BTreeMap<(PathBuf, &'static str, Option<String>), ArchivedSource>;
+
+/// The runtime files of the source worktree that the verified terminal ZIP holds, as candidate
+/// digest-only sources. Only a run with a success handoff and a verified ZIP, archived at this
+/// worktree, has any.
+fn terminal_coverage(
+    common: &Path,
+    root: &Path,
+    run: &str,
+    scope: &str,
+) -> Result<ReferencedSources, CaptureError> {
+    let mut covered = BTreeMap::new();
+    let Some(terminal) = boundary_terminal_archive(common, root, run, scope)? else {
+        return Ok(covered);
+    };
+    if terminal["source_worktree"] != json!(root) {
+        return Ok(covered);
+    }
+    let selection = saved_selection(common, run)?
+        .ok_or_else(|| archive_error("this execution has no saved archive selection"))?;
+    let runtime = comparable_path(&root.join(".dev").join("pipeline"));
+    for item in selection["items"]
+        .as_object()
+        .ok_or_else(|| archive_error("archive selection lacks items"))?
+        .values()
+    {
+        for origin in item["origins"].as_array().into_iter().flatten() {
+            let (Some(path), Some(original), Some(length)) = (
+                origin["recipe"]["file"].as_str(),
+                origin["original_sha256"].as_str(),
+                origin["original_length"].as_u64(),
+            ) else {
+                continue;
+            };
+            let path = Path::new(path);
+            let key = comparable_path(path);
+            let plain = key
+                .components()
+                .all(|part| part != std::path::Component::ParentDir);
+            if !plain || !key.starts_with(&runtime) {
+                continue;
+            }
+            let source = ArchivedSource {
+                class: SourceClass::Live,
+                path: path.to_path_buf(),
+                original_sha256: Some(original.to_owned()),
+                original_length: usize::try_from(length)
+                    .map_err(|_| archive_error("archived length is out of range"))?,
+                content: None,
+                archived_sha256: item["sha256"].as_str().map(str::to_owned),
+            };
+            covered.insert(
+                (
+                    source.path.clone(),
+                    ARCHIVED_CANDIDATE,
+                    source.original_sha256.clone(),
+                ),
+                source,
+            );
+        }
+    }
+    Ok(covered)
+}
+
 /// Returns the current files in scope and, for schema 2, every recorded earlier version. Schema 1
 /// keeps the original rule that each recorded digest matches the current file.
 fn archive_source_files(
@@ -3748,7 +6577,7 @@ fn archive_source_files(
     let mut missing = BTreeSet::new();
     let mut removed = RemovedSources {
         prior,
-        referenced: BTreeMap::new(),
+        referenced: terminal_coverage(common, root, run, scope)?,
         origin: None,
     };
     let git_base = match EvidenceStore::open(common)?.read(run, "run") {
@@ -3774,7 +6603,12 @@ fn archive_source_files(
                 continue;
             }
             if let Ok(bytes) = fs::read(&path) {
-                if let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) {
+                let parsed = if captured_process_output(&path) {
+                    None
+                } else {
+                    serde_json::from_slice::<Value>(&bytes).ok()
+                };
+                if let Some(mut value) = parsed {
                     removed.enter_record(&path, &bytes);
                     if store_manifest {
                         let id = value["record_id"]
@@ -3854,7 +6688,12 @@ fn archive_source_files(
     Ok(CollectedSources {
         files,
         historical,
-        referenced: removed.referenced.into_values().collect(),
+        referenced: removed
+            .referenced
+            .into_iter()
+            .filter(|((_, label, _), _)| *label != ARCHIVED_CANDIDATE)
+            .map(|(_, source)| source)
+            .collect(),
     })
 }
 
@@ -4131,6 +6970,9 @@ fn read_archive_proof(common: &Path, id: &str) -> Result<ArchiveProof, CaptureEr
         return Err(archive_error("archive manifest mismatch"));
     }
     for source in &proof.archive_set {
+        if proof.schema_version == BOUNDARY_SCHEMA && source.content.is_none() {
+            continue;
+        }
         if source
             .content
             .as_ref()
@@ -4223,11 +7065,275 @@ fn closeout_prior_proof(
     let prior = prior
         .map(|id| validated_prior_proof(common, root, run, scope, id))
         .transpose()?;
+    // A retired run resolves nowhere. Its terminal ZIP and handoff bind the boundary instead.
+    if let Some(terminal) = boundary_terminal_archive(common, root, run, scope)? {
+        let bound = match &prior {
+            Some(prior) => boundary_archive_identity(common, prior)?.as_ref() == Some(&terminal),
+            None => terminal["source_worktree"] == json!(root),
+        };
+        let free = match &association {
+            RunAssociation::None => true,
+            RunAssociation::Bound(bound) => bound == run,
+            RunAssociation::Unknown => false,
+        };
+        if !bound || !free {
+            return Err(archive_error("run association mismatch or unknown"));
+        }
+        return Ok(prior);
+    }
     match association {
         RunAssociation::Bound(bound) if bound == run => Ok(prior),
         RunAssociation::None if prior.is_some() => Ok(prior),
         _ => Err(archive_error("run association mismatch or unknown")),
     }
+}
+
+/// The terminal ZIP and success handoff that every finalize boundary of a retired run reuses.
+/// `None` is a run of a known old generation, which keeps its full proofs. A retired run that
+/// misses its ZIP or handoff is an error.
+fn boundary_terminal_archive(
+    common: &Path,
+    root: &Path,
+    run: &str,
+    scope: &str,
+) -> Result<Option<Value>, CaptureError> {
+    let store = EvidenceStore::open(common)?;
+    let selection = saved_selection(common, run)?;
+    let Some(terminal) = retired_record(&store, run)? else {
+        // Only an ended run has a selection, so its terminal record was removed.
+        return match selection {
+            Some(_) => Err(archive_error("the success handoff is missing")),
+            None => Ok(None),
+        };
+    };
+    let terminal = terminal.content;
+    let handoff = &terminal["handoff"];
+    if terminal["outcome"] != "goal-verified" || !handoff.is_object() {
+        return Err(archive_error("the retired run has no success handoff"));
+    }
+    if [&terminal, handoff]
+        .iter()
+        .any(|content| content["run_id"] != run || content["plan_scope"] != scope)
+    {
+        return Err(archive_error("success handoff scope or run mismatch"));
+    }
+    let selection =
+        selection.ok_or_else(|| archive_error("this execution has no saved archive selection"))?;
+    if selection["identity"] != json!({"kind":"run","id":run})
+        || selection["source_worktree"] != terminal["source_worktree"]
+    {
+        return Err(archive_error("archive identity mismatch"));
+    }
+    let name = run_archive_file_name(&selection)?;
+    let path = primary_checkout_root(root, common)?
+        .join(".dev/reports/evidences")
+        .join(&name);
+    check_archive_path(&path)?;
+    let bytes = fs::read(&path).map_err(|error| {
+        archive_error(format!("archive unavailable: {}: {error}", path.display()))
+    })?;
+    check_run_archive_bytes(&bytes, &selection)?;
+    // The source worktree still exists, so the whole handoff verifies against it.
+    if terminal["source_worktree"] == json!(root)
+        && read_archived_handoff(root, scope)?.is_none_or(|found| found.run_id != run)
+    {
+        return Err(archive_error(
+            "success handoff does not answer for this run",
+        ));
+    }
+    Ok(Some(json!({"name":name,"sha256":digest_bytes(&bytes),
+        "handoff_sha256":digest_bytes(&archive_json(handoff)?),
+        "source_worktree":terminal["source_worktree"]})))
+}
+
+/// The terminal ZIP identity that a boundary proof saved. A full proof saved none.
+fn boundary_archive_identity(
+    common: &Path,
+    proof: &ArchiveProof,
+) -> Result<Option<Value>, CaptureError> {
+    if proof.schema_version != BOUNDARY_SCHEMA {
+        return Ok(None);
+    }
+    let entry = boundary_entry(&proof.source_worktree, &proof.run_id, &proof.boundary)?;
+    match EvidenceStore::open(common)?.read(&entry, BOUNDARY_ARCHIVE_EVENT) {
+        Ok(record) => Ok(Some(record.content)),
+        Err(StoreError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The retired run whose finalize gate runs at this worktree, through its verified handoff.
+pub(crate) fn retired_finalize_run(repo: &Path, prompt: &Path) -> Result<Option<String>, String> {
+    let scope = super::dispatch::resolve_scope(prompt)?;
+    read_archived_handoff(repo, &scope)
+        .map(|found| found.map(|handoff| handoff.run_id))
+        .map_err(|error| error.to_string())
+}
+
+/// Admits finalize accounting for a retired run only through its verified success handoff.
+fn admit_retired_finalize(
+    common: &Path,
+    input: &BeginInput,
+    run: &str,
+) -> Result<(), CaptureError> {
+    let root = input.worktree.canonicalize()?;
+    let common = common.canonicalize()?;
+    let terminal = retired_record(&EvidenceStore::open(&common)?, run)?
+        .ok_or_else(|| archive_error("this execution has no terminal record"))?;
+    let scope = terminal.content["plan_scope"]
+        .as_str()
+        .ok_or_else(|| archive_error("malformed terminal record"))?;
+    if input
+        .plan_scope
+        .as_deref()
+        .is_some_and(|other| other != scope)
+    {
+        return Err(archive_error("success handoff scope or run mismatch"));
+    }
+    boundary_terminal_archive(&common, &root, run, scope).map(drop)
+}
+
+/// The evidence entry that keeps what one boundary preserves. It is never an archive source.
+fn boundary_entry(root: &Path, run: &str, boundary: &str) -> Result<String, CaptureError> {
+    let digest = digest_bytes(&archive_json(&json!([root, run, boundary]))?);
+    Ok(format!("boundary-{}", &digest[..24]))
+}
+
+fn boundary_body_id(source: &ArchivedSource) -> Result<String, CaptureError> {
+    let identity = json!([source.class.label(), source.path, source.original_sha256]);
+    Ok(format!(
+        "body-{}",
+        &digest_bytes(&archive_json(&identity)?)[..32]
+    ))
+}
+
+/// Saves one boundary record once. An existing record must hold the same content.
+fn publish_boundary_record(
+    common: &Path,
+    entry: &str,
+    id: &str,
+    kind: &str,
+    content: Value,
+) -> Result<(), CaptureError> {
+    let store = EvidenceStore::open(common)?;
+    match store.read(entry, id) {
+        Ok(existing) if existing.content == content => Ok(()),
+        Ok(_) => Err(archive_error("a different boundary record already exists")),
+        Err(StoreError::NotFound(_)) => {
+            let operation = format!("op-{}", &digest_bytes(entry.as_bytes())[..16]);
+            store.publish(&event(entry, &operation, id, "closeout", kind, content))?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether removing the worktree or its runtime records would lose the file at `path`.
+fn vanishing_source(common: &Path, root: &Path, path: &Path) -> bool {
+    let path = comparable_path(path);
+    path.starts_with(comparable_path(root)) && !path.starts_with(comparable_path(common))
+}
+
+/// Digests of the bytes that the terminal ZIP of a run holds.
+fn terminal_zip_digests(common: &Path, run: &str) -> Result<BTreeSet<String>, CaptureError> {
+    let selection = saved_selection(common, run)?
+        .ok_or_else(|| archive_error("this execution has no saved archive selection"))?;
+    Ok(selection["items"]
+        .as_object()
+        .ok_or_else(|| archive_error("archive selection lacks items"))?
+        .values()
+        .filter_map(|item| item["sha256"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// Saves every vanishing body that the terminal ZIP does not hold, then drops the contents from
+/// the items.
+fn keep_later_bodies(
+    common: &Path,
+    root: &Path,
+    run: &str,
+    boundary: &str,
+    sources: Vec<ArchivedSource>,
+) -> Result<Vec<ArchivedSource>, CaptureError> {
+    let zipped = terminal_zip_digests(common, run)?;
+    let entry = boundary_entry(root, run, boundary)?;
+    sources
+        .into_iter()
+        .map(|mut source| {
+            if source.class == SourceClass::Link {
+                return Ok(source);
+            }
+            let content = source.content.take();
+            let later = source
+                .archived_sha256
+                .as_ref()
+                .is_some_and(|digest| !zipped.contains(digest));
+            if let Some(content) = content.filter(|_| later) {
+                if vanishing_source(common, root, &source.path) {
+                    publish_boundary_record(
+                        common,
+                        &entry,
+                        &boundary_body_id(&source)?,
+                        "boundary-body",
+                        json!({"run_id":run,"boundary":boundary,"path":source.path,
+                            "original_sha256":source.original_sha256,
+                            "original_length":source.original_length,
+                            "archived_sha256":source.archived_sha256,"content":content}),
+                    )?;
+                }
+            }
+            Ok(source)
+        })
+        .collect()
+}
+
+/// Before a deletion, every vanishing item of a boundary proof and of its prior proof must be in
+/// the terminal ZIP or in a saved body of the same run, path and digest.
+fn verify_later_bodies(
+    common: &Path,
+    proof: &ArchiveProof,
+    prior: Option<&ArchiveProof>,
+) -> Result<(), CaptureError> {
+    if proof.schema_version != BOUNDARY_SCHEMA {
+        return Ok(());
+    }
+    let zipped = terminal_zip_digests(common, &proof.run_id)?;
+    let store = EvidenceStore::open(common)?;
+    for owner in std::iter::once(proof).chain(prior) {
+        let entry = boundary_entry(&owner.source_worktree, &owner.run_id, &owner.boundary)?;
+        for source in &owner.archive_set {
+            let Some(digest) = source.archived_sha256.as_deref() else {
+                continue;
+            };
+            if source.class == SourceClass::Link
+                || zipped.contains(digest)
+                || !vanishing_source(common, &owner.source_worktree, &source.path)
+            {
+                continue;
+            }
+            let saved = store
+                .read(&entry, &boundary_body_id(source)?)
+                .map_err(|error| {
+                    archive_error(format!(
+                        "saved body unavailable: {}: {error}",
+                        source.path.display()
+                    ))
+                })?;
+            if saved.content_hash != digest_bytes(&archive_json(&saved.content)?)
+                || saved.content["run_id"] != proof.run_id.as_str()
+                || saved.content["path"] != json!(source.path)
+                || saved.content["content"]
+                    .as_str()
+                    .is_none_or(|content| digest_bytes(content.as_bytes()) != digest)
+            {
+                return Err(archive_error(format!(
+                    "saved body differs: {}",
+                    source.path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses cleanup without an archive proof when the common store shows that this scope was
@@ -4302,22 +7408,32 @@ pub(crate) fn archive_sources(request: &ArchiveRequest) -> Result<Value, Capture
         &scope,
         request.prior_proof.as_deref(),
     )?;
+    let terminal = boundary_terminal_archive(&common, &root, &request.run, &scope)?;
     let selected = archive_evidence_entries(&common, &root, &request.run, &scope)?;
     archive_writers_stopped(&common, &selected, &root, &scope)?;
     drop(archive_writer_lock(
         &common.join("gal/usage/v1").join(&request.run),
     )?);
     let mut markers = BTreeSet::new();
-    for entry in &selected {
-        markers.insert(close_evidence_entry(&common, entry)?);
+    // Finalize still accounts to a retired run between its boundaries, so only a run of a known
+    // old generation closes its evidence and usage here.
+    if terminal.is_none() {
+        for entry in &selected {
+            markers.insert(close_evidence_entry(&common, entry)?);
+        }
+        pipeline::usage::UsageStore::open(&common)?.close_run(&request.run)?;
+        markers.insert(
+            common
+                .join("gal/usage/v1")
+                .join(&request.run)
+                .join(".closed"),
+        );
     }
-    pipeline::usage::UsageStore::open(&common)?.close_run(&request.run)?;
-    markers.insert(
-        common
-            .join("gal/usage/v1")
-            .join(&request.run)
-            .join(".closed"),
-    );
+    let schema = if terminal.is_some() {
+        BOUNDARY_SCHEMA
+    } else {
+        ARCHIVE_SCHEMA
+    };
     let closure = archive_root(&common).join("closures").join(format!(
         "{}.json",
         digest_bytes(&archive_json(&json!([root, request.run, scope]))?)
@@ -4343,8 +7459,18 @@ pub(crate) fn archive_sources(request: &ArchiveRequest) -> Result<Value, Capture
         ARCHIVE_SCHEMA,
         prior.as_ref(),
     )?;
-    let sources = read_archive_sources(&collected)?;
-    let source_set_id = source_set_digest(ARCHIVE_SCHEMA, &sources)?;
+    let mut sources = read_archive_sources(&collected)?;
+    let source_set_id = source_set_digest(schema, &sources)?;
+    if let Some(terminal) = terminal {
+        publish_boundary_record(
+            &common,
+            &boundary_entry(&root, &request.run, &request.boundary)?,
+            BOUNDARY_ARCHIVE_EVENT,
+            BOUNDARY_ARCHIVE_EVENT,
+            terminal,
+        )?;
+        sources = keep_later_bodies(&common, &root, &request.run, &request.boundary, sources)?;
+    }
     let files = collected.files;
     let to_delete_set = files
         .iter()
@@ -4372,7 +7498,7 @@ pub(crate) fn archive_sources(request: &ArchiveRequest) -> Result<Value, Capture
     if !git_version.status.success() {
         return Err(archive_error("Git version unavailable"));
     }
-    let proof = ArchiveProof { schema_version: ARCHIVE_SCHEMA, run_id: request.run.clone(), source_worktree: root.clone(), boundary: request.boundary.clone(), plan: target, scope, source_set_id: source_set_id.clone(), terminal_operation_id, prior_proof: request.prior_proof.clone(), redaction_rule_version: "archive-redaction-v1".into(), redaction_scope: "all source contents; credentials, authorization headers, known secret environment values; original SHA-256 retained".into(), closure_markers, archive_set: sources, to_delete_set, collector_versions: json!({"gal":env!("CARGO_PKG_VERSION"),"git":String::from_utf8_lossy(&git_version.stdout).trim()}) };
+    let proof = ArchiveProof { schema_version: schema, run_id: request.run.clone(), source_worktree: root.clone(), boundary: request.boundary.clone(), plan: target, scope, source_set_id: source_set_id.clone(), terminal_operation_id, prior_proof: request.prior_proof.clone(), redaction_rule_version: "archive-redaction-v1".into(), redaction_scope: "all source contents; credentials, authorization headers, known secret environment values; original SHA-256 retained".into(), closure_markers, archive_set: sources, to_delete_set, collector_versions: json!({"gal":env!("CARGO_PKG_VERSION"),"git":String::from_utf8_lossy(&git_version.stdout).trim()}) };
     let bytes = archive_json(&proof.to_value())?;
     let id = digest_bytes(&bytes);
     let path = archive_root(&common)
@@ -4389,7 +7515,7 @@ pub(crate) fn archive_sources(request: &ArchiveRequest) -> Result<Value, Capture
         ARCHIVE_SCHEMA,
         prior.as_ref(),
     )?)?;
-    if source_set_digest(ARCHIVE_SCHEMA, &reread)? != source_set_id {
+    if source_set_digest(schema, &reread)? != source_set_id {
         return Err(archive_error("source changed during archive"));
     }
     archive_write(
@@ -4475,7 +7601,7 @@ pub(crate) fn verify_archive(request: &ArchiveRequest) -> Result<Value, CaptureE
         if original_identities(&current) != original_identities(&proof.archive_set) {
             return Err(archive_error("archive source set or digest changed"));
         }
-        Ok(())
+        verify_later_bodies(&common, &proof, prior.as_ref())
     })();
     if let Err(error) = validation {
         archive_write(
@@ -4492,6 +7618,15 @@ pub(crate) fn verify_archive(request: &ArchiveRequest) -> Result<Value, CaptureE
         .join(format!("{id}.json"));
     if !path.exists() {
         archive_write(&path, &archive_json(&output)?)?;
+    }
+    if proof.schema_version == BOUNDARY_SCHEMA {
+        publish_boundary_record(
+            &common,
+            &boundary_entry(&root, &proof.run_id, &proof.boundary)?,
+            &format!("verified-{}", &id[..24]),
+            "boundary-verified",
+            output.clone(),
+        )?;
     }
     Ok(output)
 }
@@ -4772,6 +7907,7 @@ fn validate_cleanup_archive(
         }
     }
     let prior = closeout_prior_proof(common, root, run, scope, proof.prior_proof.as_deref())?;
+    verify_later_bodies(common, proof, prior.as_ref())?;
     let selected = archive_evidence_entries(common, root, run, scope)?;
     let mut writer_locks = vec![archive_writer_lock(&common.join("gal/usage/v1").join(run))?];
     for entry in &selected {
@@ -4799,7 +7935,7 @@ fn validate_cleanup_archive(
         || !proof.archive_set.iter().any(|source| {
             source.class == SourceClass::Live
                 && source.path == proof.plan
-                && source.content.is_some()
+                && holds_source(proof, source)
         })
         || proof.to_delete_set
             != expected
@@ -4951,6 +8087,16 @@ where
                     if let Some((_, value)) = closeout.as_mut() {
                         value["verification_close_range"] = binding;
                     }
+                }
+                if proof.schema_version == BOUNDARY_SCHEMA {
+                    // The cleanup operation is saved before the first deletion.
+                    publish_boundary_record(
+                        &common,
+                        &boundary_entry(&root, run, &proof.boundary)?,
+                        &operation,
+                        "boundary-cleanup",
+                        record.clone(),
+                    )?;
                 }
                 cleanup().map_err(archive_error)
             })();
@@ -5128,6 +8274,75 @@ pub(crate) fn probe_gate_scope(closed: &str, mut run: impl FnMut(&str, &str)) ->
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn captured_process_output_is_a_log_under_the_stages_or_units_of_a_test_run() {
+        use std::path::Path;
+        for path in [
+            ".dev/pipeline/p/test-runs/run-1/stages/00-00-metadata/stdout.log",
+            ".dev/pipeline/p/test-runs/run-1/stages/00-00-metadata/stderr.log",
+            ".dev/pipeline/test-runs/run-1/units/unit-001/stdout.log",
+        ] {
+            assert!(super::captured_process_output(Path::new(path)), "{path}");
+        }
+        for path in [
+            ".dev/pipeline/p/test-runs/run-1/run.json",
+            ".dev/pipeline/p/test-runs/run-1/stages/00-00-metadata/stage.json",
+            ".dev/pipeline/p/stages/00-00-metadata/stdout.log",
+            ".dev/pipeline/p/units/unit-001/stderr.log",
+            ".dev/pipeline/p/stdout.log",
+        ] {
+            assert!(!super::captured_process_output(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn report_boundary_collector_covers_only_absent_archived_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let removed_file = root.join("removed.log");
+        let present = root.join("present.log");
+        fs::write(&present, "present").unwrap();
+        let digest = digest_bytes(b"archived");
+        let members = [&removed_file, &present].map(|path| {
+            let source = ArchivedSource {
+                class: SourceClass::Live,
+                path: path.to_path_buf(),
+                original_sha256: Some(digest.clone()),
+                original_length: 8,
+                content: None,
+                archived_sha256: Some(digest.clone()),
+            };
+            (
+                (path.to_path_buf(), ARCHIVED_CANDIDATE, Some(digest.clone())),
+                source,
+            )
+        });
+        let mut sources = RemovedSources {
+            prior: None,
+            referenced: members.into_iter().collect(),
+            origin: None,
+        };
+        let named = |sources: &RemovedSources<'_>| {
+            sources
+                .referenced
+                .iter()
+                .filter(|((_, label, _), _)| *label != ARCHIVED_CANDIDATE)
+                .map(|(_, source)| source.clone())
+                .collect::<Vec<_>>()
+        };
+        let other = digest_bytes(b"other");
+        // A present file, a different digest and an unlisted path keep the existing rules.
+        assert!(!sources.refer(&present, None).unwrap());
+        assert!(!sources.refer(&removed_file, Some(&other)).unwrap());
+        assert!(!sources.refer(&root.join("unlisted.log"), None).unwrap());
+        assert!(named(&sources).is_empty());
+        assert!(sources.refer(&removed_file, Some(&digest)).unwrap());
+        assert!(sources.refer(&removed_file, None).unwrap());
+        let kept = named(&sources);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].content.is_none());
+    }
+
     #[test]
     fn prior_proof_validation() {
         let temp = tempfile::tempdir().unwrap();
@@ -5606,6 +8821,45 @@ mod tests {
     }
 
     #[test]
+    fn report_boundary_proof_keeps_digests_only() {
+        let source = |content: Option<&str>| ArchivedSource {
+            class: SourceClass::Live,
+            path: PathBuf::from("plan.md"),
+            original_sha256: Some(digest_bytes(b"plan")),
+            original_length: 4,
+            content: content.map(str::to_owned),
+            archived_sha256: Some(digest_bytes(b"plan")),
+        };
+        let proof = |schema_version: u32, content: Option<&str>| {
+            let archive_set = vec![source(content)];
+            ArchiveProof {
+                schema_version,
+                run_id: "run".into(),
+                source_worktree: PathBuf::from("root"),
+                boundary: "pipeline-clean".into(),
+                plan: PathBuf::from("plan.md"),
+                scope: "plan".into(),
+                source_set_id: source_set_digest(schema_version, &archive_set).unwrap(),
+                terminal_operation_id: "archive-op".into(),
+                prior_proof: None,
+                redaction_rule_version: "archive-redaction-v1".into(),
+                redaction_scope: "all".into(),
+                closure_markers: BTreeMap::new(),
+                archive_set,
+                to_delete_set: BTreeSet::new(),
+                collector_versions: json!({}),
+            }
+            .to_value()
+        };
+        let boundary = ArchiveProof::from_value(proof(3, None)).unwrap();
+        assert!(holds_source(&boundary, &boundary.archive_set[0]));
+        assert!(ArchiveProof::from_value(proof(3, Some("plan"))).is_err());
+        assert!(ArchiveProof::from_value(proof(2, None)).is_err());
+        let full = ArchiveProof::from_value(proof(2, Some("plan"))).unwrap();
+        assert!(full.schema_version < BOUNDARY_SCHEMA);
+    }
+
+    #[test]
     fn link_descriptor_compatibility() {
         use gal_foundation::platform::create_dir_link;
 
@@ -6063,9 +9317,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(refuse_closed_worktree(&root, &root, Some("next-plan")).is_ok());
-        assert!(refuse_closed_worktree(&root, &root, Some("previous-plan")).is_err());
-        assert!(refuse_closed_worktree(&root, &root, None).is_ok());
+        assert!(refuse_closed_worktree(&root, &root, Some("next-plan"), None).is_ok());
+        assert!(refuse_closed_worktree(&root, &root, Some("previous-plan"), None).is_err());
+        assert!(refuse_closed_worktree(&root, &root, None, None).is_ok());
 
         // A legacy marker without a proof, and a marker without a scope, close everything.
         for legacy in [
@@ -6075,10 +9329,10 @@ mod tests {
         ] {
             fs::write(&marker, legacy.to_string()).unwrap();
             assert!(
-                refuse_closed_worktree(&root, &root, Some("next-plan")).is_err(),
+                refuse_closed_worktree(&root, &root, Some("next-plan"), None).is_err(),
                 "{legacy}"
             );
-            assert!(refuse_closed_worktree(&root, &root, None).is_err());
+            assert!(refuse_closed_worktree(&root, &root, None, None).is_err());
         }
     }
 
@@ -6091,7 +9345,7 @@ mod tests {
         fs::create_dir_all(&closures).unwrap();
         fs::create_dir_all(&proofs).unwrap();
         let marker = closures.join("archived.json");
-        let covers = |scope| refuse_closed_worktree(&root, &root, scope).is_err();
+        let covers = |scope| refuse_closed_worktree(&root, &root, scope, None).is_err();
         let write_marker = |value: Value| {
             let bytes = value.to_string().into_bytes();
             fs::write(&marker, &bytes).unwrap();
@@ -6232,6 +9486,109 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolve_run(root.path(), &receipt), RunAssociation::Unknown);
+
+        // The same run associates again without a new generation.
+        associate_run(root.path(), &receipt, "run-one", "op-repeat").unwrap();
+        let store = EvidenceStore::open(root.path()).unwrap();
+        assert_eq!(run_generations(&store, &receipt).unwrap().len(), 1);
+        // A different run is stored as the next generation.
+        associate_run(root.path(), &receipt, "run-two", "op-two").unwrap();
+        assert_eq!(run_generations(&store, &receipt).unwrap().len(), 2);
+        fs::write(&receipt, "run_id: run-two\n").unwrap();
+        assert_eq!(
+            resolve_run(root.path(), &receipt),
+            RunAssociation::Bound("run-two".into())
+        );
+    }
+
+    #[test]
+    fn report_generation_resolves_each_run_by_exact_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = root.path().join("scope");
+        fs::create_dir_all(&scope).unwrap();
+        let receipt = scope.join("preflight.receipt.md");
+        let store = EvidenceStore::open(root.path()).unwrap();
+        let find = |run: &str| lookup_run_generation(root.path(), &receipt, run).unwrap();
+        assert_eq!(find("run-one"), None);
+
+        // An association written by an earlier binary is the first generation.
+        let legacy = event(
+            &scope_entry(&receipt),
+            "op-one",
+            "run-association",
+            "pipeline",
+            "run-association",
+            json!({"run_id":"run-one"}),
+        );
+        store.publish(&legacy).unwrap();
+        assert_eq!(
+            resolve_run(root.path(), &receipt),
+            RunAssociation::Bound("run-one".into())
+        );
+
+        associate_run(root.path(), &receipt, "run-two", "op-two").unwrap();
+        assert_eq!(
+            resolve_run(root.path(), &receipt),
+            RunAssociation::Bound("run-two".into())
+        );
+        assert_eq!(find("run-one"), Some(legacy.clone()));
+        let second = find("run-two").unwrap();
+        assert_eq!(second.operation_id, "op-two");
+        assert_eq!(find("run-three"), None);
+
+        // Associating an earlier run again neither rewrites it nor makes it current.
+        associate_run(root.path(), &receipt, "run-one", "op-late").unwrap();
+        assert_eq!(run_generations(&store, &receipt).unwrap(), [legacy, second]);
+        assert_eq!(
+            resolve_run(root.path(), &receipt),
+            RunAssociation::Bound("run-two".into())
+        );
+    }
+
+    #[test]
+    fn report_generation_import_lists_unowned_markers_as_gaps() {
+        let root = tempfile::tempdir().unwrap();
+        let common = root.path().join("common");
+        fs::create_dir_all(&common).unwrap();
+        let store = EvidenceStore::open(&common).unwrap();
+        let markers = root.path().join(".dev/pipeline/usage-gap");
+        fs::create_dir_all(&markers).unwrap();
+        let write = |name: &str, body: &str| {
+            let path = markers.join(name);
+            fs::write(&path, body).unwrap();
+            path
+        };
+        let current = write("a.json", r#"{"invocation_id":"current","reason":"x"}"#);
+        let first = write("b.json", r#"{"invocation_id":"first","reason":"y"}"#);
+        let foreign = write("c.json", r#"{"invocation_id":"foreign","reason":"z"}"#);
+        let unnamed = write("d.json", r#"{"reason":"unnamed"}"#);
+        let broken = write("e.json", "not json");
+        let unowned = [foreign, unnamed, broken];
+        let kept: Vec<_> = unowned.iter().map(|path| fs::read(path).unwrap()).collect();
+        let input = BeginInput {
+            phase: "pipeline".into(),
+            invocation_id: "current".into(),
+            run_id: None,
+            worktree: root.path().to_path_buf(),
+            host: "gal".into(),
+            host_session: None,
+            owner_pid: None,
+            plan_scope: None,
+        };
+        let begin_content = json!({"invocation_id":"first"});
+        let gaps = import_markers(&store, "entry-one", "op-one", &input, &begin_content).unwrap();
+        assert_eq!(gaps, unowned);
+        assert!(!current.exists());
+        assert!(!first.exists());
+        let after: Vec<_> = gaps.iter().map(|path| fs::read(path).unwrap()).collect();
+        assert_eq!(after, kept);
+        let mut imported: Vec<_> = entries(&store, "entry-one")
+            .unwrap()
+            .into_iter()
+            .map(|record| record.content["invocation_id"].as_str().unwrap().to_owned())
+            .collect();
+        imported.sort();
+        assert_eq!(imported, ["current", "first"]);
     }
 
     #[test]
@@ -6287,5 +9644,1413 @@ mod tests {
             facts["prompt_sha256"]["observed_fields"]["prompt_sha256"],
             json!(["a", "b"])
         );
+    }
+
+    #[test]
+    fn report_entry_parent_refuses_closed_bound_and_foreign_chains() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let common = root.join(".git");
+        let prompt = root.join(".dev/plans/entry.prompt.md");
+        fs::create_dir_all(prompt.parent().unwrap()).unwrap();
+        fs::write(&prompt, "# Entry\n").unwrap();
+        let attempt = |parent: Option<&str>, exit: gal_engine::ExitCode, bind: Option<&str>| {
+            let mut observation = PipelineObservation::start(&root, &prompt, json!({})).unwrap();
+            if let Some(run) = bind {
+                observation
+                    .pipeline_operation(run, &root, None, None)
+                    .unwrap();
+            }
+            observation.finish_entry(
+                exit,
+                json!({}),
+                EntryNote {
+                    kind: "preflight",
+                    prompt_sha256: digest_bytes(b"# Entry\n"),
+                    root: parent.map(str::to_owned),
+                    evidence: Value::Null,
+                },
+            )
+        };
+        let refused = gal_engine::ExitCode::Error;
+        let passed = gal_engine::ExitCode::Success;
+        let first = attempt(None, refused, None).unwrap();
+        let scope = super::super::dispatch::resolve_scope(&prompt).unwrap();
+        let parent = |id: &str, scope: &str| {
+            check_entry_parent(&common, &root, scope, id).map_err(|error| error.0)
+        };
+        parent(&first, &scope).unwrap();
+        let second = attempt(Some(&first), refused, None).unwrap();
+        for (id, why) in [
+            (second.as_str(), "is not the root"),
+            ("op-UNKNOWN", "is not an operation id"),
+            ("op-0000000000000000", "has no recorded preflight entry"),
+        ] {
+            assert!(parent(id, &scope).unwrap_err().contains(why), "{id}");
+        }
+        assert!(parent(&first, "other").unwrap_err().contains("another"));
+        let unbound_pass = attempt(None, passed, None).unwrap();
+        assert!(parent(&unbound_pass, &scope)
+            .unwrap_err()
+            .contains("is not a refusal"));
+
+        let closed = attempt(None, refused, None).unwrap();
+        EvidenceStore::open(&common)
+            .unwrap()
+            .publish(&event(
+                &entry_id(&closed).unwrap(),
+                &closed,
+                TERMINAL_EVENT,
+                "pipeline",
+                TERMINAL_EVENT,
+                json!({}),
+            ))
+            .unwrap();
+        assert!(parent(&closed, &scope).unwrap_err().contains("is closed"));
+        assert!(attempt(Some(&closed), refused, None).is_err());
+
+        let repair = attempt(Some(&first), passed, Some("run-entry")).unwrap();
+        let chain = EvidenceStore::open(&common)
+            .unwrap()
+            .read("run-entry", &format!("{first}-entry-chain"))
+            .unwrap();
+        assert_eq!(chain.content["members"], json!([first, second, repair]));
+        assert!(parent(&first, &scope)
+            .unwrap_err()
+            .contains("already bound"));
+        assert!(attempt(Some(&first), refused, None).is_err());
+    }
+
+    /// A committed worktree with one associated run and standalone receipts for it.
+    struct TerminalFixture {
+        _repo: tempfile::TempDir,
+        root: PathBuf,
+        common: PathBuf,
+        prompt: PathBuf,
+        scope: PathBuf,
+        executable: String,
+        head: String,
+    }
+
+    impl TerminalFixture {
+        fn committed_run() -> Self {
+            let repo = tempfile::tempdir().unwrap();
+            let root = repo.path().canonicalize().unwrap();
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .current_dir(&root)
+                    .args([
+                        "-c",
+                        "user.name=fixture",
+                        "-c",
+                        "user.email=fixture@example.test",
+                    ])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{args:?}");
+                String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            };
+            git(&["init", "-q"]);
+            git(&["commit", "-q", "--allow-empty", "-m", "fixture"]);
+            let head = git(&["rev-parse", "HEAD"]);
+            let prompt = root.join(".dev/plans/capture.prompt.md");
+            let scope = root.join(".dev/pipeline/capture");
+            fs::create_dir_all(prompt.parent().unwrap()).unwrap();
+            fs::create_dir_all(&scope).unwrap();
+            fs::write(&prompt, "# Capture\n").unwrap();
+            let executable = root.join("fixture-executable");
+            fs::write(&executable, "fixture executable").unwrap();
+            let fixture = Self {
+                common: root.join(".git"),
+                executable: super::super::pipeline_execution::binding_path_text(&executable),
+                _repo: repo,
+                root,
+                prompt,
+                scope,
+                head,
+            };
+            fixture.write_terminal_receipt(
+                "preflight.receipt.md",
+                "standalone",
+                "run_id: run-one\nAuthorization: Bearer fixture-credential\n",
+            );
+            fixture.write_terminal_receipt(
+                "pipeline-handback-check.receipt.md",
+                "standalone",
+                &format!("decision: goal-verified\nhead: {}\n", fixture.head),
+            );
+            associate_run(
+                &fixture.common,
+                &fixture.scope.join("preflight.receipt.md"),
+                "run-one",
+                "op-one",
+            )
+            .unwrap();
+            fixture
+        }
+
+        fn terminal_binding(&self, binding_scope: &str) -> pipeline::coordinator::ExecutionBinding {
+            pipeline::coordinator::ExecutionBinding {
+                version: pipeline::coordinator::ExecutionBinding::VERSION,
+                binding_scope: binding_scope.into(),
+                worktree_root: super::super::pipeline_execution::binding_path_text(&self.root),
+                executable_path: self.executable.clone(),
+                executable_sha256: digest_bytes(&fs::read(&self.executable).unwrap()),
+            }
+        }
+
+        fn write_terminal_receipt(&self, name: &str, binding_scope: &str, body: &str) {
+            let binding = self.terminal_binding(binding_scope);
+            let coordinator = binding_scope.strip_prefix("coordinator:").map(|plan| {
+                let path = self.scope.join("coordinator.json").canonicalize().unwrap();
+                format!(
+                    "plan_scope: {plan}\ncoordinator_path: {}\n",
+                    path.to_string_lossy().replace('\\', "/")
+                )
+            });
+            fs::write(
+                self.scope.join(name),
+                format!(
+                    "binding_scope: {binding_scope}\nexecution_binding_sha256: {}\nexecutable_path: {}\nexecutable_sha256: {}\n{}{body}",
+                    binding.digest().unwrap(),
+                    binding.executable_path,
+                    binding.executable_sha256,
+                    coordinator.unwrap_or_default(),
+                ),
+            )
+            .unwrap();
+        }
+
+        fn state_bytes(run: &str) -> Vec<u8> {
+            serde_json::to_vec(&json!({"accounting_run":{"run_id":run}})).unwrap()
+        }
+
+        fn end_run(&self, outcome: &str) -> Result<Value, CaptureError> {
+            record_pipeline_terminal(&self.root, &self.prompt, "run-one", outcome)
+        }
+
+        fn is_retired(&self) -> bool {
+            refuse_retired_run(&self.common, "run-one").is_err()
+        }
+    }
+
+    #[test]
+    fn report_terminal_handoff_binds_original_and_redacted_receipts() {
+        let fixture = TerminalFixture::committed_run();
+        let mut state = pipeline::coordinator::CoordinatorState::new_legacy(
+            "capture", "prompt", "task", "test",
+        );
+        state.profile = pipeline::coordinator::ContinuationProfile::CodexStopV1;
+        state.activation_digest = Some("activation".into());
+        state.execution_binding = Some(fixture.terminal_binding("coordinator:capture"));
+        let coordinator = fixture.scope.join("coordinator.json");
+        let coordinator_bytes = serde_json::to_vec(&state).unwrap();
+        fs::write(&coordinator, &coordinator_bytes).unwrap();
+        let handback = |head: &str, revision: u64| {
+            fixture.write_terminal_receipt(
+                "pipeline-handback-check.receipt.md",
+                "coordinator:capture",
+                &format!(
+                    "decision: goal-verified\nhead: {head}\ncoordinator_revision: {revision}\ncoordinator_commit: none\n"
+                ),
+            )
+        };
+        let refused = |reason: &str| {
+            let error = fixture.end_run("goal-verified").unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(!fixture.is_retired());
+            assert!(!archive_root(&fixture.common).join("closures").exists());
+        };
+
+        // A guarded run never accepts a standalone handback receipt.
+        refused("guarded run needs a coordinator receipt");
+        handback("0000000", state.revision);
+        refused("handback receipt commit mismatch");
+        handback(&fixture.head, state.revision + 1);
+        refused("handback receipt coordinator mismatch");
+        handback(&fixture.head, state.revision);
+        fs::write(&fixture.executable, "rebuilt executable").unwrap();
+        refused("receipt execution binding mismatch");
+        fs::write(&fixture.executable, "fixture executable").unwrap();
+
+        let preflight = fs::read(fixture.scope.join("preflight.receipt.md")).unwrap();
+        let record = fixture.end_run("goal-verified").unwrap();
+        assert_eq!(record["end_unix_ms"], record["cutoff_unix_ms"]);
+        let handoff = &record["handoff"];
+        assert_eq!(handoff["binding_scope"], "coordinator:capture");
+        assert_eq!(handoff["coordinator_revision"], state.revision);
+        assert_eq!(
+            handoff["coordinator"]["original_sha256"],
+            digest_bytes(&coordinator_bytes)
+        );
+        assert_eq!(
+            handoff["preflight"]["original_sha256"],
+            digest_bytes(&preflight)
+        );
+        let redacted = handoff["preflight"]["redacted"].as_str().unwrap();
+        assert!(!redacted.contains("fixture-credential"), "{redacted}");
+        assert_eq!(
+            handoff["preflight"]["redacted_sha256"],
+            digest_bytes(redacted.as_bytes())
+        );
+        assert_ne!(
+            handoff["preflight"]["redacted_sha256"],
+            handoff["preflight"]["original_sha256"]
+        );
+        assert!(!record.to_string().contains("fixture-credential"));
+        assert_eq!(fs::read(&coordinator).unwrap(), coordinator_bytes);
+    }
+
+    #[test]
+    fn report_terminal_record_closes_only_its_run() {
+        use super::super::pipeline_driver::atomic_write;
+        let fixture = TerminalFixture::committed_run();
+        let receipt = fixture.scope.join("preflight.receipt.md");
+        let coordinator = fixture.scope.join("coordinator.json");
+        let documentation = fixture.scope.join("documentation-state.json");
+        let retired = TerminalFixture::state_bytes("run-one");
+        atomic_write(&coordinator, &retired).unwrap();
+
+        let record = fixture.end_run("design-defect").unwrap();
+        assert!(record["handoff"].is_null());
+        assert_eq!(fixture.end_run("design-defect").unwrap(), record);
+        assert!(fixture.end_run("goal-verified").is_err());
+
+        assert_eq!(resolve_run(&fixture.common, &receipt), RunAssociation::None);
+        assert!(associate_run(&fixture.common, &receipt, "run-one", "op-late").is_err());
+        let begin_run = |run: &str, invocation: &str| {
+            begin(
+                &fixture.common,
+                BeginInput {
+                    phase: "pipeline".into(),
+                    invocation_id: invocation.into(),
+                    run_id: Some(run.into()),
+                    worktree: fixture.root.clone(),
+                    host: "gal".into(),
+                    host_session: None,
+                    owner_pid: None,
+                    plan_scope: Some("capture".into()),
+                },
+            )
+        };
+        assert!(begin_run("run-one", "retired").is_err());
+
+        let changed =
+            serde_json::to_vec(&json!({"accounting_run":{"run_id":"run-one"},"revision":9}))
+                .unwrap();
+        assert!(atomic_write(&coordinator, &changed).is_err());
+        assert!(write_documentation_state(&documentation, b"{}", "run-one").is_err());
+        assert!(recover_run_journal(&fixture.scope.join("projection-journal.json")).is_err());
+        assert_eq!(fs::read(&coordinator).unwrap(), retired);
+        assert!(!documentation.exists());
+
+        let covers = |run| {
+            refuse_closed_worktree(&fixture.common, &fixture.root, Some("capture"), run).is_err()
+        };
+        assert!(covers(Some("run-one")));
+        assert!(!covers(Some("run-two")));
+        assert!(!covers(None));
+        let closures = archive_root(&fixture.common.canonicalize().unwrap()).join("closures");
+        let finalize = closures.join(format!(
+            "{}.json",
+            digest_bytes(&archive_json(&json!([fixture.root, "run-one", "capture"])).unwrap())
+        ));
+        assert_eq!(fs::read_dir(&closures).unwrap().count(), 1);
+        assert!(!finalize.exists());
+        assert_eq!(
+            closure_boundary_to_record(&fixture.common, &finalize, "pipeline-clean").unwrap(),
+            "pipeline-clean"
+        );
+
+        // A new run takes the next generation while the old files are still in place.
+        begin_run("run-two", "next").unwrap();
+        associate_run(&fixture.common, &receipt, "run-two", "op-two").unwrap();
+        assert_eq!(
+            resolve_run(&fixture.common, &receipt),
+            RunAssociation::Bound("run-two".into())
+        );
+        atomic_write(&coordinator, &TerminalFixture::state_bytes("run-two")).unwrap();
+        EvidenceStore::open(&fixture.common)
+            .unwrap()
+            .publish(&event(
+                "run-one",
+                "op-late",
+                "late-event",
+                "gate",
+                "gate-result",
+                json!({"late":true}),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn report_terminal_contention_refuses_without_deadlock() {
+        let fixture = TerminalFixture::committed_run();
+        let revision = fixture.scope.join(".coordinator-revision-lock");
+        fs::create_dir(&revision).unwrap();
+        let error = fixture.end_run("design-defect").unwrap_err().to_string();
+        assert!(
+            error.contains("coordinator revision lock unavailable"),
+            "{error}"
+        );
+        assert!(!fixture.is_retired());
+        fs::remove_dir(&revision).unwrap();
+
+        let held = lock(&fixture.common).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (root, prompt) = (fixture.root.clone(), fixture.prompt.clone());
+        let writer = std::thread::spawn(move || {
+            let recorded = record_pipeline_terminal(&root, &prompt, "run-one", "design-defect");
+            sender.send(recorded.is_ok()).unwrap();
+        });
+        assert!(receiver
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_err());
+        drop(held);
+        assert!(receiver
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap());
+        writer.join().unwrap();
+    }
+
+    thread_local! {
+        static ARCHIVE_WRITE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_archive_write_hook(path: &Path) {
+        if let Some(hook) = ARCHIVE_WRITE_HOOK.with(|hook| hook.borrow_mut().take()) {
+            hook(path);
+        }
+    }
+
+    struct ZipFixture {
+        _repo: tempfile::TempDir,
+        root: PathBuf,
+        common: PathBuf,
+        base: String,
+    }
+
+    impl ZipFixture {
+        const PLAN: &'static str = "# Zip\ncommitted plan body\n";
+
+        fn committed_zip_fixture() -> Self {
+            Self::with_init(&[])
+        }
+
+        fn with_init(options: &[&str]) -> Self {
+            let repo = tempfile::tempdir().unwrap();
+            let base_dir = repo.path().canonicalize().unwrap();
+            let root = base_dir.join("main");
+            fs::create_dir_all(&root).unwrap();
+            let mut init = vec!["init", "-q", "-b", "main"];
+            init.extend_from_slice(options);
+            zip_git(&root, &init);
+            zip_git(&root, &["config", "core.autocrlf", "false"]);
+            fs::write(
+                root.join(".gitignore"),
+                ".dev/pipeline/\n.dev/reports/\n.dev/out/\n",
+            )
+            .unwrap();
+            fs::create_dir_all(root.join(".dev/plans")).unwrap();
+            fs::write(root.join(".dev/plans/zip.prompt.md"), Self::PLAN).unwrap();
+            zip_git(&root, &["add", "-A"]);
+            zip_git(&root, &["commit", "-q", "-m", "plan"]);
+            let base = zip_git(&root, &["rev-parse", "HEAD"]);
+            let common = super::super::usage::git_common_dir_in(&root)
+                .unwrap()
+                .canonicalize()
+                .unwrap();
+            Self {
+                _repo: repo,
+                root,
+                common,
+                base,
+            }
+        }
+
+        fn publish_zip_record(&self, record: &EvidenceRecord) {
+            EvidenceStore::open(&self.common)
+                .unwrap()
+                .publish(record)
+                .unwrap();
+        }
+
+        /// Associates a run at `root` and records its plan and prompt version.
+        fn start_zip_run(&self, root: &Path, run: &str, extra: Value) {
+            let receipt = root.join(".dev/pipeline/zip/preflight.receipt.md");
+            fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+            fs::write(&receipt, format!("run_id: {run}\n")).unwrap();
+            associate_run(&self.common, &receipt, run, "op-0000000000000001").unwrap();
+            let prompt = fs::read(root.join(".dev/plans/zip.prompt.md")).unwrap();
+            let mut content = json!({"run_id":run,"git_base":self.base,
+                "prompt_path":".dev/plans/zip.prompt.md","prompt_sha256":digest_bytes(&prompt)});
+            if let (Some(content), Some(extra)) = (content.as_object_mut(), extra.as_object()) {
+                content.extend(extra.clone());
+            }
+            self.publish_zip_record(&event(
+                run,
+                "op-0000000000000001",
+                "run",
+                "pipeline",
+                "run",
+                content,
+            ));
+        }
+
+        fn record_zip_attempt(&self, run: &str, event_id: &str, attempt: &str, content: Value) {
+            let mut record = event(
+                run,
+                "op-0000000000000002",
+                event_id,
+                "test",
+                "gate-result",
+                content,
+            );
+            record.task_id = Some(format!("T-{:02}", 1));
+            record.attempt_id = Some(attempt.into());
+            self.publish_zip_record(&record);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+
+        fn record_zip_usage(&self, run: &str, snapshot: &str, attempt: &str, cutoff: u64) {
+            let mut observation = dispatch::usage::UsageObservation::new();
+            observation.identity.attempt_id = Some(attempt.into());
+            pipeline::usage::UsageStore::open(&self.common)
+                .unwrap()
+                .publish(&pipeline::usage::SnapshotEvidence {
+                    schema_version: 1,
+                    snapshot_id: snapshot.into(),
+                    run_id: run.into(),
+                    cutoff_unix_ms: cutoff,
+                    observations: vec![pipeline::usage::ObservationRecord {
+                        observation_id: snapshot.into(),
+                        observation,
+                    }],
+                    intervals: vec![],
+                })
+                .unwrap();
+        }
+
+        fn end_zip_run(&self, root: &Path, run: &str) -> Value {
+            record_pipeline_terminal(
+                root,
+                &root.join(".dev/plans/zip.prompt.md"),
+                run,
+                "design-defect",
+            )
+            .unwrap()
+        }
+
+        fn assemble_zip(&self, root: &Path, run: &str) -> Result<RunArchive, CaptureError> {
+            assemble_run_archive(root, &ArchiveIdentity::Run(run.into()))
+        }
+
+        fn evidences(&self) -> Vec<String> {
+            let Ok(listing) = fs::read_dir(self.root.join(".dev/reports/evidences")) else {
+                return Vec::new();
+            };
+            let mut names: Vec<_> = listing
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    fn zip_git(root: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn zip_entries(archive: &RunArchive) -> BTreeMap<String, String> {
+        use std::io::Read;
+        let mut reader = zip::ZipArchive::new(fs::File::open(&archive.path).unwrap()).unwrap();
+        (0..reader.len())
+            .map(|index| {
+                let mut file = reader.by_index(index).unwrap();
+                let name = file.name().unwrap().into_owned();
+                let mut text = String::new();
+                file.read_to_string(&mut text).unwrap();
+                (name, text)
+            })
+            .collect()
+    }
+
+    fn zip_manifest(entries: &BTreeMap<String, String>) -> Value {
+        serde_json::from_str(&entries["manifest.json"]).unwrap()
+    }
+
+    #[test]
+    fn report_zip_keeps_both_attempts_in_order_with_missing_usage() {
+        let fixture = ZipFixture::committed_zip_fixture();
+        fixture.start_zip_run(&fixture.root, "run-zip", json!({}));
+        fixture.record_zip_attempt(
+            "run-zip",
+            "test-first",
+            "test-1",
+            json!({"outcome":"fail","exit_status":1,"output":"first test output"}),
+        );
+        fixture.record_zip_attempt(
+            "run-zip",
+            "test-second",
+            "test-2",
+            json!({"outcome":"pass","exit_status":0,"output":"second test output"}),
+        );
+        fixture.record_zip_usage("run-zip", "usage-second", "test-2", 1);
+        fixture.end_zip_run(&fixture.root, "run-zip");
+
+        let archive = fixture.assemble_zip(&fixture.root, "run-zip").unwrap();
+        let entries = zip_entries(&archive);
+        let summary = &entries["summary.md"];
+        let first = summary.find("records/run-zip/test-first.json").unwrap();
+        let second = summary.find("records/run-zip/test-second.json").unwrap();
+        assert!(first < second, "{summary}");
+        assert!(summary.contains("| test-1 | not provided |"), "{summary}");
+        assert!(
+            summary.contains("| test-2 | 1 observation(s) |"),
+            "{summary}"
+        );
+        assert!(entries["records/run-zip/test-first.json"].contains("first test output"));
+        assert!(entries["records/run-zip/test-second.json"].contains("second test output"));
+        assert!(entries.contains_key("usage/evidence/usage-second.json"));
+        assert!(entries.contains_key("records/run-zip/pipeline-terminal.json"));
+        for link in summary.split("](").skip(1) {
+            let target = link.split(')').next().unwrap();
+            assert!(entries.contains_key(target), "{target}");
+        }
+        let verified =
+            verify_run_archive(&fixture.root, &ArchiveIdentity::Run("run-zip".into())).unwrap();
+        assert_eq!(verified.sha256, archive.sha256);
+    }
+
+    #[test]
+    fn report_zip_stores_only_content_that_git_does_not_keep() {
+        let fixture = ZipFixture::committed_zip_fixture();
+        let root = &fixture.root;
+        let scope = root.join(".dev/pipeline/zip");
+        let output = root.join(".dev/out/shared.log");
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        fs::write(&output, "unique shared output\n").unwrap();
+        fs::write(root.join(".dev/out/unrelated.log"), "unrelated output\n").unwrap();
+        let task_log = format!("T-{:02}/executor.log", 1);
+        for (path, body) in [
+            ("nested/.git/config", "nested checkout"),
+            ("nested/file.txt", "nested checkout file"),
+            ("cache/blob.txt", "cached bytes"),
+            ("target/build.txt", "build bytes"),
+            ("test-evidence/v1/index.json", "evidence index"),
+            (task_log.as_str(), "executor log"),
+            (".operation-custody", "lock node"),
+        ] {
+            let path = scope.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let recorded = "# Zip\nembedded snapshot that no commit holds\n";
+        fixture.start_zip_run(
+            root,
+            "run-zip",
+            json!({"source_path":".dev/plans/zip.prompt.md",
+                "source_sha256":digest_bytes(recorded.as_bytes()),"source_snapshot":recorded}),
+        );
+        for id in ["first-output", "second-output"] {
+            fixture.record_zip_attempt("run-zip", id, id, json!({"stdout_path":output}));
+        }
+        zip_git(root, &["checkout", "-q", "-b", "topic"]);
+        fs::write(root.join("code.txt"), "merged code\n").unwrap();
+        zip_git(root, &["add", "code.txt"]);
+        zip_git(root, &["commit", "-q", "-m", "code"]);
+        zip_git(root, &["checkout", "-q", "main"]);
+        zip_git(root, &["merge", "-q", "topic"]);
+        fixture.end_zip_run(root, "run-zip");
+
+        let entries = zip_entries(&fixture.assemble_zip(root, "run-zip").unwrap());
+        let manifest = zip_manifest(&entries);
+        assert!(manifest["code"]["final_reachable_from"].is_string());
+        assert!(!entries.contains_key("git/changes.diff"));
+        let all = entries.values().cloned().collect::<Vec<_>>().join("\n");
+        for absent in [
+            "committed plan body",
+            "merged code",
+            "nested checkout",
+            "cached bytes",
+            "build bytes",
+            "evidence index",
+            "lock node",
+            "unrelated output",
+        ] {
+            assert!(!all.contains(absent), "{absent}");
+        }
+        let holding = |text: &str| {
+            entries
+                .iter()
+                .filter(|(name, body)| *name != "manifest.json" && body.contains(text))
+                .count()
+        };
+        assert!(!entries["manifest.json"].contains("recipe"));
+        assert_eq!(holding("unique shared output"), 1);
+        assert_eq!(holding("executor log"), 1);
+        assert_eq!(holding("embedded snapshot that no commit holds"), 1);
+        let versions = manifest["versions"].as_array().unwrap();
+        let committed = digest_bytes(ZipFixture::PLAN.as_bytes());
+        let reference = versions
+            .iter()
+            .find(|version| version["sha256"] == committed.as_str())
+            .unwrap();
+        assert!(reference["commit"].is_string() && reference["blob"].is_string());
+        assert!(reference.get("stored").is_none());
+    }
+
+    #[test]
+    fn report_zip_keeps_bodies_and_diff_of_an_unreachable_run() {
+        let fixture = ZipFixture::committed_zip_fixture();
+        let root = &fixture.root;
+        zip_git(root, &["checkout", "-q", "-b", "topic"]);
+        fs::write(
+            root.join(".dev/plans/zip.prompt.md"),
+            "# Zip\nbranch only prompt\n",
+        )
+        .unwrap();
+        fs::write(root.join("code.txt"), "branch only code\n").unwrap();
+        zip_git(root, &["add", "-A"]);
+        zip_git(root, &["commit", "-q", "-m", "branch"]);
+        fixture.start_zip_run(root, "run-zip", json!({}));
+        zip_git(root, &["checkout", "-q", "--detach"]);
+        zip_git(root, &["branch", "-q", "-D", "topic"]);
+        fixture.end_zip_run(root, "run-zip");
+
+        let entries = zip_entries(&fixture.assemble_zip(root, "run-zip").unwrap());
+        let manifest = zip_manifest(&entries);
+        assert!(manifest["code"]["final_reachable_from"].is_null());
+        assert!(entries["git/changes.diff"].contains("+branch only code"));
+        let stored = manifest["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|version| version["stored"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(stored.len(), 1, "{manifest}");
+        assert!(entries[stored[0]].contains("branch only prompt"));
+    }
+
+    #[test]
+    fn report_zip_keeps_the_code_of_a_run_whose_branch_still_exists() {
+        let fixture = ZipFixture::committed_zip_fixture();
+        let root = &fixture.root;
+        zip_git(root, &["checkout", "-q", "-b", "topic"]);
+        fs::write(
+            root.join(".dev/plans/zip.prompt.md"),
+            "# Zip\nbranch only prompt\n",
+        )
+        .unwrap();
+        fs::write(root.join("code.txt"), "branch only code\n").unwrap();
+        zip_git(root, &["add", "-A"]);
+        zip_git(root, &["commit", "-q", "-m", "branch"]);
+        fixture.start_zip_run(root, "run-zip", json!({}));
+        fixture.end_zip_run(root, "run-zip");
+
+        // The run's own branch is still there, yet it can disappear after the archive.
+        let entries = zip_entries(&fixture.assemble_zip(root, "run-zip").unwrap());
+        let manifest = zip_manifest(&entries);
+        assert!(
+            manifest["code"]["final_reachable_from"].is_null(),
+            "{manifest}"
+        );
+        assert!(entries["git/changes.diff"].contains("+branch only code"));
+        let stored = manifest["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|version| version["stored"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(stored.len(), 1, "{manifest}");
+        assert!(entries[stored[0]].contains("branch only prompt"));
+
+        // A tag keeps the commit, so the archive then holds a reference only.
+        let tagged = ZipFixture::committed_zip_fixture();
+        zip_git(&tagged.root, &["checkout", "-q", "-b", "topic"]);
+        fs::write(tagged.root.join("code.txt"), "tagged code\n").unwrap();
+        zip_git(&tagged.root, &["add", "-A"]);
+        zip_git(&tagged.root, &["commit", "-q", "-m", "tagged"]);
+        zip_git(&tagged.root, &["tag", "kept"]);
+        tagged.start_zip_run(&tagged.root, "run-zip", json!({}));
+        tagged.end_zip_run(&tagged.root, "run-zip");
+        let entries = zip_entries(&tagged.assemble_zip(&tagged.root, "run-zip").unwrap());
+        let manifest = zip_manifest(&entries);
+        assert_eq!(manifest["code"]["final_reachable_from"], "refs/tags/kept");
+        assert!(!entries.contains_key("git/changes.diff"));
+    }
+
+    #[test]
+    fn report_zip_lands_in_the_verified_primary_checkout() {
+        let named = |archive: &RunArchive, end: &Value| {
+            let time = super::super::test_engine::utc_rfc3339(
+                UNIX_EPOCH + std::time::Duration::from_millis(end["end_unix_ms"].as_u64().unwrap()),
+            )
+            .replace(['-', ':', '.'], "");
+            assert_eq!(time.len(), "20261118T084530123Z".len());
+            assert_eq!(
+                archive.path.file_name().unwrap().to_string_lossy(),
+                format!("{time}__zip__run-zip.zip")
+            );
+        };
+        let normal = ZipFixture::committed_zip_fixture();
+        normal.start_zip_run(&normal.root, "run-zip", json!({}));
+        let end = normal.end_zip_run(&normal.root, "run-zip");
+        let archive = normal.assemble_zip(&normal.root, "run-zip").unwrap();
+        assert_eq!(
+            archive.path.parent().unwrap(),
+            normal.root.join(".dev/reports/evidences")
+        );
+        named(&archive, &end);
+
+        let linked = ZipFixture::committed_zip_fixture();
+        let worktree = linked.root.parent().unwrap().join("linked");
+        zip_git(
+            &linked.root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                comparable_path(&worktree).to_str().unwrap(),
+            ],
+        );
+        let worktree = worktree.canonicalize().unwrap();
+        linked.start_zip_run(&worktree, "run-zip", json!({}));
+        let end = linked.end_zip_run(&worktree, "run-zip");
+        let archive = linked.assemble_zip(&worktree, "run-zip").unwrap();
+        assert_eq!(
+            archive.path.parent().unwrap(),
+            linked.root.join(".dev/reports/evidences")
+        );
+        named(&archive, &end);
+        assert!(!worktree.join(".dev/reports").exists());
+
+        let data = tempfile::tempdir().unwrap();
+        let separate = data.path().join("data.git");
+        let option = format!(
+            "--separate-git-dir={}",
+            comparable_path(&separate).display()
+        );
+        let moved = ZipFixture::with_init(&[&option]);
+        moved.start_zip_run(&moved.root, "run-zip", json!({}));
+        moved.end_zip_run(&moved.root, "run-zip");
+        let archive = moved.assemble_zip(&moved.root, "run-zip").unwrap();
+        assert_eq!(
+            archive.path.parent().unwrap(),
+            moved.root.join(".dev/reports/evidences")
+        );
+
+        let worktree = moved.root.parent().unwrap().join("linked");
+        zip_git(
+            &moved.root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                comparable_path(&worktree).to_str().unwrap(),
+            ],
+        );
+        let worktree = worktree.canonicalize().unwrap();
+        moved.start_zip_run(&worktree, "run-linked", json!({}));
+        moved.end_zip_run(&worktree, "run-linked");
+        let receipt = worktree.join(".dev/pipeline/zip/preflight.receipt.md");
+        let before = fs::read(&receipt).unwrap();
+        let error = moved
+            .assemble_zip(&worktree, "run-linked")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("primary checkout path is unverified"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&receipt).unwrap(), before);
+        assert!(!worktree.join(".dev/reports").exists());
+    }
+
+    #[test]
+    fn report_zip_refuses_missing_and_non_text_sources() {
+        for (setup, why) in [
+            ("missing", "uncovered registered source"),
+            ("binary", "non-text archive source"),
+        ] {
+            let fixture = ZipFixture::committed_zip_fixture();
+            fixture.start_zip_run(&fixture.root, "run-zip", json!({}));
+            let output = fixture.root.join(".dev/pipeline/zip/output.log");
+            if setup == "missing" {
+                fixture.record_zip_attempt(
+                    "run-zip",
+                    "output",
+                    "test-1",
+                    json!({"stdout_path":output}),
+                );
+            } else {
+                fs::write(&output, [0xff, 0xfe, 0x00]).unwrap();
+            }
+            fixture.end_zip_run(&fixture.root, "run-zip");
+            let error = fixture
+                .assemble_zip(&fixture.root, "run-zip")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(why), "{setup}: {error}");
+            assert!(fixture.evidences().is_empty());
+            assert_eq!(output.exists(), setup == "binary");
+        }
+    }
+
+    #[test]
+    fn report_zip_failures_keep_sources_and_retry_identically() {
+        let fixture = ZipFixture::committed_zip_fixture();
+        fixture.start_zip_run(&fixture.root, "run-zip", json!({}));
+        let output = fixture.root.join(".dev/pipeline/zip/output.log");
+        fs::write(&output, "kept output\n").unwrap();
+        fixture.end_zip_run(&fixture.root, "run-zip");
+        let reports = fixture.root.join(".dev/reports");
+
+        fs::write(&reports, "not a directory").unwrap();
+        assert!(fixture.assemble_zip(&fixture.root, "run-zip").is_err());
+        fs::remove_file(&reports).unwrap();
+
+        ARCHIVE_WRITE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|path: &Path| {
+                fs::write(path, "corrupted").unwrap();
+            }));
+        });
+        let error = fixture
+            .assemble_zip(&fixture.root, "run-zip")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("read-back differs"), "{error}");
+        assert!(fixture.evidences().is_empty());
+
+        fs::write(&output, "changed output\n").unwrap();
+        let error = fixture
+            .assemble_zip(&fixture.root, "run-zip")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("changed after selection"), "{error}");
+        fs::remove_file(&output).unwrap();
+        let error = fixture
+            .assemble_zip(&fixture.root, "run-zip")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing required source"), "{error}");
+        assert!(fixture.evidences().is_empty());
+        fs::write(&output, "kept output\n").unwrap();
+
+        let first = fixture.assemble_zip(&fixture.root, "run-zip").unwrap();
+        let name = fixture.evidences();
+        assert_eq!(name.len(), 1);
+        let bytes = fs::read(&first.path).unwrap();
+        let again = fixture.assemble_zip(&fixture.root, "run-zip").unwrap();
+        assert_eq!((&again.path, &again.sha256), (&first.path, &first.sha256));
+        fs::remove_file(&first.path).unwrap();
+        let rebuilt = fixture.assemble_zip(&fixture.root, "run-zip").unwrap();
+        assert_eq!(rebuilt.path, first.path);
+        assert_eq!(fs::read(&rebuilt.path).unwrap(), bytes);
+
+        fs::write(&first.path, "another archive").unwrap();
+        let error = fixture
+            .assemble_zip(&fixture.root, "run-zip")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("a different archive already has the name"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&first.path).unwrap(), b"another archive");
+        assert_eq!(fixture.evidences(), name);
+        assert!(
+            verify_run_archive(&fixture.root, &ArchiveIdentity::Run("run-zip".into())).is_err()
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"kept output\n");
+    }
+
+    #[test]
+    fn report_zip_metrics_match_direct_calls_and_survive_late_usage() {
+        use pipeline::report::metrics;
+        let fixture = ZipFixture::committed_zip_fixture();
+        fixture.start_zip_run(&fixture.root, "run-zip", json!({}));
+        fixture.record_zip_attempt("run-zip", "test-first", "test-1", json!({"outcome":"fail"}));
+        fixture.record_zip_usage("run-zip", "usage-first", "test-1", 1);
+        let end = fixture.end_zip_run(&fixture.root, "run-zip");
+        let cutoff = end["cutoff_unix_ms"].as_u64().unwrap();
+        let archive = fixture.assemble_zip(&fixture.root, "run-zip").unwrap();
+        let entries = zip_entries(&archive);
+
+        let frozen =
+            pipeline::report::freeze_inputs_at(&fixture.common, "run-zip", cutoff).unwrap();
+        let input = MetricInput::from_frozen(&frozen).unwrap();
+        let roster = pipeline::report::evidence::embedded_roster();
+        let direct = [
+            (
+                "state-consistency",
+                format!("{:#?}\n", metrics::state_consistency(&input, "actual")),
+            ),
+            (
+                "receipt-rejection",
+                format!("{:#?}\n", metrics::receipt_rejection(&input, "actual")),
+            ),
+            (
+                "security",
+                format!("{:#?}\n", metrics::security(&input, "actual").unwrap()),
+            ),
+            (
+                "correctness",
+                format!("{:#?}\n", metrics::correctness(&input, "actual").unwrap()),
+            ),
+            (
+                "cost-efficiency",
+                format!(
+                    "{:#?}\n",
+                    metrics::cost_efficiency(&input, "actual").unwrap()
+                ),
+            ),
+            (
+                "failure-recovery",
+                format!(
+                    "{:#?}\n",
+                    metrics::failure_recovery(&input, "actual").unwrap()
+                ),
+            ),
+            (
+                "correction-effectiveness",
+                format!(
+                    "{:#?}\n",
+                    metrics::correction_effectiveness(&input, "actual", CorrectionScope::Run)
+                        .unwrap()
+                ),
+            ),
+            (
+                "design-effectiveness",
+                format!(
+                    "{:#?}\n",
+                    pipeline::report::design::design_effectiveness(&input, "actual", roster)
+                        .unwrap()
+                ),
+            ),
+        ];
+        for (name, expected) in direct {
+            assert_eq!(entries[&format!("metrics/{name}.txt")], expected, "{name}");
+        }
+
+        fixture.record_zip_usage("run-zip", "usage-late", "test-1", cutoff + 10);
+        fs::remove_file(&archive.path).unwrap();
+        let retried = fixture.assemble_zip(&fixture.root, "run-zip").unwrap();
+        assert_eq!(retried.sha256, archive.sha256);
+    }
+
+    #[test]
+    fn report_zip_marks_an_entry_archive_without_inventing_a_run() {
+        let fixture = ZipFixture::committed_zip_fixture();
+        let prompt = fixture.root.join(".dev/plans/zip.prompt.md");
+        let refused = PipelineObservation::start(&fixture.root, &prompt, json!({}))
+            .unwrap()
+            .finish_entry(
+                gal_engine::ExitCode::Error,
+                json!({}),
+                EntryNote {
+                    kind: "preflight",
+                    prompt_sha256: digest_bytes(ZipFixture::PLAN.as_bytes()),
+                    root: None,
+                    evidence: json!({"reason":"observed refusal"}),
+                },
+            )
+            .unwrap();
+        let scope = entry_id(&refused).unwrap();
+        let ended = now();
+        let mut terminal = event(
+            &scope,
+            &refused,
+            TERMINAL_EVENT,
+            "pipeline",
+            TERMINAL_EVENT,
+            json!({"plan_scope":"zip","source_worktree":fixture.root,"outcome":"refused",
+                "end_unix_ms":ended,"cutoff_unix_ms":ended}),
+        );
+        terminal.recorded_at_unix_ms = ended;
+        fixture.publish_zip_record(&terminal);
+
+        let identity = ArchiveIdentity::Entry(refused.clone());
+        let archive = assemble_run_archive(&fixture.root, &identity).unwrap();
+        assert!(archive
+            .path
+            .to_string_lossy()
+            .ends_with(&format!("__zip__{refused}.zip")));
+        let entries = zip_entries(&archive);
+        let manifest = zip_manifest(&entries);
+        assert_eq!(manifest["identity"]["kind"], "entry");
+        assert!(manifest["metrics"]["not_applicable"].is_string());
+        assert!(manifest["code"]["not_applicable"].is_string());
+        assert!(!entries.keys().any(|name| name.starts_with("metrics/")));
+        assert!(entries
+            .values()
+            .any(|body| body.contains("observed refusal")));
+        assert!(!fixture.common.join("gal/usage/v1").exists());
+        verify_run_archive(&fixture.root, &identity).unwrap();
+    }
+
+    /// Writes files below the `zip` run scope and returns the scope directory.
+    fn write_cleanup_files(fixture: &ZipFixture, files: &[(&str, &str)]) -> PathBuf {
+        let scope = fixture.root.join(".dev/pipeline/zip");
+        for (name, body) in files {
+            let path = scope.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        scope
+    }
+
+    /// Every saved record, usage file and archive record of the repository.
+    fn saved_cleanup_state(common: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut pending = vec![common.join("gal")];
+        let mut state = BTreeMap::new();
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if !path.to_string_lossy().ends_with("lock") {
+                    state.insert(path.clone(), fs::read(path).unwrap());
+                }
+            }
+        }
+        state
+    }
+
+    fn cleanup_names(paths: &[PathBuf]) -> Vec<String> {
+        let mut names: Vec<_> = paths
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Makes the removal of one file fail until the returned release runs.
+    fn pin_cleanup_file(path: &Path) -> Box<dyn FnOnce()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Shares read and write access but not delete access.
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x1 | 0x2)
+                .open(path)
+                .unwrap();
+            Box::new(move || drop(held))
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = path.parent().unwrap().to_path_buf();
+            let mode = |bits| fs::Permissions::from_mode(bits);
+            fs::set_permissions(&parent, mode(0o555)).unwrap();
+            Box::new(move || fs::set_permissions(&parent, mode(0o755)).unwrap())
+        }
+    }
+
+    #[test]
+    fn report_cleanup_removes_unchanged_members_and_finishes_on_retry() {
+        let fixture = ZipFixture::committed_zip_fixture();
+        let root = &fixture.root;
+        fixture.start_zip_run(root, "run-zip", json!({}));
+        let scope = write_cleanup_files(
+            &fixture,
+            &[
+                ("task-a/executor.log", "executor log"),
+                ("pinned/output.log", "pinned output"),
+                ("changed.log", "archived text"),
+            ],
+        );
+        fs::create_dir(scope.join(".operation-custody")).unwrap();
+        fs::create_dir(scope.join(".coordinator-revision-lock")).unwrap();
+        let external = root.join(".dev/out/shared.log");
+        fs::create_dir_all(external.parent().unwrap()).unwrap();
+        fs::write(&external, "external output").unwrap();
+        fixture.record_zip_attempt(
+            "run-zip",
+            "external-output",
+            "test-1",
+            json!({"stdout_path":external}),
+        );
+        fs::remove_dir(scope.join(".coordinator-revision-lock")).unwrap();
+        fixture.end_zip_run(root, "run-zip");
+        fs::create_dir(scope.join(".coordinator-revision-lock")).unwrap();
+        let archive = fixture.assemble_zip(root, "run-zip").unwrap();
+        let zip = fs::read(&archive.path).unwrap();
+        let saved = saved_cleanup_state(&fixture.common);
+        let identity = ArchiveIdentity::Run("run-zip".into());
+
+        fs::write(scope.join("changed.log"), "changed text").unwrap();
+        let release = pin_cleanup_file(&scope.join("pinned/output.log"));
+        let first = clean_archived_run(root, &identity).unwrap();
+        assert_eq!(
+            cleanup_names(&first.removed),
+            ["executor.log", "preflight.receipt.md"]
+        );
+        let report = first.incomplete.join("\n");
+        assert_eq!(first.incomplete.len(), 2, "{report}");
+        assert!(
+            report.contains("changed.log: the content changed"),
+            "{report}"
+        );
+        assert!(report.contains("pinned/output.log: "), "{report}");
+        assert!(scope.join("pinned/output.log").exists());
+        assert!(!scope.join("task-a").exists());
+        release();
+
+        fs::write(scope.join("changed.log"), "archived text").unwrap();
+        let second = clean_archived_run(root, &identity).unwrap();
+        assert_eq!(
+            cleanup_names(&second.removed),
+            ["changed.log", "output.log"]
+        );
+        assert!(second.incomplete.is_empty(), "{:?}", second.incomplete);
+        let third = clean_archived_run(root, &identity).unwrap();
+        assert!(third.removed.is_empty() && third.incomplete.is_empty());
+
+        assert!(!scope.join("pinned").exists());
+        assert!(scope.join(".operation-custody").is_dir());
+        assert!(scope.join(".coordinator-revision-lock").is_dir());
+        assert_eq!(fs::read(&external).unwrap(), b"external output");
+        assert_eq!(
+            fs::read_to_string(root.join(".dev/plans/zip.prompt.md")).unwrap(),
+            ZipFixture::PLAN
+        );
+        assert_eq!(fs::read(&archive.path).unwrap(), zip);
+        assert_eq!(saved_cleanup_state(&fixture.common), saved);
+        verify_run_archive(root, &identity).unwrap();
+    }
+
+    #[test]
+    fn report_cleanup_keeps_what_a_newer_run_of_the_scope_owns() {
+        use gal_foundation::platform::create_dir_link;
+        let fixture = ZipFixture::committed_zip_fixture();
+        let root = &fixture.root;
+        fixture.start_zip_run(root, "run-zip", json!({}));
+        let scope = write_cleanup_files(
+            &fixture,
+            &[("old.log", "old output"), ("same.log", "same bytes")],
+        );
+        let external = tempfile::tempdir().unwrap();
+        fs::write(external.path().join("sentinel.txt"), "sentinel").unwrap();
+        fs::create_dir_all(scope.join("task-a/red-proof")).unwrap();
+        let link = scope.join("task-a/red-proof/external");
+        create_dir_link(external.path(), &link).unwrap();
+        fixture.end_zip_run(root, "run-zip");
+        let archive = fixture.assemble_zip(root, "run-zip").unwrap();
+        let zip = fs::read(&archive.path).unwrap();
+
+        // The next generation starts later than the margin and reuses two paths.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        fixture.start_zip_run(root, "run-next", json!({}));
+        write_cleanup_files(
+            &fixture,
+            &[("same.log", "same bytes"), ("new.log", "new output")],
+        );
+        let saved = saved_cleanup_state(&fixture.common);
+
+        let identity = ArchiveIdentity::Run("run-zip".into());
+        let cleanup = clean_archived_run(root, &identity).unwrap();
+        assert_eq!(cleanup_names(&cleanup.removed), ["old.log"]);
+        let report = cleanup.incomplete.join("\n");
+        assert_eq!(cleanup.incomplete.len(), 3, "{report}");
+        for kept in [
+            "same.log: a newer run may have reused",
+            "preflight.receipt.md: a newer run may have reused",
+            "external: link node of a shared scope",
+        ] {
+            assert!(report.contains(kept), "{kept}: {report}");
+        }
+        assert_eq!(fs::read(scope.join("new.log")).unwrap(), b"new output");
+        assert_eq!(
+            fs::read(scope.join("preflight.receipt.md")).unwrap(),
+            b"run_id: run-next\n"
+        );
+        assert!(link.join("sentinel.txt").exists());
+        assert_eq!(saved_cleanup_state(&fixture.common), saved);
+        assert_eq!(fs::read(&archive.path).unwrap(), zip);
+        let receipt = scope.join("preflight.receipt.md");
+        assert!(lookup_run_generation(&fixture.common, &receipt, "run-next")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn report_cleanup_removes_link_nodes_without_opening_their_targets() {
+        use gal_foundation::platform::create_dir_link;
+        let fixture = ZipFixture::committed_zip_fixture();
+        let root = &fixture.root;
+        fixture.start_zip_run(root, "run-zip", json!({}));
+        let scope = write_cleanup_files(&fixture, &[("swapped", "archived file")]);
+        let external = tempfile::tempdir().unwrap();
+        fs::write(external.path().join("sentinel.txt"), "sentinel").unwrap();
+        fs::create_dir_all(scope.join("task-a/red-proof")).unwrap();
+        create_dir_link(external.path(), &scope.join("task-a/red-proof/external")).unwrap();
+        fixture.end_zip_run(root, "run-zip");
+        fixture.assemble_zip(root, "run-zip").unwrap();
+        fs::remove_file(scope.join("swapped")).unwrap();
+        create_dir_link(external.path(), &scope.join("swapped")).unwrap();
+
+        let cleanup = clean_archived_run(root, &ArchiveIdentity::Run("run-zip".into())).unwrap();
+        assert_eq!(
+            cleanup_names(&cleanup.removed),
+            ["external", "preflight.receipt.md"]
+        );
+        let report = cleanup.incomplete.join("\n");
+        assert_eq!(cleanup.incomplete.len(), 1, "{report}");
+        assert!(report.contains("swapped"), "{report}");
+        assert!(fs::symlink_metadata(scope.join("swapped")).is_ok());
+        assert!(!scope.join("task-a").exists());
+        assert_eq!(
+            fs::read(external.path().join("sentinel.txt")).unwrap(),
+            b"sentinel"
+        );
+    }
+
+    #[test]
+    fn report_archive_reads_no_pointer_from_captured_process_output() {
+        let log = "test-runs/run-1/stages/00-00-metadata/stdout.log";
+        for (name, captured) in [(log, true), ("evidence.json", false)] {
+            let fixture = ZipFixture::committed_zip_fixture();
+            let root = &fixture.root;
+            fixture.start_zip_run(root, "run-zip", json!({}));
+            let gone = root.join("gal-selection-base-gone/Cargo.toml");
+            let body = json!({"packages":[{"manifest_path":gone}]}).to_string();
+            write_cleanup_files(&fixture, &[(name, &body)]);
+            fixture.end_zip_run(root, "run-zip");
+            let archive = fixture.assemble_zip(root, "run-zip");
+            if captured {
+                // The log is archived as a file and registers no pointer.
+                archive.unwrap();
+            } else {
+                // The same text in an evidence file is a registered pointer to a missing file.
+                let error = archive.unwrap_err().to_string();
+                assert!(error.contains("uncovered registered source"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn report_cleanup_refuses_writers_and_unverified_archives_without_removing() {
+        let fixture = ZipFixture::committed_zip_fixture();
+        let root = &fixture.root;
+        fixture.start_zip_run(root, "run-zip", json!({}));
+        let scope = write_cleanup_files(&fixture, &[("output.log", "kept output")]);
+        fixture.end_zip_run(root, "run-zip");
+        let identity = ArchiveIdentity::Run("run-zip".into());
+        let rejected = |identity: &ArchiveIdentity, reason: &str| {
+            let error = clean_archived_run(root, identity).unwrap_err().to_string();
+            assert!(error.contains(reason), "{reason}: {error}");
+            assert!(scope.join("output.log").exists());
+            assert!(scope.join("preflight.receipt.md").exists());
+        };
+        rejected(&identity, "no saved archive selection");
+        let archive = fixture.assemble_zip(root, "run-zip").unwrap();
+        let zip = fs::read(&archive.path).unwrap();
+
+        rejected(
+            &ArchiveIdentity::Run("run-other".into()),
+            "no terminal record",
+        );
+        fs::remove_file(&archive.path).unwrap();
+        rejected(&identity, "archive unavailable");
+        fs::write(&archive.path, "another archive").unwrap();
+        rejected(&identity, "ZIP read");
+        fs::write(&archive.path, &zip).unwrap();
+
+        let held = archive_operation_lock(&fixture.common).unwrap();
+        rejected(&identity, "active operation writer");
+        drop(held);
+
+        let operation = "op-00000000000000aa";
+        let writer = |kind: &str| {
+            fixture.publish_zip_record(&event(
+                "run-zip",
+                operation,
+                &format!("{operation}-{kind}"),
+                "finalize",
+                &format!("operation-{kind}"),
+                json!({}),
+            ));
+        };
+        writer("begin");
+        rejected(&identity, "active writer");
+        writer("end");
+        let cleanup = clean_archived_run(root, &identity).unwrap();
+        assert!(cleanup.incomplete.is_empty(), "{:?}", cleanup.incomplete);
+        assert!(!scope.join("output.log").exists());
+    }
+
+    #[test]
+    fn report_cleanup_of_an_entry_removes_only_its_registered_outputs() {
+        let fixture = ZipFixture::committed_zip_fixture();
+        let root = &fixture.root;
+        let scope = write_cleanup_files(
+            &fixture,
+            &[
+                ("refusal.log", "observed output"),
+                ("unowned.log", "unowned output"),
+            ],
+        );
+        let prompt = root.join(".dev/plans/zip.prompt.md");
+        let refused = PipelineObservation::start(root, &prompt, json!({}))
+            .unwrap()
+            .finish_entry(
+                gal_engine::ExitCode::Error,
+                json!({}),
+                EntryNote {
+                    kind: "preflight",
+                    prompt_sha256: digest_bytes(ZipFixture::PLAN.as_bytes()),
+                    root: None,
+                    evidence: json!({"stdout_path":scope.join("refusal.log")}),
+                },
+            )
+            .unwrap();
+        let ended = now();
+        let mut terminal = event(
+            &entry_id(&refused).unwrap(),
+            &refused,
+            TERMINAL_EVENT,
+            "pipeline",
+            TERMINAL_EVENT,
+            json!({"plan_scope":"zip","source_worktree":root,"outcome":"refused",
+                "end_unix_ms":ended,"cutoff_unix_ms":ended}),
+        );
+        terminal.recorded_at_unix_ms = ended;
+        fixture.publish_zip_record(&terminal);
+        let identity = ArchiveIdentity::Entry(refused);
+        assemble_run_archive(root, &identity).unwrap();
+
+        let cleanup = clean_archived_run(root, &identity).unwrap();
+        assert_eq!(cleanup_names(&cleanup.removed), ["refusal.log"]);
+        assert!(cleanup.incomplete.is_empty(), "{:?}", cleanup.incomplete);
+        assert!(scope.join("unowned.log").exists());
     }
 }

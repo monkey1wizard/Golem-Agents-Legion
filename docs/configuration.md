@@ -33,6 +33,7 @@ Deprecated keys (`devMode`, `galRoot`, and `secrets`) are ignored. If `gal docto
 | `hostSubagentModels` | optional | object | Host-and-tier model overrides for host-subagent dispatch. See [Host-Subagent Dispatch Mode](#host-subagent-dispatch-mode). |
 | `memoryHarvest` | optional | object | Provider memory harvesting configuration shaped as `{ enabled: boolean }`. Disabled by default. |
 | `quickfix` | optional | object | Limits and the Stop-hook switch for the quickfix lane. See [Quickfix Lane](#quickfix-lane-quickfix). |
+| `testRun` | optional | object | Unit capacity of each `gal test-run` run. See [Test-Run Capacity](#test-run-capacity-testrun). |
 
 Core configuration does not manage external notes backends. For external notes specifications, see `plugins/gal-core/conventions/optional-capabilities.md`. Repository research outputs default to `.dev/research/`, and temporary working files reside in `.dev/tmp`.
 
@@ -54,6 +55,31 @@ The `quickfix` key sits at the top level of `~/.gal/config/config.json`. It sets
 ```
 
 A malformed `quickfix` key is an error and has no fallback to the defaults. These cases are errors: a `quickfix` value that is not an object, a limit that is not a non-negative integer, a `hook` value that is not `true` or `false`, and any field name outside the four above.
+
+## Test-Run Capacity (`testRun`)
+
+The `testRun` key sits at the top level of `~/.gal/config/config.json`. It sets the capacity of one `gal test-run` run, described in [Workflows](workflows.md#test-engine). A missing file, a missing key, or a missing field means the default below.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `unitCapacity` | positive integer | `max(min(n, 3), n / 3)` | CPU slots of one run. |
+| `memoryMib` | positive integer | CPU slots × 512 | Memory budget of one run, in MiB. |
+
+In the default formula, `n` is the logical CPU count and the division is integer division. For 1, 2, 4, 8, and 24 logical CPUs, the default is 1, 2, 3, 3, and 8 slots. If the CPU count is unavailable, the default is 1 slot. The default memory budget is large enough that memory does not limit the slots. Each test engine unit takes one CPU slot and 512 MiB, and the next unit waits when either budget has no room. GAL does not read live memory usage.
+
+```json
+{
+  "testRun": { "unitCapacity": 8, "memoryMib": 16384 }
+}
+```
+
+The `install-gal` skill can initialize both values when the config has no `testRun`. It sets `unitCapacity` with the formula above and `memoryMib` to a quarter of the physical memory, and it writes only after you consent. You can edit both values later. Deleting a field returns it to the automatic default.
+
+A malformed config fails `gal test-run` and has no fallback to the defaults. Every error message names the config file path:
+
+- For invalid JSON, the message also holds the JSON parser error.
+- For a root that is not an object, the message also holds the word `root` and the received JSON type.
+- For a `testRun` value that is not an object, a field value that is not a positive integer, or any other field name, the message also holds the field name and the received value.
 
 ## Repository Hygiene Checks
 
@@ -318,7 +344,7 @@ Archiving closes source publication. GAL refuses publication to a closed run. Re
 
 Archive contents redact credentials, authorization headers, and known secret values. They retain the redaction rule version, scope, original lengths, and original hashes. Unknown environment variables and account data are not collected automatically. Archives stay local in the repository's Git common directory, with no automatic remote transfer or Git tracking.
 
-When the preflight receipt has no `run_id:` line and no worktree proof exists, finalize skips archive commands and calls `gal pipeline-clean <plan-or-prompt>` with two arguments. After a worktree archive, main archives with that worktree proof also when main has no `run_id:` line. The two-argument form refuses a scope with a bound or unknown run association. It also refuses when the Git common directory holds a worktree archive or a closure of the same scope, or when that store cannot be read. If cleanup returns `refused`, finalize records the result in the report. The owner handles those scopes manually.
+When neither the preflight receipt nor `gal finalize-check <plan-or-prompt> --retired-run` gives a run, and no worktree proof exists, finalize skips archive commands and calls `gal pipeline-clean <plan-or-prompt>` with two arguments. After a worktree archive, main archives with that worktree proof also when main has no `run_id:` line. The two-argument form refuses a scope with a bound or unknown run association. It also refuses when the Git common directory holds a worktree archive or a closure of the same scope, or when that store cannot be read. If cleanup returns `refused`, finalize records the result in the report. The owner handles those scopes manually. `retired_run: none` and a missing `run_id:` line are the only no-run case. A refusal of `gal finalize-check <plan-or-prompt> --retired-run` stops finalize and is never treated as a missing run. If `gal` was rebuilt or upgraded after the pipeline ended and before finalize, that command refuses because the executable binding differs. Run finalize with the `gal` version that ended the pipeline.
 
 Usage accounting reads two optional per-run files when you run `gal usage collect`. Neither file belongs to `~/.gal/config/config.json`, and neither file carries token or cost counters. The contract is [`usage-accounting.md`](../plugins/gal-core/conventions/usage-accounting.md).
 

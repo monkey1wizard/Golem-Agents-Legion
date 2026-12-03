@@ -92,7 +92,7 @@ fn canonical_raw_text(path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn receipt_envelope(repo: &Path, executable: &Path, scope: &str) -> String {
+fn fixture_receipt_envelope(repo: &Path, executable: &Path, scope: &str) -> String {
     let worktree = canonical_text(repo);
     let executable = canonical_text(executable);
     let executable_sha256 = sha256(&fs::read(&executable).unwrap());
@@ -338,7 +338,7 @@ fn doctor_receipt_verifier_accepts_matching_standalone_and_coordinator_receipts(
     let receipt = repo.join("standalone.receipt.md");
     fs::write(
         &receipt,
-        receipt_envelope(&repo, &fixture.binary, "standalone"),
+        fixture_receipt_envelope(&repo, &fixture.binary, "standalone"),
     )
     .unwrap();
     let standalone = run_receipt(&fixture, &repo, &receipt, "standalone");
@@ -355,7 +355,7 @@ fn doctor_receipt_verifier_accepts_matching_standalone_and_coordinator_receipts(
     let receipt = repo.join("coordinator.receipt.md");
     fs::write(
         &receipt,
-        receipt_envelope(&repo, &fixture.binary, "coordinator:example"),
+        fixture_receipt_envelope(&repo, &fixture.binary, "coordinator:example"),
     )
     .unwrap();
     let output = run_receipt(&fixture, &repo, &receipt, "coordinator:example");
@@ -367,7 +367,7 @@ fn doctor_receipt_verifier_rejects_scope_and_envelope_mismatches() {
     let fixture = Fixture::new();
     let repo = fixture.directory("mismatched-receipt-repo");
     let receipt = repo.join("receipt.md");
-    let valid = receipt_envelope(&repo, &fixture.binary, "standalone");
+    let valid = fixture_receipt_envelope(&repo, &fixture.binary, "standalone");
 
     fs::write(&receipt, &valid).unwrap();
     let wrong_scope = run_receipt(&fixture, &repo, &receipt, "coordinator:example");
@@ -404,7 +404,8 @@ fn doctor_receipt_verifier_rejects_scope_and_envelope_mismatches() {
         coordinator_json(&repo, &fixture.binary, "example"),
     )
     .unwrap();
-    let coordinator_receipt = receipt_envelope(&repo, &fixture.binary, "coordinator:example");
+    let coordinator_receipt =
+        fixture_receipt_envelope(&repo, &fixture.binary, "coordinator:example");
     fs::write(&receipt, &coordinator_receipt).unwrap();
     let downgraded = run_receipt(&fixture, &repo, &receipt, "standalone");
     assert_eq!(downgraded.status.code(), Some(1), "{}", stderr(&downgraded));
@@ -428,7 +429,7 @@ fn doctor_receipt_verifier_rejects_safe_rebind_to_new_generation() {
     let receipt = repo.join("receipt.md");
     fs::write(
         &receipt,
-        receipt_envelope(&repo, &fixture.binary, "coordinator:example"),
+        fixture_receipt_envelope(&repo, &fixture.binary, "coordinator:example"),
     )
     .unwrap();
 

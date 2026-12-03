@@ -721,8 +721,11 @@ fn run_receipt_verifier(args: &[String]) -> ExitCode {
         expected_plan_scope(&scope),
     );
     let result: Result<(), String> = (|| {
-        let text = std::fs::read_to_string(&receipt)
-            .map_err(|e| format!("read receipt {}: {e}", receipt.display()))?;
+        let unreadable = |e: String| format!("read receipt {}: {e}", receipt.display());
+        let text = super::report_capture::read_scope_file(&receipt)
+            .map_err(unreadable)?
+            .ok_or_else(|| unreadable("file not found".into()))?;
+        let text = String::from_utf8(text).map_err(|e| unreadable(e.to_string()))?;
         observation.receipt(&text);
         let expected = super::finalize_check::receipt_envelope(Some(&scope), None)?;
         observation.verify(&text, &expected)?;
@@ -749,9 +752,23 @@ fn run_receipt_verifier(args: &[String]) -> ExitCode {
                 .join(".dev/pipeline")
                 .join(plan_scope)
                 .join("coordinator.json");
-            let canonical_path = expected_path
-                .canonicalize()
-                .map_err(|e| format!("coordinator unavailable: {e}"))?;
+            let handoff = if expected_path.exists() {
+                None
+            } else {
+                super::report_capture::archived_handoff_for(&expected_path)?
+            };
+            let canonical_path = match &handoff {
+                Some(handoff) => {
+                    let name = receipt.file_name().and_then(|name| name.to_str());
+                    handoff
+                        .check_receipt(name.unwrap_or_default(), &text)
+                        .map_err(|e| e.to_string())?;
+                    expected_path.clone()
+                }
+                None => expected_path
+                    .canonicalize()
+                    .map_err(|e| format!("coordinator unavailable: {e}"))?,
+            };
             let expected_path = expected_path.to_string_lossy().replace('\\', "/");
             let receipt_path = actual.coordinator_path.as_deref().unwrap_or_default();
             let receipt_path = receipt_path
@@ -766,11 +783,14 @@ fn run_receipt_verifier(args: &[String]) -> ExitCode {
             if canonical_path_text != expected_path || receipt_path != expected_path {
                 return Err("coordinator path is outside the current worktree scope".into());
             }
-            let state: pipeline::coordinator::CoordinatorState = serde_json::from_slice(
-                &std::fs::read(&canonical_path)
-                    .map_err(|e| format!("coordinator unavailable: {e}"))?,
-            )
-            .map_err(|e| format!("coordinator malformed: {e}"))?;
+            let state: pipeline::coordinator::CoordinatorState = match &handoff {
+                Some(handoff) => handoff.archived_coordinator().map_err(|e| e.to_string())?,
+                None => serde_json::from_slice(
+                    &std::fs::read(&canonical_path)
+                        .map_err(|e| format!("coordinator unavailable: {e}"))?,
+                )
+                .map_err(|e| format!("coordinator malformed: {e}"))?,
+            };
             let binding = state
                 .execution_binding
                 .as_ref()
@@ -784,6 +804,15 @@ fn run_receipt_verifier(args: &[String]) -> ExitCode {
                 || binding.digest().map_err(|e| e.to_string())? != expected.execution_binding_sha256
             {
                 return Err("coordinator execution binding mismatch".into());
+            }
+        }
+        // The orchestrator cannot read a removed receipt, so print its decision fields.
+        if !receipt.exists() {
+            for line in text.lines().filter(|line| {
+                line.starts_with("decision: ")
+                    || line.starts_with("voluntary_response_authorized: ")
+            }) {
+                println!("{line}");
             }
         }
         Ok(())

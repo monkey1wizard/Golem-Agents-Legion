@@ -1,6 +1,6 @@
 [package]
 name = "gal-cli"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2021"
 description = "GAL — Golem Agents Legion bootstrap CLI (binary: gal)"
 license = "MIT"
@@ -25,6 +25,7 @@ wait-timeout = "0.2"
 unicode-normalization = "0.1"
 dispatch = { path = "../dispatch" }
 pipeline = { path = "../pipeline" }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

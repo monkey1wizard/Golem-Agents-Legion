@@ -1708,6 +1708,13 @@ fn documentation_finalize_fixture(real_config: bool) -> (TempDir, PathBuf, Strin
         )
         .unwrap();
         fs::write(repo.path().join(".dev/mistake-register.md"), "# Fixture\n").unwrap();
+        // The claims table of the plan registers the line that the task changes.
+        fs::write(
+            repo.path().join(".dev/plans/documentation.claims.md"),
+            "| ID | Document | Claim | Code | Proof |\n|---|---|---|---|---|\n\
+             | C1 | README.md:1-1 | Updated guide | tools/writing/check.mjs | rationale: fixture |\n",
+        )
+        .unwrap();
         fs::write(
             repo.path().join(".dev/project.md"),
             format!(
@@ -1961,62 +1968,82 @@ fn finalize_selects_live_documentation_commands_and_reselects_unsafe_changes() {
     );
 }
 
+// One test per case, so each test stays well under the limit of one test unit, also when the
+// machine is busy.
 #[test]
-fn finalize_uses_full_commands_for_unproven_history_and_evidence() {
-    for change in [
-        "mixed",
-        "tainted-plan",
-        "missing-evidence",
-        "missing-base",
-        "index-only",
-    ] {
-        let (repo, prompt) = accept_documentation_finalize_evidence();
-        match change {
-            "mixed" => {
-                fs::write(repo.path().join("reader.rs"), "fn read_guide() {}\n").unwrap();
-                commit_all(repo.path(), "add a program reader");
-            }
-            "tainted-plan" => {
-                let text = fs::read_to_string(&prompt)
-                    .unwrap()
-                    .replace("Update the guide.", "Change program behavior.");
-                fs::write(&prompt, text).unwrap();
-                commit_all(repo.path(), "change the bound goal");
-            }
-            "missing-evidence" => {
-                fs::remove_file(
-                    repo.path()
-                        .join(".dev/pipeline/documentation")
-                        .join(tid(1))
-                        .join("documentation-accepted.json"),
-                )
-                .unwrap();
-            }
-            "missing-base" => git(repo.path(), &["branch", "-D", "main"]),
-            "index-only" => {
-                let project = repo.path().join(".dev/project.md");
-                fs::write(
-                    &project,
-                    format!(
-                        "{}\n## Verified Facts\nUnattributed index update\n",
-                        fs::read_to_string(&project).unwrap()
-                    ),
-                )
-                .unwrap();
-                commit_all(repo.path(), "update an unproven index");
-            }
-            _ => unreachable!(),
+fn finalize_uses_full_commands_for_mixed_history() {
+    check_full_commands_case("mixed");
+}
+
+#[test]
+fn finalize_uses_full_commands_for_a_tainted_plan() {
+    check_full_commands_case("tainted-plan");
+}
+
+#[test]
+fn finalize_uses_full_commands_for_missing_evidence() {
+    check_full_commands_case("missing-evidence");
+}
+
+#[test]
+fn finalize_uses_full_commands_for_a_missing_base() {
+    check_full_commands_case("missing-base");
+}
+
+#[test]
+fn finalize_uses_full_commands_for_an_index_only_update() {
+    check_full_commands_case("index-only");
+}
+
+fn check_full_commands_case(change: &str) {
+    let (repo, prompt) = accept_documentation_finalize_evidence();
+    match change {
+        "mixed" => {
+            // Split so the caller scan does not read the fixture source as a definition.
+            let reader = concat!("fn", " read_guide() {}\n");
+            fs::write(repo.path().join("reader.rs"), reader).unwrap();
+            commit_all(repo.path(), "add a program reader");
         }
-        let (_, receipt) = finalize_check(repo.path(), &prompt);
-        assert!(
-            receipt.contains("\"route\":\"program\""),
-            "{change}: {receipt}"
-        );
-        assert!(
-            receipt.contains("| authoritative-command | fail | git --invalid-program-check"),
-            "{change}: {receipt}"
-        );
+        "tainted-plan" => {
+            let text = fs::read_to_string(&prompt)
+                .unwrap()
+                .replace("Update the guide.", "Change program behavior.");
+            fs::write(&prompt, text).unwrap();
+            commit_all(repo.path(), "change the bound goal");
+        }
+        "missing-evidence" => {
+            fs::remove_file(
+                repo.path()
+                    .join(".dev/pipeline/documentation")
+                    .join(tid(1))
+                    .join("documentation-accepted.json"),
+            )
+            .unwrap();
+        }
+        "missing-base" => git(repo.path(), &["branch", "-D", "main"]),
+        "index-only" => {
+            let project = repo.path().join(".dev/project.md");
+            fs::write(
+                &project,
+                format!(
+                    "{}\n## Verified Facts\nUnattributed index update\n",
+                    fs::read_to_string(&project).unwrap()
+                ),
+            )
+            .unwrap();
+            commit_all(repo.path(), "update an unproven index");
+        }
+        _ => unreachable!(),
     }
+    let (_, receipt) = finalize_check(repo.path(), &prompt);
+    assert!(
+        receipt.contains("\"route\":\"program\""),
+        "{change}: {receipt}"
+    );
+    assert!(
+        receipt.contains("| authoritative-command | fail | git --invalid-program-check"),
+        "{change}: {receipt}"
+    );
 }
 
 #[test]
@@ -4319,4 +4346,1531 @@ fn finalize_review_budget_sized_submission_passes_shape_validator() {
         "diff of the change and output of the view",
     );
     assert!(row.contains("| pass |"), "{row}");
+}
+
+// Members of a branch and the ledger that they share.
+
+fn multi_plan_ledger_name(scopes: &[&str]) -> String {
+    use sha2::Digest;
+    let mut sorted = scopes.to_vec();
+    sorted.sort_unstable();
+    format!(
+        "{:x}.json",
+        sha2::Sha256::digest(sorted.join("\n").as_bytes())
+    )
+}
+
+fn multi_plan_shared_dir(repo: &LaunchRepo) -> PathBuf {
+    repo.launch_repo_root()
+        .join(".git/gal/finalize-rounds/shared")
+}
+
+fn multi_plan_prompt(repo: &LaunchRepo, slug: &str) -> PathBuf {
+    repo.launch_repo_root()
+        .join(".dev/plans")
+        .join(format!("{slug}.prompt.md"))
+}
+
+/// The first commit of the repository, which the landing branch tip reaches.
+fn multi_plan_root_commit(repo: &LaunchRepo) -> String {
+    let out = Command::new("git")
+        .current_dir(repo.launch_repo_root())
+        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A checked task line whose note names `commit`.
+fn multi_plan_note(commit: &str) -> String {
+    format!("- [x] {} — done. *({commit})*", tid(1))
+}
+
+/// Adds a checked task line to the prompt of `slug`, as a pipeline run does with its progress.
+fn multi_plan_touch(repo: &LaunchRepo, slug: &str) {
+    let path = multi_plan_prompt(repo, slug);
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str(&multi_plan_note(&multi_plan_root_commit(repo)));
+    text.push('\n');
+    fs::write(path, text).unwrap();
+}
+
+/// Writes a new prompt of `slug` without a commit. Its one task is checked and noted.
+fn multi_plan_add(repo: &LaunchRepo, slug: &str) {
+    let note = multi_plan_note(&multi_plan_root_commit(repo));
+    write_plan_and_prompt(&repo.launch_repo_root(), slug, &note);
+}
+
+/// Writes a prompt of `slug` with the given status lines and tasks, without a commit.
+fn multi_plan_write(repo: &LaunchRepo, slug: &str, status: &str, tasks: &str) {
+    write_plan_and_prompt_with_status(&repo.launch_repo_root(), slug, status, tasks);
+}
+
+/// The gate stopped before any unit with the multi-plan blocker, and the row names every needle.
+fn multi_plan_assert_invalid(repo: &LaunchRepo, receipt: &str, needles: &[&str]) {
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    let rows = failed_test_rows(receipt);
+    assert_eq!(rows.len(), 1, "{receipt}");
+    assert!(
+        rows[0].contains("| BLOCKER finalize-multi-plan-invalid: "),
+        "{receipt}"
+    );
+    for needle in needles {
+        assert!(rows[0].contains(needle), "{needle}: {receipt}");
+    }
+}
+
+/// Runs the gate of `prompt` after it cleared the launch log, and returns the receipt.
+fn multi_plan_gate(repo: &LaunchRepo, prompt: &Path) -> String {
+    repo.launch_repo_clear();
+    let receipt = repo.launch_repo_root().join("finalize.receipt.md");
+    let _ = fs::remove_file(&receipt);
+    let output = repo.launch_repo_gal(
+        &repo.launch_repo_root(),
+        &[
+            "finalize-check",
+            prompt.to_str().unwrap(),
+            "--receipt",
+            receipt.to_str().unwrap(),
+        ],
+    );
+    fs::read_to_string(&receipt).unwrap_or_else(|error| panic!("{error}: {output:?}"))
+}
+
+/// A feature branch where the prompt `a` of the fixture changed and the prompt `b` is new.
+fn multi_plan_two(a: &str, b: &str) -> LaunchRepo {
+    let repo = LaunchRepo::launch_repo_new(a, &[("core", None), ("other", None)], "");
+    multi_plan_touch(&repo, a);
+    multi_plan_add(&repo, b);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    repo
+}
+
+/// Closes the plan `a` on `main` as a lifecycle close does, and merges `main` into the feature
+/// branch.
+fn multi_plan_close_on_main(repo: &LaunchRepo, a: &str) {
+    let root = repo.launch_repo_root();
+    git(&root, &["checkout", "-q", "main"]);
+    fs::remove_file(multi_plan_prompt(repo, a)).unwrap();
+    fs::remove_file(root.join(".dev/plans").join(format!("{a}.md"))).unwrap();
+    commit_all(&root, "close");
+    git(&root, &["checkout", "-q", "feature"]);
+    git(&root, &["merge", "-q", "--no-edit", "main"]);
+}
+
+/// The single ledger of `slug` exists and no shared ledger does.
+fn multi_plan_assert_single(repo: &LaunchRepo, slug: &str) {
+    assert!(repo.round_cli_ledger_path(slug).exists(), "{slug}");
+    assert!(!multi_plan_shared_dir(repo).exists());
+}
+
+#[test]
+fn finalize_multi_plan_member_two_prompts_share_one_ledger() {
+    let (a, b) = ("mp-share-a", "mp-share-b");
+    let repo = multi_plan_two(a, b);
+    let first = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&first).is_empty(), "{first}");
+    assert!(!repo.launch_repo_launches().is_empty(), "{first}");
+    let shared = multi_plan_shared_dir(&repo).join(multi_plan_ledger_name(&[a, b]));
+    let ledger: serde_json::Value = serde_json::from_slice(
+        &fs::read(&shared).unwrap_or_else(|error| panic!("{}: {error}", shared.display())),
+    )
+    .unwrap();
+    assert_eq!(ledger["plans"], serde_json::json!([a, b]), "{ledger}");
+    assert_eq!(ledger["rounds"].as_array().unwrap().len(), 1, "{ledger}");
+    assert!(!repo.round_cli_ledger_path(a).exists());
+    assert!(!repo.round_cli_ledger_path(b).exists());
+    // The second plan takes the same ledger and replays the round without a launch.
+    let second = multi_plan_gate(&repo, &multi_plan_prompt(&repo, b));
+    assert!(repo.launch_repo_launches().is_empty(), "{second}");
+    let again: serde_json::Value = serde_json::from_slice(&fs::read(&shared).unwrap()).unwrap();
+    assert_eq!(again, ledger);
+}
+
+#[test]
+fn finalize_multi_plan_member_landed_and_closed_is_no_member() {
+    let (a, b) = ("mp-closed-a", "mp-closed-b");
+    let repo = LaunchRepo::launch_repo_new(a, &[("core", None), ("other", None)], "");
+    multi_plan_add(&repo, b);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    multi_plan_close_on_main(&repo, a);
+    let receipt = multi_plan_gate(&repo, &multi_plan_prompt(&repo, b));
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    multi_plan_assert_single(&repo, b);
+}
+
+#[test]
+fn finalize_multi_plan_member_landed_not_closed_is_no_member() {
+    let (a, b) = ("mp-landed-a", "mp-landed-b");
+    let repo = LaunchRepo::launch_repo_new(a, &[("core", None), ("other", None)], "");
+    multi_plan_touch(&repo, a);
+    multi_plan_add(&repo, b);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    // The plan a landed on main with the same prompt as the branch holds, but is not closed. The
+    // prompt differs from the merge base and equals the landing branch tip.
+    let root = repo.launch_repo_root();
+    git(&root, &["checkout", "-q", "main"]);
+    multi_plan_touch(&repo, a);
+    commit_all(&root, "land");
+    git(&root, &["checkout", "-q", "feature"]);
+    let receipt = multi_plan_gate(&repo, &multi_plan_prompt(&repo, b));
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    multi_plan_assert_single(&repo, b);
+}
+
+#[test]
+fn finalize_multi_plan_member_main_committed_prompts() {
+    let (a, b, c) = ("mp-main-a", "mp-main-b", "mp-main-c");
+    let repo = LaunchRepo::launch_repo_new(a, &[("core", None), ("other", None)], "");
+    let root = repo.launch_repo_root();
+    // The prompts of b and c are committed on main before the branch starts.
+    git(&root, &["checkout", "-q", "main"]);
+    multi_plan_add(&repo, b);
+    multi_plan_add(&repo, c);
+    commit_all(&root, "prompts");
+    git(&root, &["checkout", "-q", "feature"]);
+    git(&root, &["reset", "-q", "--hard", "main"]);
+    // The branch changes a and b, and not c.
+    multi_plan_touch(&repo, a);
+    multi_plan_touch(&repo, b);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    let shared = multi_plan_shared_dir(&repo);
+    assert!(shared.join(multi_plan_ledger_name(&[a, b])).exists());
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 1);
+}
+
+#[test]
+fn finalize_multi_plan_member_stale_prompt_before_merging_main() {
+    let (a, b) = ("mp-stale-a", "mp-stale-b");
+    let repo = LaunchRepo::launch_repo_new(a, &[("core", None), ("other", None)], "");
+    let root = repo.launch_repo_root();
+    multi_plan_add(&repo, b);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    // The plan a is closed on main, and the branch has not merged main yet.
+    git(&root, &["checkout", "-q", "main"]);
+    fs::remove_file(multi_plan_prompt(&repo, a)).unwrap();
+    fs::remove_file(root.join(".dev/plans").join(format!("{a}.md"))).unwrap();
+    commit_all(&root, "close");
+    git(&root, &["checkout", "-q", "feature"]);
+    assert!(multi_plan_prompt(&repo, a).exists());
+    let receipt = multi_plan_gate(&repo, &multi_plan_prompt(&repo, b));
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    multi_plan_assert_single(&repo, b);
+}
+
+#[test]
+fn finalize_multi_plan_member_on_the_landing_branch_is_only_the_target() {
+    let (a, b) = ("mp-landing-a", "mp-landing-b");
+    let repo = LaunchRepo::launch_repo_new(a, &[("core", None), ("other", None)], "");
+    let root = repo.launch_repo_root();
+    git(
+        &root,
+        &["update-ref", "refs/gal/last-good", &full_head(&root)],
+    );
+    git(&root, &["checkout", "-q", "main"]);
+    multi_plan_touch(&repo, a);
+    multi_plan_add(&repo, b);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    multi_plan_assert_single(&repo, a);
+}
+
+#[test]
+fn finalize_multi_plan_member_changed_set_stops() {
+    let (a, b, c) = ("mp-changed-a", "mp-changed-b", "mp-changed-c");
+    let repo = multi_plan_two(a, b);
+    let first = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&first).is_empty(), "{first}");
+    let old = multi_plan_shared_dir(&repo).join(multi_plan_ledger_name(&[a, b]));
+    let recorded = fs::read(&old).unwrap();
+    // A third plan joins the branch, so the members no longer match the ledger.
+    multi_plan_add(&repo, c);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_more", "")]);
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    round_cli_assert_stop(&receipt, "finalize-rounds-ledger-invalid", &old);
+    assert_eq!(fs::read(&old).unwrap(), recorded);
+}
+
+#[test]
+fn finalize_multi_plan_member_leaving_stops() {
+    let (a, b) = ("mp-leaving-a", "mp-leaving-b");
+    let repo = multi_plan_two(a, b);
+    let first = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&first).is_empty(), "{first}");
+    let shared = multi_plan_shared_dir(&repo).join(multi_plan_ledger_name(&[a, b]));
+    let recorded = fs::read(&shared).unwrap();
+    // The plan b leaves the branch, so a is the only member and the ledger lists both.
+    let root = repo.launch_repo_root();
+    fs::remove_file(multi_plan_prompt(&repo, b)).unwrap();
+    fs::remove_file(root.join(".dev/plans").join(format!("{b}.md"))).unwrap();
+    repo.launch_repo_change("core", &[("marker", ""), ("core_more", "")]);
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    round_cli_assert_stop(&receipt, "finalize-rounds-ledger-invalid", &shared);
+    assert_eq!(fs::read(&shared).unwrap(), recorded);
+    assert!(!repo.round_cli_ledger_path(a).exists());
+}
+
+#[test]
+fn finalize_multi_plan_member_single_ledger_stops() {
+    let (a, b) = ("mp-single-a", "mp-single-b");
+    let repo = LaunchRepo::launch_repo_new(a, &[("core", None), ("other", None)], "");
+    multi_plan_touch(&repo, a);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let first = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&first).is_empty(), "{first}");
+    multi_plan_assert_single(&repo, a);
+    // The plan b joins after the plan a took rounds of its own.
+    multi_plan_add(&repo, b);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_more", "")]);
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    round_cli_assert_stop(
+        &receipt,
+        "finalize-rounds-ledger-invalid",
+        &repo.round_cli_ledger_path(a),
+    );
+}
+
+#[test]
+fn finalize_multi_plan_member_corrupt_shared_ledger_stops_a_single_plan() {
+    let a = "mp-corrupt-a";
+    let repo = LaunchRepo::launch_repo_new(a, &[("core", None), ("other", None)], "");
+    multi_plan_touch(&repo, a);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let shared = multi_plan_shared_dir(&repo);
+    fs::create_dir_all(&shared).unwrap();
+    let corrupt = shared.join("0123.json");
+    fs::write(&corrupt, "{ broken").unwrap();
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    round_cli_assert_stop(&receipt, "finalize-rounds-ledger-invalid", &corrupt);
+    assert_eq!(fs::read_to_string(&corrupt).unwrap(), "{ broken");
+    // A ledger that parses but has no plans field, or whose plans do not match its name, stops too.
+    fs::remove_file(&corrupt).unwrap();
+    let first = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&first).is_empty(), "{first}");
+    let without_plans = shared.join("4567.json");
+    fs::copy(repo.round_cli_ledger_path(a), &without_plans).unwrap();
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    round_cli_assert_stop(&receipt, "finalize-rounds-ledger-invalid", &without_plans);
+    let mut ledger = repo.round_cli_ledger(a);
+    ledger["plans"] = serde_json::json!(["other-plan"]);
+    fs::write(&without_plans, ledger.to_string()).unwrap();
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    round_cli_assert_stop(&receipt, "finalize-rounds-ledger-invalid", &without_plans);
+}
+
+// Branches whose plans cannot finalize together.
+
+/// A feature branch where the prompt `a` of the fixture changed. The caller adds the other plan.
+fn multi_plan_invalid_repo(a: &str) -> LaunchRepo {
+    let repo = LaunchRepo::launch_repo_new(a, &[("core", None), ("other", None)], "");
+    multi_plan_touch(&repo, a);
+    repo
+}
+
+/// Commits the changes, runs the gate of the first plan and returns the receipt.
+fn multi_plan_invalid_gate(repo: &LaunchRepo) -> String {
+    repo.launch_repo_change("core", &[("marker", ""), ("core_last", "")]);
+    multi_plan_gate(repo, &repo.prompt.clone())
+}
+
+fn multi_plan_path(slug: &str) -> String {
+    format!(".dev/plans/{slug}.prompt.md")
+}
+
+#[test]
+fn finalize_multi_plan_invalid_unchecked_task() {
+    let (a, b) = ("mpi-open-a", "mpi-open-b");
+    let repo = multi_plan_invalid_repo(a);
+    let tasks = format!(
+        "{}\n- [ ] {} — pending",
+        multi_plan_note(&multi_plan_root_commit(&repo)),
+        tid(2)
+    );
+    multi_plan_write(&repo, b, "", &tasks);
+    let receipt = multi_plan_invalid_gate(&repo);
+    multi_plan_assert_invalid(
+        &repo,
+        &receipt,
+        &[&multi_plan_path(b), &tid(2), "unchecked"],
+    );
+}
+
+#[test]
+fn finalize_multi_plan_invalid_landing_differs() {
+    let (a, b) = ("mpi-land-a", "mpi-land-b");
+    let repo = multi_plan_invalid_repo(a);
+    let note = multi_plan_note(&multi_plan_root_commit(&repo));
+    multi_plan_write(&repo, b, "Integration Branch: other-landing\n", &note);
+    let receipt = multi_plan_invalid_gate(&repo);
+    let expected = [a, b, "other-landing", "main", "different landing branches"];
+    multi_plan_assert_invalid(&repo, &receipt, &expected);
+}
+
+#[test]
+fn finalize_multi_plan_invalid_declared_error() {
+    let (a, b) = ("mpi-decl-a", "mpi-decl-b");
+    let repo = multi_plan_invalid_repo(a);
+    let note = multi_plan_note(&multi_plan_root_commit(&repo));
+    multi_plan_write(
+        &repo,
+        b,
+        "Integration Branch: one\nIntegration Branch: two\n",
+        &note,
+    );
+    let receipt = multi_plan_invalid_gate(&repo);
+    multi_plan_assert_invalid(&repo, &receipt, &[&multi_plan_path(b), "more than once"]);
+}
+
+#[test]
+fn finalize_multi_plan_invalid_unreadable_prompt() {
+    let (a, b) = ("mpi-read-a", "mpi-read-b");
+    let repo = multi_plan_invalid_repo(a);
+    multi_plan_add(&repo, b);
+    // A prompt that is not text cannot be read from the HEAD tree.
+    let mut bytes = fs::read(multi_plan_prompt(&repo, b)).unwrap();
+    bytes.push(0xff);
+    fs::write(multi_plan_prompt(&repo, b), bytes).unwrap();
+    let receipt = multi_plan_invalid_gate(&repo);
+    multi_plan_assert_invalid(&repo, &receipt, &[&multi_plan_path(b), "cannot be read"]);
+}
+
+#[test]
+fn finalize_multi_plan_invalid_scope_key_refused() {
+    let a = "mpi-scope-a";
+    let repo = multi_plan_invalid_repo(a);
+    // An eight-digit slug is refused as a plan scope key.
+    multi_plan_add(&repo, "20261202");
+    let receipt = multi_plan_invalid_gate(&repo);
+    multi_plan_assert_invalid(
+        &repo,
+        &receipt,
+        &[&multi_plan_path("20261202"), "no plan scope key"],
+    );
+}
+
+#[test]
+fn finalize_multi_plan_invalid_no_noted_task() {
+    let (a, b) = ("mpi-none-a", "mpi-none-b");
+    let repo = multi_plan_invalid_repo(a);
+    let line = format!("- [x] {} — done without a note", tid(1));
+    multi_plan_write(&repo, b, "", &line);
+    let receipt = multi_plan_invalid_gate(&repo);
+    multi_plan_assert_invalid(
+        &repo,
+        &receipt,
+        &[
+            &multi_plan_path(b),
+            "no checked task line with a commit note",
+        ],
+    );
+}
+
+#[test]
+fn finalize_multi_plan_invalid_unresolvable_note() {
+    let (a, b) = ("mpi-bad-a", "mpi-bad-b");
+    let repo = multi_plan_invalid_repo(a);
+    multi_plan_write(&repo, b, "", &multi_plan_note("deadbeefdeadbeef"));
+    let receipt = multi_plan_invalid_gate(&repo);
+    multi_plan_assert_invalid(
+        &repo,
+        &receipt,
+        &[&multi_plan_path(b), "deadbeefdeadbeef", "names no commit"],
+    );
+}
+
+#[test]
+fn finalize_multi_plan_invalid_note_not_an_ancestor() {
+    let (a, b) = ("mpi-anc-a", "mpi-anc-b");
+    let repo = multi_plan_invalid_repo(a);
+    let root = repo.launch_repo_root();
+    // A commit on another branch exists, and HEAD does not contain it.
+    commit_all(&root, "note of a");
+    git(&root, &["checkout", "-q", "-b", "side"]);
+    repo.launch_repo_change("other", &[("marker", ""), ("side_only", "")]);
+    let side = full_head(&root);
+    git(&root, &["checkout", "-q", "feature"]);
+    multi_plan_write(&repo, b, "", &multi_plan_note(&side));
+    let receipt = multi_plan_invalid_gate(&repo);
+    multi_plan_assert_invalid(
+        &repo,
+        &receipt,
+        &[&multi_plan_path(b), &side, "no ancestor of HEAD"],
+    );
+}
+
+#[test]
+fn finalize_multi_plan_invalid_stacked_branch() {
+    let (a, b) = ("mpi-stack-a", "mpi-stack-b");
+    let repo = multi_plan_invalid_repo(a);
+    let root = repo.launch_repo_root();
+    // The plan a finishes on the branch, and the plan b starts on top of it.
+    repo.launch_repo_change("core", &[("marker", ""), ("core_a", "")]);
+    let first = full_head(&root);
+    multi_plan_write(&repo, a, "", &multi_plan_note(&first));
+    repo.launch_repo_change("other", &[("marker", ""), ("other_a", "")]);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_b", "")]);
+    let second = full_head(&root);
+    multi_plan_write(&repo, b, "", &multi_plan_note(&second));
+    let receipt = multi_plan_invalid_gate(&repo);
+    multi_plan_assert_invalid(
+        &repo,
+        &receipt,
+        &[
+            a,
+            b,
+            &first,
+            &second,
+            "interleave",
+            "land one of the plans first",
+        ],
+    );
+}
+
+#[test]
+fn finalize_multi_plan_invalid_partial_cross_merge() {
+    let (a, b) = ("mpi-cross-a", "mpi-cross-b");
+    let repo = multi_plan_invalid_repo(a);
+    let root = repo.launch_repo_root();
+    git(&root, &["checkout", "-q", "-b", "a-work"]);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_a", "")]);
+    let a_note = full_head(&root);
+    multi_plan_write(&repo, a, "", &multi_plan_note(&a_note));
+    repo.launch_repo_change("core", &[("marker", ""), ("core_a2", "")]);
+    // The branch of b merges the branch of a once, before a is complete.
+    git(&root, &["checkout", "-q", "feature"]);
+    git(&root, &["checkout", "-q", "-b", "b-work"]);
+    repo.launch_repo_change("other", &[("marker", ""), ("other_b", "")]);
+    git(&root, &["merge", "-q", "--no-edit", "a-work"]);
+    repo.launch_repo_change("other", &[("marker", ""), ("other_b2", "")]);
+    let b_note = full_head(&root);
+    multi_plan_write(&repo, b, "", &multi_plan_note(&b_note));
+    commit_all(&root, "record b");
+    git(&root, &["checkout", "-q", "feature"]);
+    git(&root, &["merge", "-q", "--no-edit", "a-work"]);
+    git(&root, &["merge", "-q", "--no-edit", "b-work"]);
+    let receipt = multi_plan_invalid_gate(&repo);
+    multi_plan_assert_invalid(&repo, &receipt, &[a, b, &a_note, &b_note, "interleave"]);
+}
+
+#[test]
+fn finalize_multi_plan_unnoted_checked_line_does_not_stop() {
+    let (a, b) = ("mpi-plain-a", "mpi-plain-b");
+    let repo = multi_plan_invalid_repo(a);
+    let tasks = format!(
+        "{}\n- [x] {} — done without a note",
+        multi_plan_note(&multi_plan_root_commit(&repo)),
+        tid(2)
+    );
+    multi_plan_write(&repo, b, "", &tasks);
+    let receipt = multi_plan_invalid_gate(&repo);
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    let shared = multi_plan_shared_dir(&repo).join(multi_plan_ledger_name(&[a, b]));
+    assert!(shared.exists(), "{receipt}");
+}
+
+#[test]
+fn finalize_multi_plan_landed_notes_do_not_interleave() {
+    let (a, b) = ("mpi-landed-a", "mpi-landed-b");
+    let repo = LaunchRepo::launch_repo_new(a, &[("core", None), ("other", None)], "");
+    let root = repo.launch_repo_root();
+    repo.launch_repo_change("core", &[("marker", ""), ("core_a", "")]);
+    let first = full_head(&root);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_b", "")]);
+    let second = full_head(&root);
+    // The landing branch already holds both note commits, and the first is an ancestor of the second.
+    git(&root, &["checkout", "-q", "main"]);
+    git(&root, &["reset", "-q", "--hard", "feature"]);
+    git(&root, &["checkout", "-q", "feature"]);
+    multi_plan_write(&repo, a, "", &multi_plan_note(&first));
+    multi_plan_write(&repo, b, "", &multi_plan_note(&second));
+    let receipt = multi_plan_invalid_gate(&repo);
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(
+        !receipt.contains("finalize-multi-plan-invalid"),
+        "{receipt}"
+    );
+    let shared = multi_plan_shared_dir(&repo).join(multi_plan_ledger_name(&[a, b]));
+    assert!(shared.exists(), "{receipt}");
+}
+
+#[test]
+fn finalize_multi_plan_separate_branches_do_not_interleave() {
+    let (a, b) = ("mpi-sep-a", "mpi-sep-b");
+    let repo = multi_plan_invalid_repo(a);
+    let root = repo.launch_repo_root();
+    // Each plan finishes its task on its own branch, and neither branch holds the other's note.
+    git(&root, &["checkout", "-q", "-b", "a-work"]);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_a", "")]);
+    multi_plan_write(&repo, a, "", &multi_plan_note(&full_head(&root)));
+    commit_all(&root, "record a");
+    git(&root, &["checkout", "-q", "feature"]);
+    git(&root, &["checkout", "-q", "-b", "b-work"]);
+    repo.launch_repo_change("other", &[("marker", ""), ("other_b", "")]);
+    multi_plan_write(&repo, b, "", &multi_plan_note(&full_head(&root)));
+    commit_all(&root, "record b");
+    git(&root, &["checkout", "-q", "feature"]);
+    git(&root, &["merge", "-q", "--no-edit", "a-work"]);
+    git(&root, &["merge", "-q", "--no-edit", "b-work"]);
+    let receipt = multi_plan_invalid_gate(&repo);
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(
+        !receipt.contains("finalize-multi-plan-invalid"),
+        "{receipt}"
+    );
+    let shared = multi_plan_shared_dir(&repo).join(multi_plan_ledger_name(&[a, b]));
+    assert!(shared.exists(), "{receipt}");
+}
+
+#[test]
+fn finalize_multi_plan_invalid_same_scope_key() {
+    let a = "mpi-same-a";
+    let repo = multi_plan_invalid_repo(a);
+    // Both names derive the scope key mpi-same-b, so the two prompts would share one ledger key.
+    multi_plan_add(&repo, "mpi-same-b");
+    multi_plan_add(&repo, "mpi same-b");
+    let receipt = multi_plan_invalid_gate(&repo);
+    multi_plan_assert_invalid(
+        &repo,
+        &receipt,
+        &[
+            "mpi-same-b.prompt.md",
+            "mpi same-b.prompt.md",
+            "same plan scope key",
+        ],
+    );
+}
+
+// Rounds of plans that share a ledger.
+
+/// The checked task lines of a plan. Each task holds one Acceptance command, and an empty command
+/// leaves the task without Acceptance. Every note names the first commit of the repository.
+fn shared_tasks(repo: &LaunchRepo, tasks: &[(&str, &str)]) -> String {
+    let root = multi_plan_root_commit(repo);
+    let lines: Vec<String> = tasks
+        .iter()
+        .map(|(task, command)| {
+            let acceptance = if command.is_empty() {
+                String::new()
+            } else {
+                format!("\n  - **Acceptance**: `{command}`")
+            };
+            format!("- [x] {task} — done. *({root})*{acceptance}")
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// The tasks of a plan, each as a task id and one Acceptance command.
+type SharedTasks<'a> = &'a [(&'a str, &'a str)];
+
+/// A feature branch with the plans `a` and `b`, which hold the given tasks, and one change of
+/// `core` that the Acceptance commands do not name.
+fn shared_repo(
+    (a, b): (&str, &str),
+    packages: &[(&str, Option<&str>)],
+    (tasks_a, tasks_b): (SharedTasks, SharedTasks),
+) -> LaunchRepo {
+    let repo = LaunchRepo::launch_repo_new(a, packages, "");
+    let (text_a, text_b) = (shared_tasks(&repo, tasks_a), shared_tasks(&repo, tasks_b));
+    multi_plan_write(&repo, a, "", &text_a);
+    multi_plan_write(&repo, b, "", &text_b);
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    repo
+}
+
+fn shared_ledger_path(repo: &LaunchRepo, (a, b): (&str, &str)) -> PathBuf {
+    multi_plan_shared_dir(repo).join(multi_plan_ledger_name(&[a, b]))
+}
+
+fn shared_ledger(repo: &LaunchRepo, plans: (&str, &str)) -> serde_json::Value {
+    let path = shared_ledger_path(repo, plans);
+    serde_json::from_slice(
+        &fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
+    )
+    .unwrap()
+}
+
+/// Runs the merge step of the gate `gate` for the plan `slug` and returns the receipt.
+fn shared_merge_step(repo: &LaunchRepo, slug: &str, gate: &str) -> String {
+    repo.launch_repo_clear();
+    let receipt = repo.launch_repo_root().join("merge.receipt.md");
+    let _ = fs::remove_file(&receipt);
+    let prompt = multi_plan_prompt(repo, slug);
+    let output = repo.launch_repo_gal(
+        &repo.launch_repo_root(),
+        &[
+            "finalize-check",
+            prompt.to_str().unwrap(),
+            "--integration-merge",
+            gate,
+            "--receipt",
+            receipt.to_str().unwrap(),
+        ],
+    );
+    fs::read_to_string(&receipt).unwrap_or_else(|error| panic!("{error}: {output:?}"))
+}
+
+const SHARED_PACKAGES: [(&str, Option<&str>); 3] =
+    [("core", None), ("extra", None), ("other", None)];
+
+#[test]
+fn finalize_shared_round_one_includes_every_member_acceptance() {
+    let plans = ("sh-one-a", "sh-one-b");
+    let other = "cargo test -p other --lib marker";
+    let extra = "cargo test -p extra --lib marker";
+    // Both plans name the same command, and the second plan adds another one.
+    let repo = shared_repo(
+        plans,
+        &SHARED_PACKAGES,
+        (&[(&tid(1), other)], &[(&tid(1), other), (&tid(2), extra)]),
+    );
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert_eq!(
+        repo.launch_repo_launches(),
+        [
+            "core::core_new",
+            "core::marker",
+            "extra::marker",
+            "other::marker"
+        ],
+        "{receipt}"
+    );
+    // The units are merged, deduplicated and numbered by the selection finish.
+    let ledger = shared_ledger(&repo, plans);
+    let units = ledger["rounds"][0]["units"].as_array().unwrap();
+    let commands: Vec<&str> = units
+        .iter()
+        .map(|unit| unit["command"].as_str().unwrap_or_default())
+        .collect();
+    // One unit for each package, although the command of `other` is declared twice.
+    assert_eq!(units.len(), 3, "{ledger}");
+    let expected = [
+        "cargo test -p core --lib",
+        "cargo test -p other --lib marker",
+        "cargo test -p extra --lib marker",
+    ];
+    assert_eq!(commands, expected, "{ledger}");
+    let ids: Vec<&str> = units
+        .iter()
+        .map(|unit| unit["id"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(ids, ["unit-001", "unit-002", "unit-003"], "{ledger}");
+}
+
+#[test]
+fn finalize_shared_round_one_replays_for_the_second_member() {
+    let plans = ("sh-replay-a", "sh-replay-b");
+    let repo = shared_repo(
+        plans,
+        &SHARED_PACKAGES,
+        (
+            &[(&tid(1), "cargo test -p other --lib marker")],
+            &[(&tid(1), "cargo test -p extra --lib marker")],
+        ),
+    );
+    let first = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&first).is_empty(), "{first}");
+    assert!(!repo.launch_repo_launches().is_empty(), "{first}");
+    let recorded = fs::read(shared_ledger_path(&repo, plans)).unwrap();
+    let second = multi_plan_gate(&repo, &multi_plan_prompt(&repo, plans.1));
+    assert!(repo.launch_repo_launches().is_empty(), "{second}");
+    assert!(second.contains("replay of finalize round 1"), "{second}");
+    assert!(failed_test_rows(&second).is_empty(), "{second}");
+    assert_eq!(
+        fs::read(shared_ledger_path(&repo, plans)).unwrap(),
+        recorded
+    );
+}
+
+#[test]
+fn finalize_shared_round_two_keeps_another_member_issue() {
+    let plans = ("sh-two-a", "sh-two-b");
+    // The plan b names a whole crate, which no unit can run, so its issue belongs to no unit.
+    let repo = shared_repo(
+        plans,
+        &SHARED_PACKAGES,
+        (
+            &[(&tid(1), "cargo test -p other --lib marker")],
+            &[(&tid(1), "cargo test -p extra")],
+        ),
+    );
+    let first = multi_plan_gate(&repo, &repo.prompt.clone());
+    let rows = failed_test_rows(&first);
+    assert_eq!(rows.len(), 1, "{first}");
+    assert!(rows[0].contains("scope-gap"), "{first}");
+    // The fix commit leaves the plan b as it is, and the issue of round 1 must stand in round 2.
+    repo.launch_repo_change("core", &[("marker", ""), ("core_fix", "")]);
+    let second = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(
+        failed_test_rows(&second)
+            .iter()
+            .any(|row| row.contains("engine issue kind scope-gap")),
+        "{second}"
+    );
+    assert_eq!(
+        shared_ledger(&repo, plans)["rounds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn finalize_shared_merge_step_replays_for_the_second_member() {
+    let plans = ("sh-merge-a", "sh-merge-b");
+    let repo = shared_repo(
+        plans,
+        &SHARED_PACKAGES,
+        (
+            &[(&tid(1), "cargo test -p other --lib marker")],
+            &[(&tid(1), "cargo test -p extra --lib marker")],
+        ),
+    );
+    let first = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&first).is_empty(), "{first}");
+    let second = multi_plan_gate(&repo, &multi_plan_prompt(&repo, plans.1));
+    assert!(failed_test_rows(&second).is_empty(), "{second}");
+    let gate = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change("other", &[("marker", ""), ("main_new", "")]);
+    });
+    let step = shared_merge_step(&repo, plans.0, &gate);
+    assert!(failed_test_rows(&step).is_empty(), "{step}");
+    assert!(!repo.launch_repo_launches().is_empty(), "{step}");
+    let recorded = fs::read(shared_ledger_path(&repo, plans)).unwrap();
+    // The second plan takes the merge result of the same round and starts no unit.
+    let replay = shared_merge_step(&repo, plans.1, &gate);
+    assert!(repo.launch_repo_launches().is_empty(), "{replay}");
+    assert!(
+        replay.contains("replay of the merge step of finalize round 1"),
+        "{replay}"
+    );
+    assert_eq!(
+        fs::read(shared_ledger_path(&repo, plans)).unwrap(),
+        recorded
+    );
+}
+
+#[test]
+fn finalize_shared_same_task_id_in_two_plans() {
+    let plans = ("sh-same-a", "sh-same-b");
+    let repo = shared_repo(
+        plans,
+        &SHARED_PACKAGES,
+        (
+            &[(&tid(1), "cargo test -p other --lib marker")],
+            &[(&tid(1), "cargo test -p extra --lib marker")],
+        ),
+    );
+    // The first task of the plan a has a task run at this commit, so its result is reused.
+    let root = repo.launch_repo_root();
+    let head = full_head(&root);
+    let status = format!("Task Base Commit: {head}\nTask Final Commit: {head}\n");
+    let tasks = shared_tasks(&repo, &[(&tid(1), "cargo test -p other --lib marker")]);
+    multi_plan_write(&repo, plans.0, &status, &tasks);
+    // Only the execution prompt may change, which the task run accepts as uncommitted.
+    git(
+        &root,
+        &["checkout", "--", &format!(".dev/plans/{}.md", plans.0)],
+    );
+    let prompt = format!(".dev/plans/{}.prompt.md", plans.0);
+    let run = repo.launch_repo_gal(
+        &root,
+        &[
+            "test-run",
+            "--prompt",
+            &prompt,
+            "--mode",
+            "task",
+            "--task",
+            &tid(1),
+        ],
+    );
+    assert!(run.status.success(), "{run:?}");
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    let record = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("TEST_RUN: "))
+        .unwrap_or_else(|| panic!("no TEST_RUN line: {stdout}"))
+        .trim()
+        .to_owned();
+    let directory = root.join(".dev/pipeline").join(plans.0).join(tid(1));
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(
+        directory.join("test-run.current.json"),
+        serde_json::json!({"run": record, "head": head}).to_string(),
+    )
+    .unwrap();
+    commit_all(&root, "record the plan");
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    // The same task id holds two decisions, one for each scope key, and the selection after the
+    // run reads both again. A shared key would make the two selections differ.
+    let (reused, rerun) = (
+        format!(
+            "the task-level evidence query passed on the HEAD tree, for [{}:{}: ",
+            plans.0,
+            tid(1)
+        ),
+        format!("the query did not pass, for [{}:{}: ", plans.1, tid(1)),
+    );
+    assert!(receipt.contains(&reused), "{reused}: {receipt}");
+    assert!(receipt.contains(&rerun), "{rerun}: {receipt}");
+    assert!(
+        !receipt.contains("| verification-selection-current |"),
+        "{receipt}"
+    );
+    let launches = repo.launch_repo_launches();
+    assert!(
+        launches.contains(&"extra::marker".to_owned()),
+        "{launches:?}"
+    );
+    assert!(
+        !launches.contains(&"other::marker".to_owned()),
+        "the reused task ran again: {launches:?}"
+    );
+}
+
+#[test]
+fn finalize_shared_merge_step_keeps_another_member_issue() {
+    let plans = ("sh-mkeep-a", "sh-mkeep-b");
+    // The plan b names a whole crate, which no unit can run, so its issue belongs to no unit.
+    let repo = shared_repo(
+        plans,
+        &SHARED_PACKAGES,
+        (
+            &[(&tid(1), "cargo test -p other --lib marker")],
+            &[(&tid(1), "cargo test -p extra")],
+        ),
+    );
+    let first = multi_plan_gate(&repo, &repo.prompt.clone());
+    let rows = failed_test_rows(&first);
+    assert_eq!(rows.len(), 1, "{first}");
+    assert!(rows[0].contains("scope-gap"), "{first}");
+    // A commit after the gate round is the gate HEAD of the merge step, so the merge opens round 2.
+    repo.launch_repo_change("core", &[("marker", ""), ("core_fix", "")]);
+    let gate = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change("other", &[("marker", ""), ("main_new", "")]);
+    });
+    let step = shared_merge_step(&repo, plans.0, &gate);
+    assert!(
+        failed_test_rows(&step)
+            .iter()
+            .any(|row| row.contains("engine issue kind scope-gap")),
+        "{step}"
+    );
+    let ledger = shared_ledger(&repo, plans);
+    assert_eq!(ledger["rounds"].as_array().unwrap().len(), 2, "{ledger}");
+}
+
+#[test]
+fn finalize_shared_unreadable_acceptance_stops_the_gate() {
+    let plans = ("sh-bad-a", "sh-bad-b");
+    // The plan b holds an Acceptance line that does not parse. Its error stops every member.
+    let repo = shared_repo(
+        plans,
+        &SHARED_PACKAGES,
+        (
+            &[(&tid(1), "cargo test -p other --lib marker")],
+            &[(&tid(1), "cargo test -p extra --lib marker --no-such-flag")],
+        ),
+    );
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    // The selection is unavailable, as for a single plan, and the message names the plan b.
+    let blocker = format!(
+        "| authoritative-command | not-run | \u{2014} | BLOCKER finalize-test-selection-unavailable: sh-bad-b: {}: invalid Acceptance declaration",
+        tid(1)
+    );
+    assert!(receipt.contains(&blocker), "{receipt}");
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    assert!(!shared_ledger_path(&repo, plans).exists(), "{receipt}");
+}
+
+#[test]
+fn finalize_shared_rounds_exhausted_stops_every_member() {
+    let plans = ("sh-limit-a", "sh-limit-b");
+    let repo = shared_repo(
+        plans,
+        &SHARED_PACKAGES,
+        (&[(&tid(1), "")], &[(&tid(1), "")]),
+    );
+    for round in 1..=3 {
+        let extra = format!("passing_{round}");
+        repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL), (extra.as_str(), "")]);
+        let receipt = repo.round_cli_next();
+        assert_eq!(
+            shared_ledger(&repo, plans)["rounds"]
+                .as_array()
+                .unwrap()
+                .len(),
+            round,
+            "{receipt}"
+        );
+    }
+    repo.launch_repo_change("core", &[("broken", "")]);
+    let ledger = shared_ledger_path(&repo, plans);
+    let before = fs::read(&ledger).unwrap();
+    // Each plan of the branch stops on the shared rounds, and no unit starts.
+    for slug in [plans.0, plans.1] {
+        let receipt = multi_plan_gate(&repo, &multi_plan_prompt(&repo, slug));
+        assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+        round_cli_assert_stop(&receipt, "finalize-rounds-exhausted", &ledger);
+    }
+    assert_eq!(fs::read(&ledger).unwrap(), before);
+}
+
+#[test]
+fn finalize_shared_gate_is_refused_after_the_first_worktree_archive() {
+    let plans = ("sh-arch-a", "sh-arch-b");
+    let repo = shared_repo(
+        plans,
+        &SHARED_PACKAGES,
+        (
+            &[(&tid(1), "cargo test -p other --lib marker")],
+            &[(&tid(1), "cargo test -p extra --lib marker")],
+        ),
+    );
+    let ledger = shared_ledger_path(&repo, plans);
+    // The skill archives the first member at the worktree boundary, which closes the worktree.
+    let root = repo.launch_repo_root();
+    let receipt = root
+        .join(".dev/pipeline")
+        .join(plans.0)
+        .join("preflight.receipt.md");
+    fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+    fs::write(&receipt, "run_id: sh-arch-run\n").unwrap();
+    let prompt = multi_plan_prompt(&repo, plans.0);
+    let root_arg = root.to_str().unwrap();
+    let archived = repo.launch_repo_gal(
+        &root,
+        &[
+            "finalize-check",
+            prompt.to_str().unwrap(),
+            "--archive",
+            "--run",
+            "sh-arch-run",
+            "--source-worktree",
+            root_arg,
+            "--boundary",
+            "worktree-remove",
+        ],
+    );
+    assert!(archived.status.success(), "{archived:?}");
+    let stdout = String::from_utf8_lossy(&archived.stdout).into_owned();
+    let value = |key: &str| {
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}: ")))
+            .unwrap_or_else(|| panic!("{key}: {stdout}"))
+            .to_owned()
+    };
+    let verified = repo.launch_repo_gal(
+        &root,
+        &[
+            "finalize-check",
+            "--verify-archive",
+            "--archive-proof",
+            &value("archive_proof_id"),
+            "--run",
+            "sh-arch-run",
+            "--source-worktree",
+            root_arg,
+            "--source-set",
+            &value("source_set_id"),
+            "--boundary",
+            "worktree-remove",
+        ],
+    );
+    assert!(verified.status.success(), "{verified:?}");
+    // Every member gate is refused afterwards, and no shared ledger is written.
+    repo.launch_repo_clear();
+    for slug in [plans.1, plans.0] {
+        let prompt = multi_plan_prompt(&repo, slug);
+        let refused = repo.launch_repo_gal(&root, &["finalize-check", prompt.to_str().unwrap()]);
+        assert_eq!(refused.status.code(), Some(1), "{slug}: {refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains("refused: Closed: source worktree is archived"),
+            "{slug}: {refused:?}"
+        );
+    }
+    assert!(repo.launch_repo_launches().is_empty());
+    assert!(!ledger.exists());
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+// The read-only landing check after the merge step.
+
+/// What `--landing-ready` must leave untouched: the receipts, the ledgers and the launch log.
+type LandingState = (Vec<(String, Vec<u8>)>, Vec<String>);
+
+impl LaunchRepo {
+    /// Runs `finalize-check <prompt> --landing-ready` against the receipt file `receipt`.
+    fn landing_cli_run(
+        &self,
+        prompt: &Path,
+        receipt: &str,
+        extra: &[&str],
+    ) -> std::process::Output {
+        let receipt = self.launch_repo_root().join(receipt);
+        let mut args = vec![
+            "finalize-check",
+            prompt.to_str().unwrap(),
+            "--landing-ready",
+        ];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--receipt", receipt.to_str().unwrap()]);
+        self.launch_repo_gal(&self.launch_repo_root(), &args)
+    }
+
+    /// The receipts, the ledgers and the launches that the check must not change.
+    fn landing_cli_state(&self) -> LandingState {
+        let root = self.launch_repo_root();
+        let mut files = Vec::new();
+        for name in ["merge.receipt.md", "finalize.receipt.md"] {
+            if let Ok(bytes) = fs::read(root.join(name)) {
+                files.push((name.to_owned(), bytes));
+            }
+        }
+        for directory in [
+            root.join(".git/gal/finalize-rounds"),
+            root.join(".git/gal/finalize-rounds/shared"),
+        ] {
+            let Ok(entries) = fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if entry.path().is_file() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    files.push((name, fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        (files, self.launch_repo_launches())
+    }
+
+    /// The check refuses with the stale blocker, names every needle and changes nothing.
+    fn landing_cli_assert_stale(
+        &self,
+        prompt: &Path,
+        receipt: &str,
+        extra: &[&str],
+        needles: &[&str],
+    ) -> String {
+        let before = self.landing_cli_state();
+        let output = self.landing_cli_run(prompt, receipt, extra);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            stderr.contains("BLOCKER finalize-landing-stale: "),
+            "{stderr}"
+        );
+        for needle in needles {
+            assert!(stderr.contains(needle), "{needle}: {stderr}");
+        }
+        assert!(self.landing_cli_state() == before, "{stderr}");
+        stderr
+    }
+
+    /// The check passes and changes nothing.
+    fn landing_cli_assert_ready(&self, prompt: &Path, receipt: &str) -> String {
+        let before = self.landing_cli_state();
+        let output = self.landing_cli_run(prompt, receipt, &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(
+            stdout.contains("landing-ready: landing branch main at "),
+            "{stdout}"
+        );
+        assert!(self.landing_cli_state() == before, "{stdout}");
+        stdout
+    }
+
+    /// Commits a change on `main` and returns to `feature`, without merging it.
+    fn landing_cli_move_landing(&self, name: &str) -> String {
+        let root = self.launch_repo_root();
+        git(&root, &["checkout", "-q", "main"]);
+        fs::write(root.join(name), "moved\n").unwrap();
+        let tip = commit_all(&root, name);
+        git(&root, &["checkout", "-q", "feature"]);
+        tip
+    }
+}
+
+/// A repo whose merge step passed on a merged HEAD: round 1 passed, one incoming change of
+/// `other` was merged, and the merge step ran with the gate HEAD, which the result returns.
+fn landing_cli_merged(slug: &str) -> (LaunchRepo, String) {
+    let repo = round_cli_passed_first(slug);
+    let gate = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change("other", &[("marker", ""), ("main_new", "")]);
+    });
+    let receipt = repo.merge_cli_step(&gate);
+    assert!(receipt.contains("overall: pass"), "{receipt}");
+    (repo, gate)
+}
+
+#[test]
+fn finalize_landing_ready_passes_when_nothing_moved() {
+    let (repo, _) = landing_cli_merged("landing-pass");
+    let root = repo.launch_repo_root();
+    let receipt = fs::read_to_string(root.join("merge.receipt.md")).unwrap();
+    let tip = git_output(&root, &["rev-parse", "refs/heads/main"]);
+    let head = full_head(&root);
+    assert!(
+        receipt.contains(&format!("\nlanding_tip: {tip}\n"))
+            && receipt.contains(&format!("\nmerged_head: {head}\n")),
+        "{receipt}"
+    );
+    let stdout = repo.landing_cli_assert_ready(&repo.prompt.clone(), "merge.receipt.md");
+    assert!(stdout.contains(&tip) && stdout.contains(&head), "{stdout}");
+}
+
+#[test]
+fn finalize_landing_ready_nothing_new_receipt_passes() {
+    let slug = "landing-nothing-new";
+    let repo = round_cli_passed_first(slug);
+    let root = repo.launch_repo_root();
+    let head = full_head(&root);
+    // Both runs use the default receipt path of the merge step.
+    let prompt = repo.prompt.to_str().unwrap().to_owned();
+    repo.launch_repo_clear();
+    let step = repo.launch_repo_gal(
+        &root,
+        &["finalize-check", &prompt, "--integration-merge", &head],
+    );
+    assert_eq!(step.status.code(), Some(0), "{step:?}");
+    let default = root
+        .join(".dev/pipeline")
+        .join(slug)
+        .join("finalize-check.integration-merge.receipt.md");
+    let text = fs::read_to_string(&default).unwrap();
+    let tip = git_output(&root, &["rev-parse", "refs/heads/main"]);
+    assert!(
+        text.contains("nothing new arrived")
+            && text.contains(&format!("\nlanding_tip: {tip}\n"))
+            && text.contains(&format!("\nmerged_head: {head}\n")),
+        "{text}"
+    );
+    let output = repo.launch_repo_gal(&root, &["finalize-check", &prompt, "--landing-ready"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(repo.launch_repo_launches().is_empty());
+    assert_eq!(fs::read_to_string(&default).unwrap(), text);
+}
+
+#[test]
+fn finalize_landing_ready_landing_moved_prints_merged_head() {
+    let (repo, _) = landing_cli_merged("landing-moved");
+    let root = repo.launch_repo_root();
+    let merged = full_head(&root);
+    let recorded = git_output(&root, &["rev-parse", "refs/heads/main"]);
+    let moved = repo.landing_cli_move_landing("moved.txt");
+    let moved = git_output(&root, &["rev-parse", &moved]);
+    let stderr = repo.landing_cli_assert_stale(
+        &repo.prompt.clone(),
+        "merge.receipt.md",
+        &[],
+        &[
+            &format!("landing tip recorded {recorded}, current {moved}"),
+            &format!("merged head recorded {merged}, current {merged}"),
+            "Run `git merge main` and then the merge step with the gate HEAD ",
+            &format!("the gate HEAD {merged}"),
+        ],
+    );
+    assert!(!stderr.contains("Rerun the full finalize gate"), "{stderr}");
+}
+
+#[test]
+fn finalize_landing_ready_rerun_with_merged_head_updates_the_round() {
+    let slug = "landing-rerun";
+    let (repo, _) = landing_cli_merged(slug);
+    let root = repo.launch_repo_root();
+    let merged = full_head(&root);
+    // The landing branch moves again, and the feature branch takes the change as the message says.
+    let gate = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change(
+            "other",
+            &[("marker", ""), ("main_new", ""), ("main_two", "")],
+        );
+    });
+    assert_eq!(gate, merged);
+    let receipt = repo.merge_cli_step(&gate);
+    assert!(receipt.contains("overall: pass"), "{receipt}");
+    assert!(
+        repo.launch_repo_launches()
+            .contains(&"other::main_two".to_owned()),
+        "{receipt}"
+    );
+    // The round of the first merge step is updated in place.
+    assert_eq!(repo.round_cli_count(slug), 1, "{receipt}");
+    let ledger = repo.round_cli_ledger(slug);
+    assert_eq!(
+        ledger["rounds"][0]["merge"]["gate_head"], merged,
+        "{ledger}"
+    );
+    assert_eq!(ledger["rounds"][0]["head"], full_head(&root), "{ledger}");
+    repo.landing_cli_assert_ready(&repo.prompt.clone(), "merge.receipt.md");
+}
+
+#[test]
+fn finalize_landing_ready_rerun_with_the_old_gate_head_is_ledger_invalid() {
+    let slug = "landing-old-gate";
+    let (repo, old_gate) = landing_cli_merged(slug);
+    repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change(
+            "other",
+            &[("marker", ""), ("main_new", ""), ("main_two", "")],
+        );
+    });
+    let ledger = repo.round_cli_ledger_path(slug);
+    let before = fs::read(&ledger).unwrap();
+    let receipt = repo.merge_cli_step(&old_gate);
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    round_cli_assert_stop(&receipt, "finalize-rounds-ledger-invalid", &ledger);
+    assert_eq!(fs::read(&ledger).unwrap(), before);
+}
+
+#[test]
+fn finalize_landing_ready_rerun_on_a_shared_ledger_replays_the_second_member() {
+    let plans = ("landing-sh-a", "landing-sh-b");
+    let repo = shared_repo(
+        plans,
+        &SHARED_PACKAGES,
+        (
+            &[(&tid(1), "cargo test -p other --lib marker")],
+            &[(&tid(1), "cargo test -p extra --lib marker")],
+        ),
+    );
+    for plan in [plans.0, plans.1] {
+        let receipt = multi_plan_gate(&repo, &multi_plan_prompt(&repo, plan));
+        assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    }
+    let first = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change("other", &[("marker", ""), ("main_new", "")]);
+    });
+    let step = shared_merge_step(&repo, plans.0, &first);
+    assert!(failed_test_rows(&step).is_empty(), "{step}");
+    // The landing branch moves, and the merge step of the first member runs again on the merged HEAD.
+    let merged = full_head(&repo.launch_repo_root());
+    let gate = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change(
+            "other",
+            &[("marker", ""), ("main_new", ""), ("main_two", "")],
+        );
+    });
+    assert_eq!(gate, merged);
+    let step = shared_merge_step(&repo, plans.0, &gate);
+    assert!(failed_test_rows(&step).is_empty(), "{step}");
+    assert!(!repo.launch_repo_launches().is_empty(), "{step}");
+    let ledger = shared_ledger(&repo, plans);
+    assert_eq!(ledger["rounds"].as_array().unwrap().len(), 1, "{ledger}");
+    assert_eq!(
+        ledger["rounds"][0]["merge"]["gate_head"], merged,
+        "{ledger}"
+    );
+    let recorded = fs::read(shared_ledger_path(&repo, plans)).unwrap();
+    // The second member takes the updated result and starts no unit.
+    let replay = shared_merge_step(&repo, plans.1, &gate);
+    assert!(repo.launch_repo_launches().is_empty(), "{replay}");
+    assert!(
+        replay.contains("replay of the merge step of finalize round 1"),
+        "{replay}"
+    );
+    assert_eq!(
+        fs::read(shared_ledger_path(&repo, plans)).unwrap(),
+        recorded
+    );
+    repo.landing_cli_assert_ready(&multi_plan_prompt(&repo, plans.1), "merge.receipt.md");
+}
+
+#[test]
+fn finalize_landing_ready_new_feature_commit_needs_the_full_gate() {
+    let (repo, _) = landing_cli_merged("landing-feature");
+    let merged = full_head(&repo.launch_repo_root());
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", ""), ("late", "")]);
+    let stderr = repo.landing_cli_assert_stale(
+        &repo.prompt.clone(),
+        "merge.receipt.md",
+        &[],
+        &[
+            &format!("merged head recorded {merged}, current "),
+            "has work that the merge step did not test",
+            "Rerun the full finalize gate from Sequence 1",
+        ],
+    );
+    assert!(!stderr.contains("Run `git merge"), "{stderr}");
+}
+
+#[test]
+fn finalize_landing_ready_reset_head_needs_the_full_gate() {
+    let (repo, gate) = landing_cli_merged("landing-reset");
+    let root = repo.launch_repo_root();
+    let merged = full_head(&root);
+    git(&root, &["reset", "-q", "--hard", &gate]);
+    let stderr = repo.landing_cli_assert_stale(
+        &repo.prompt.clone(),
+        "merge.receipt.md",
+        &[],
+        &[
+            &format!("merged head recorded {merged}, current {gate}"),
+            "no longer contains the tested merged head",
+            "Rerun the full finalize gate from Sequence 1",
+        ],
+    );
+    assert!(!stderr.contains("Run `git merge"), "{stderr}");
+}
+
+#[test]
+fn finalize_landing_ready_missing_or_failed_receipt() {
+    let repo = round_cli_passed_first("landing-unusable");
+    let prompt = repo.prompt.clone();
+    // No merge receipt exists yet.
+    repo.landing_cli_assert_stale(
+        &prompt,
+        "merge.receipt.md",
+        &[],
+        &["no usable merged_head: ", "cannot be read"],
+    );
+    // A full-gate receipt records no tested pair.
+    repo.landing_cli_assert_stale(
+        &prompt,
+        "finalize.receipt.md",
+        &[],
+        &["no usable merged_head: "],
+    );
+    // A failed merge step records the pair too, but its receipt does not pass.
+    let gate = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change("other", &[("other_broken", ROUND_CLI_FAIL)]);
+    });
+    let receipt = repo.merge_cli_step(&gate);
+    assert!(!failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(receipt.contains("\nmerged_head: "), "{receipt}");
+    assert!(receipt.contains("overall: fail"), "{receipt}");
+    repo.landing_cli_assert_stale(
+        &prompt,
+        "merge.receipt.md",
+        &[],
+        &[
+            "no usable merged_head: ",
+            "does not pass",
+            "rerun the merge step with it as the gate HEAD, otherwise rerun the full gate",
+        ],
+    );
+}
+
+#[test]
+fn finalize_landing_ready_scope_must_match() {
+    let (repo, _) = landing_cli_merged("landing-scope");
+    let prompt = repo.prompt.clone();
+    repo.landing_cli_assert_ready(&prompt, "merge.receipt.md");
+    // The receipt binds the standalone scope, so another scope cannot use it.
+    repo.landing_cli_assert_stale(
+        &prompt,
+        "merge.receipt.md",
+        &["--scope", "coordinator:other-scope"],
+        &["no usable merged_head: "],
+    );
+}
+
+#[test]
+fn finalize_landing_ready_tampered_envelope() {
+    let (repo, _) = landing_cli_merged("landing-tamper");
+    let prompt = repo.prompt.clone();
+    let path = repo.launch_repo_root().join("merge.receipt.md");
+    let text = fs::read_to_string(&path).unwrap();
+    let tampered: Vec<String> = text
+        .lines()
+        .map(|line| {
+            if line.starts_with("execution_binding_sha256: ") {
+                format!("execution_binding_sha256: {}", "0".repeat(64))
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    assert_ne!(tampered.join("\n"), text.trim_end());
+    fs::write(&path, format!("{}\n", tampered.join("\n"))).unwrap();
+    repo.landing_cli_assert_stale(
+        &prompt,
+        "merge.receipt.md",
+        &[],
+        &["no usable merged_head: "],
+    );
+}
+
+#[test]
+fn finalize_landing_ready_conflicting_flags_are_usage() {
+    let (repo, gate) = landing_cli_merged("landing-flags");
+    let prompt = repo.prompt.clone();
+    for extra in [
+        vec!["--hygiene-only"],
+        vec!["--integration-merge", gate.as_str()],
+    ] {
+        let before = repo.landing_cli_state();
+        let output = repo.landing_cli_run(&prompt, "merge.receipt.md", &extra);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(64), "{extra:?}: {output:?}");
+        assert!(stderr.contains("mutually exclusive"), "{stderr}");
+        assert!(repo.landing_cli_state() == before, "{extra:?}");
+    }
+}
+
+#[test]
+fn finalize_landing_ready_forged_overall_line_in_a_failed_receipt_is_refused() {
+    let repo = round_cli_passed_first("landing-forged-overall");
+    let prompt = repo.prompt.clone();
+    let gate = repo.merge_cli_incoming(|_| {
+        repo.launch_repo_change("other", &[("other_broken", ROUND_CLI_FAIL)]);
+    });
+    let receipt = repo.merge_cli_step(&gate);
+    assert!(receipt.contains("overall: fail"), "{receipt}");
+    // A later line of the same shape, as a summary text can carry, must not count.
+    let path = repo.launch_repo_root().join("merge.receipt.md");
+    fs::write(&path, format!("{receipt}\noverall: pass\n")).unwrap();
+    repo.landing_cli_assert_stale(
+        &prompt,
+        "merge.receipt.md",
+        &[],
+        &["no usable merged_head: ", "does not pass"],
+    );
+}
+
+#[test]
+fn finalize_landing_ready_merging_the_moved_landing_asks_for_the_merge_step_rerun() {
+    let (repo, _) = landing_cli_merged("landing-merged-main");
+    let root = repo.launch_repo_root();
+    let merged = full_head(&root);
+    repo.landing_cli_move_landing("moved.txt");
+    // The feature branch takes the landing commit, as the message of the moved landing says.
+    git(&root, &["merge", "-q", "--no-edit", "main"]);
+    let stderr = repo.landing_cli_assert_stale(
+        &repo.prompt.clone(),
+        "merge.receipt.md",
+        &[],
+        &[
+            &format!("merged head recorded {merged}, current "),
+            "Run `git merge main` and then the merge step with the gate HEAD ",
+            &format!("the gate HEAD {merged}"),
+        ],
+    );
+    assert!(!stderr.contains("Rerun the full finalize gate"), "{stderr}");
 }

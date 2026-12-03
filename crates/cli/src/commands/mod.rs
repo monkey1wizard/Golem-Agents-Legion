@@ -46,6 +46,7 @@ pub(crate) mod test_evidence;
 pub(crate) mod test_evidence_index;
 pub(crate) mod test_evidence_query;
 pub(crate) mod test_plan_table;
+pub(crate) mod test_run_capacity;
 pub(crate) mod usage;
 pub(crate) mod usage_capture;
 

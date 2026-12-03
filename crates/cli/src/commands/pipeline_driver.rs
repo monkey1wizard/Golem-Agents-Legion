@@ -709,7 +709,7 @@ fn continuation(
             };
             let journal = root.join("projection-journal.json");
             if journal.exists() {
-                if let Err(error) = pipeline::projection_journal::recover(&journal) {
+                if let Err(error) = super::report_capture::recover_run_journal(&journal) {
                     return Some(fail(format!(
                         "pending projection journal recovery failed: {error}"
                     )));
@@ -1239,7 +1239,7 @@ fn continuation(
                 return Some(fail("unconsumed checkpoint exists; refusing resume"));
             }
             let journal = root.join("projection-journal.json");
-            if journal.exists() && pipeline::projection_journal::recover(&journal).is_err() {
+            if journal.exists() && super::report_capture::recover_run_journal(&journal).is_err() {
                 return Some(fail("pending projection journal recovery failed"));
             }
             let prompt = super::pipeline_execution::current_worktree_root()
@@ -1276,9 +1276,13 @@ fn continuation(
                     .map(|observation| observation.association()),
             );
             let receipt = fs::read_to_string(&receipt_path).unwrap_or_default();
-            if preflight != ExitCode::Success
-                || !receipt.lines().any(|line| line.trim() == "overall: pass")
-            {
+            let entered = preflight == ExitCode::Success
+                && receipt.lines().any(|line| line.trim() == "overall: pass");
+            // A resumed converge whose only preflight failure is the prompt size still runs the
+            // converge check, which stops the run with that reason. The receipt stays failed.
+            let oversized_close =
+                !entered && args.phase == "converge" && preflight_fails_only_prompt_size(&receipt);
+            if !entered && !oversized_close {
                 return Some(fail("resume entry latch did not pass"));
             }
             if let Ok(pin) = super::pipeline_preflight::read_pin(&prompt) {
@@ -1335,8 +1339,28 @@ fn continuation(
                         .invariant("inv-completed-evidence", convergence == ExitCode::Success);
                 }
                 if convergence != ExitCode::Success {
+                    let oversized = fs::read_to_string(&converge_receipt).is_ok_and(|receipt| {
+                        receipt
+                            .lines()
+                            .any(|line| line.starts_with("| prompt-size | fail |"))
+                    });
+                    if oversized {
+                        state.next_action = NextAction::Blocked {
+                            reason: super::pipeline_handback_check::PROMPT_SIZE_REASON.into(),
+                        };
+                        state.revision = state.revision.saturating_add(1);
+                        if let Err(error) = atomic_write(
+                            &path,
+                            &serde_json::to_vec_pretty(&state).unwrap_or_default(),
+                        ) {
+                            return Some(fail(error.to_string()));
+                        }
+                    }
                     println!("{}", state.bounded_status());
                     return Some(convergence);
+                }
+                if oversized_close {
+                    return Some(fail("resume entry latch did not pass"));
                 }
                 let boundary_receipt = root.join(format!("{task}-state-boundary.receipt.md"));
                 let boundary_args = vec![
@@ -1402,7 +1426,12 @@ fn continuation(
                         bytes: state_bytes,
                     },
                 ];
-                if let Err(error) = pipeline::projection_journal::apply(&journal, projections) {
+                let applied =
+                    super::report_capture::guard_run_journal(&journal).and_then(|_held| {
+                        pipeline::projection_journal::apply(&journal, projections)
+                            .map_err(|error| error.to_string())
+                    });
+                if let Err(error) = applied {
                     return Some(fail(format!(
                         "verified progress projection failed: {error}"
                     )));
@@ -1452,6 +1481,13 @@ fn continuation(
                     Ok(mode) => mode.is_some(),
                     Err(error) => return Some(fail(error.to_string())),
                 };
+                let audit = super::converge_check::audit_requirement_for(&worktree, &text, task);
+                if args.phase == "audit" {
+                    if let Some(reason) = super::dispatch::audit_open_refusal(task, &audit) {
+                        eprintln!("gal pipeline: AUDIT refused: {reason}");
+                        return Some(ExitCode::Error);
+                    }
+                }
                 if args.phase == "test" && !bounded {
                     match super::documentation_verification::request_checkpoint(
                         custody.expect("writing entry holds operation custody"),
@@ -1474,7 +1510,7 @@ fn continuation(
                         Ok(false) => {}
                         Err(error) => return Some(fail(error)),
                     }
-                } else if args.phase == "audit" && !bounded {
+                } else if args.phase == "audit" && audit.required && !bounded {
                     if let Err(error) = super::documentation_verification::require_audit_evidence(
                         &worktree, &prompt, &text, task,
                     ) {
@@ -1499,12 +1535,7 @@ fn continuation(
                         "retry limit exhausted; refusing further provider starts",
                     ));
                 }
-                let phases: Vec<&str> = if args.phase == "test" {
-                    vec!["test", "audit"]
-                } else {
-                    vec!["audit"]
-                };
-                for phase in phases {
+                for phase in guarded_phase_list(&args.phase, audit.required) {
                     let route = (phase == args.phase)
                         .then(|| args.route_binding.clone())
                         .flatten();
@@ -1559,7 +1590,7 @@ fn continuation(
                     }
                 }
                 state.phase = "converge".into();
-                if let Some(action) = next_action_after_pass(task, "audit") {
+                if let Some(action) = next_action_after_pass(task, "audit", audit.required) {
                     state.next_action = action;
                 }
                 if let Err(error) = atomic_write(
@@ -2317,6 +2348,11 @@ fn resume_host(
     let judged_phase = state.phase.clone();
     let judged_task = state.task_id.clone();
     let judged = matches!(judged_phase.as_str(), "test" | "audit");
+    // An unreadable prompt leaves AUDIT required.
+    let audit_required = fs::read_to_string(&manifest.prompt).map_or(true, |text| {
+        super::converge_check::audit_requirement_for(&manifest.worktree, &text, &judged_task)
+            .required
+    });
     let verdict = host_consume_then_judge(
         &mut state,
         |state| {
@@ -2359,7 +2395,7 @@ fn resume_host(
                     failure,
                 )?;
             }
-            host_judgment_follow_up(state, &judged_task, &judged_phase, verdict);
+            host_judgment_follow_up(state, &judged_task, &judged_phase, verdict, audit_required);
             Ok(Some(verdict))
         },
         |state| {
@@ -3012,9 +3048,16 @@ fn guarded_host_placement<'a>(
             &derived,
             &manifest.phase,
             &manifest.task,
+            manifest.receipt_format,
         )
         .map_err(|error| {
-            kind.set(Some(PhaseFailure::Format));
+            // A receipt format that predates the tables is no payload problem, so no repair starts.
+            let stale = error.starts_with(super::dispatch::AUDIT_FORMAT_STALE);
+            kind.set(Some(if stale {
+                PhaseFailure::Unclassified
+            } else {
+                PhaseFailure::Format
+            }));
             rejected_host_placement(error)
         })?;
         atomic_write(&manifest.prompt, &rendered)
@@ -3109,6 +3152,9 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .parent()
         .ok_or_else(|| std::io::Error::other("missing parent"))?;
     fs::create_dir_all(parent)?;
+    // A coordinator write holds the operation lock and refuses a retired run.
+    let _held = super::report_capture::guard_state_write(path, bytes)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -5168,15 +5214,25 @@ fn judge_phase_result(
     })
 }
 
+/// The phases one guarded `test` or `audit` resume dispatches in order.
+fn guarded_phase_list(phase: &str, audit_required: bool) -> Vec<&'static str> {
+    match (phase, audit_required) {
+        ("test", true) => vec!["test", "audit"],
+        ("test", false) => vec!["test"],
+        _ => vec!["audit"],
+    }
+}
+
 /// The action that follows a passing `test` or `audit` judgment: a passing
-/// TEST moves on to AUDIT and a passing AUDIT moves on to convergence.
-fn next_action_after_pass(task: &str, phase: &str) -> Option<NextAction> {
+/// TEST moves on to AUDIT when the task needs it and to convergence otherwise,
+/// and a passing AUDIT moves on to convergence.
+fn next_action_after_pass(task: &str, phase: &str, audit_required: bool) -> Option<NextAction> {
     match phase {
-        "test" => Some(NextAction::ResumeTask {
+        "test" if audit_required => Some(NextAction::ResumeTask {
             task_id: task.to_string(),
             phase: "audit".into(),
         }),
-        "audit" => Some(NextAction::StartTask {
+        "test" | "audit" => Some(NextAction::StartTask {
             task_id: task.to_string(),
             phase: "converge".into(),
         }),
@@ -5192,10 +5248,11 @@ fn host_judgment_follow_up(
     task: &str,
     phase: &str,
     verdict: PhaseVerdict,
+    audit_required: bool,
 ) {
     match verdict {
         PhaseVerdict::Pass => {
-            if let Some(action) = next_action_after_pass(task, phase) {
+            if let Some(action) = next_action_after_pass(task, phase, audit_required) {
                 if matches!(&action, NextAction::StartTask { phase, .. } if phase == "converge") {
                     state.phase = "converge".into();
                 }
@@ -5919,6 +5976,7 @@ pub(crate) fn cmd_guarded_pipeline_entry_inner(
         custody.or(owned_custody.as_ref()),
     );
     if let Some(mut observation) = observation {
+        let mut ended = None;
         if parsed.action != ContinuationAction::Status {
             observation.refresh_association();
             let after = read_coordinator();
@@ -5940,13 +5998,86 @@ pub(crate) fn cmd_guarded_pipeline_entry_inner(
                 }
                 _ => {}
             }
+            let association = observation.association();
+            if let (Some(outcome), super::report_capture::RunAssociation::Bound(run)) =
+                (final_outcome(action.as_ref(), decided), association)
+            {
+                ended = Some((run, outcome));
+            }
         }
         observation.finish(
             result,
             json!({"outcome":if result == ExitCode::Success { "accepted" } else { "refused" }}),
         );
+        if let (Some((run, outcome)), Some(repo)) = (ended, worktree.as_ref()) {
+            record_final_outcome(repo, &parsed.prompt, &run, outcome);
+        }
     }
     result
+}
+
+/// True when the only row of a failed preflight receipt that did not pass is the failed
+/// `prompt-size` row.
+fn preflight_fails_only_prompt_size(receipt: &str) -> bool {
+    let mut oversized = false;
+    for line in receipt.lines().filter(|line| line.starts_with("| ")) {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        match (cells.get(1), cells.get(2)) {
+            (Some(&"prompt-size"), Some(&"fail")) => oversized = true,
+            (_, Some(&("fail" | "not-run"))) => return false,
+            _ => {}
+        }
+    }
+    oversized
+}
+
+/// The terminal outcome that a coordinator action gives the run. A resumable stop gives none.
+fn final_outcome(action: Option<&NextAction>, decided: bool) -> Option<&'static str> {
+    match action {
+        Some(NextAction::Complete) => Some("goal-verified"),
+        _ => usage_stop_reason(action).filter(|stop| decided && *stop == "design-defect"),
+    }
+}
+
+/// Saves the terminal record after the last observation, only when a handback check of the same
+/// run already wrote the receipt of the same decision. Otherwise the handback check records it, so
+/// the evidence cutoff never precedes that receipt. Nothing is archived or removed here.
+fn record_final_outcome(repo: &Path, prompt: &Path, run: &str, outcome: &str) {
+    let ready = safe_scope(prompt)
+        .ok()
+        .and_then(|scope| {
+            let receipt = repo
+                .join(".dev/pipeline")
+                .join(scope)
+                .join("pipeline-handback-check.receipt.md");
+            fs::read_to_string(receipt).ok()
+        })
+        .is_some_and(|text| {
+            text.lines()
+                .any(|line| line.strip_prefix("decision: ") == Some(outcome))
+                && super::report_capture::handback_observed(repo, run, &text)
+                    .is_ok_and(|observed| observed)
+        });
+    if !ready {
+        println!("terminal_record: deferred to pipeline-handback-check");
+        println!("run_id: {run}");
+        return;
+    }
+    if let Err(error) = super::report_capture::record_pipeline_terminal(repo, prompt, run, outcome)
+    {
+        eprintln!("pipeline terminal record failed: {error}");
+        eprintln!("run_id: {run}");
+        eprintln!("retry: gal pipeline-handback-check {}", prompt.display());
+        return;
+    }
+    let identity = super::report_capture::ArchiveIdentity::Run(run.to_owned());
+    if super::report_capture::verify_run_archive(repo, &identity).is_err() {
+        println!("terminal_record: saved without an evidence ZIP");
+        println!(
+            "retry: gal finalize-check {} --archive --boundary pipeline-terminal --run {run}",
+            prompt.display()
+        );
+    }
 }
 
 /// What a coordinator `Blocked` reason means for the pipeline operation.
@@ -5972,6 +6103,9 @@ fn classify_blocked_reason(reason: &str) -> BlockedReason {
     match reason {
         "retry-limit-exhausted" => BlockedReason::Stops("retry-ceiling"),
         "security-or-protected-path-finding" => BlockedReason::Stops("security-protected-path"),
+        super::pipeline_handback_check::PROMPT_SIZE_REASON => {
+            BlockedReason::Stops(super::pipeline_handback_check::PROMPT_SIZE_REASON)
+        }
         "boundary-violation" | "boundary-widening-recheck-failed" => {
             BlockedReason::Stops("boundary-scope-decision")
         }
@@ -6183,7 +6317,7 @@ fn guarded_pipeline_entry(
 
     let journal = root.join("projection-journal.json");
     if journal.exists() {
-        if let Err(e) = pipeline::projection_journal::recover(&journal) {
+        if let Err(e) = super::report_capture::recover_run_journal(&journal) {
             return fail(format!("pending projection journal recovery failed: {e}"));
         }
         let recovered_prompt = match fs::read(&canonical_prompt) {
@@ -7747,6 +7881,7 @@ mod tests {
             snapshot_sha256: None,
             worktree_status_sha256: None,
             worktree_diff_sha256: None,
+            receipt_format: Some(crate::commands::dispatch::AUDIT_RECEIPT_FORMAT),
         }
     }
 
@@ -7964,7 +8099,7 @@ mod tests {
                     &task,
                     AttemptCloseMode::HostConsumed,
                 );
-                host_judgment_follow_up(state, &task, "audit", verdict);
+                host_judgment_follow_up(state, &task, "audit", verdict, true);
                 Ok(Some(verdict))
             },
             |state| {
@@ -8018,7 +8153,7 @@ mod tests {
                 &task,
                 AttemptCloseMode::HostConsumed,
             );
-            host_judgment_follow_up(&mut state, &task, phase, verdict);
+            host_judgment_follow_up(&mut state, &task, phase, verdict, true);
             assert!(
                 !matches!(&state.next_action, NextAction::ResumeTask { phase: p, .. } if p == phase),
                 "{marker}: {:?}",
@@ -8026,11 +8161,39 @@ mod tests {
             );
         }
         assert_eq!(
-            next_action_after_pass(&fixture_task_id(), "test"),
+            next_action_after_pass(&fixture_task_id(), "test", true),
             Some(NextAction::ResumeTask {
                 task_id: fixture_task_id(),
                 phase: "audit".into()
             })
+        );
+    }
+
+    #[test]
+    fn unified_audit_dispatch_passing_test_converges_when_audit_is_not_required() {
+        let task = fixture_task_id();
+        assert_eq!(guarded_phase_list("test", false), ["test"]);
+        assert_eq!(guarded_phase_list("test", true), ["test", "audit"]);
+        assert_eq!(guarded_phase_list("audit", true), ["audit"]);
+        assert_eq!(
+            next_action_after_pass(&task, "test", false),
+            Some(NextAction::StartTask {
+                task_id: task.clone(),
+                phase: "converge".into()
+            })
+        );
+
+        let mut state = host_verdict_state(&task);
+        state.phase = "test".into();
+        state.active_attempt = None;
+        host_judgment_follow_up(&mut state, &task, "test", PhaseVerdict::Pass, false);
+        assert_eq!(state.phase, "converge");
+        assert_eq!(
+            state.next_action,
+            NextAction::StartTask {
+                task_id: task,
+                phase: "converge".into()
+            }
         );
     }
 
@@ -8045,6 +8208,7 @@ mod tests {
             ("executor-failure:audit", Some("gal-defect")),
             ("design-defect:gate", Some("design-defect")),
             ("retry-limit-exhausted", Some("retry-ceiling")),
+            ("prompt-size-exceeded", Some("prompt-size-exceeded")),
             ("something-else", None),
         ] {
             assert_eq!(
@@ -8131,6 +8295,8 @@ mod tests {
             include_str!("pipeline_driver.rs"),
             include_str!("../../../pipeline/src/coordinator.rs"),
         ] {
+            // A working tree with CRLF line endings must split at the same place as a LF one.
+            let source = source.replace("\r\n", "\n");
             let product = source.split("#[cfg(test)]\nmod tests").next().unwrap();
             for site in product.split("NextAction::Blocked {").skip(1) {
                 let body = site.split('}').next().unwrap_or_default();
@@ -8317,6 +8483,52 @@ mod tests {
             host_resume_failure(&uncertain, "test", Some(PhaseFailure::Format)),
             HostCloseFailure::Kind(PhaseFailure::Unclassified)
         );
+    }
+
+    #[test]
+    fn unified_audit_scope_recovery_of_an_older_attempt_stops_without_format_repair() {
+        use super::super::dispatch::PhaseFailure;
+        use super::super::format_repair::RepairInvocation;
+        let root = TempDir::new().unwrap();
+        let task = tid(12);
+        let snapshot = format!(
+            "# Plan\n\n## Tasks\n\n- [ ] {task} — older attempt\n\n## Test Results\n\n## Review Results\n"
+        );
+        let receipt = format!("### [{task}] 2026-12-02\n\n<!-- AUDIT_REVIEW: CLEAR -->\n");
+        let mut manifest = guarded_placement_manifest(root.path());
+        manifest.task = task.clone();
+        manifest.phase = "audit".into();
+        manifest.receipt_format = None;
+        let mut repair = Some(RepairInvocation {
+            invocation_id: "older-attempt".into(),
+            next_round: 1,
+        });
+        let kind = std::cell::Cell::new(None);
+        let mut placement =
+            guarded_host_placement(&manifest, snapshot.as_bytes(), &mut repair, &kind);
+        let error = placement(receipt.as_bytes()).unwrap_err();
+        drop(placement);
+        assert_eq!(
+            error.outcome,
+            dispatch::run::HostAttemptPlacementOutcome::RejectedBeforeWrite
+        );
+        assert!(
+            format!("{error:?}").contains(super::super::dispatch::AUDIT_FORMAT_STALE),
+            "{error:?}"
+        );
+        // The stop is no payload problem, so the format repair does not start again.
+        assert_eq!(kind.take(), Some(PhaseFailure::Unclassified));
+        assert_eq!(repair.as_ref().map(|r| r.next_round), Some(1));
+        assert!(!manifest.prompt.exists());
+
+        // An attempt that this binary opened keeps the format repair of a malformed receipt.
+        manifest.receipt_format = Some(crate::commands::dispatch::AUDIT_RECEIPT_FORMAT);
+        let kind = std::cell::Cell::new(None);
+        let mut current =
+            guarded_host_placement(&manifest, snapshot.as_bytes(), &mut repair, &kind);
+        assert!(current(receipt.as_bytes()).is_err());
+        drop(current);
+        assert_eq!(kind.take(), Some(PhaseFailure::Format));
     }
 
     #[test]
@@ -8694,5 +8906,311 @@ mod tests {
             backfill_disposition(2),
             FailureDisposition::ExecutorFailureStop
         );
+    }
+
+    #[test]
+    fn unified_prompt_size_only_a_lone_size_failure_lets_a_resumed_converge_go_on() {
+        let receipt = |rows: &[(&str, &str)]| {
+            let mut text = String::from(
+                "overall: fail\n\n| check | state | command | summary |\n| --- | --- | --- | --- |\n",
+            );
+            for (name, state) in rows {
+                text.push_str(&format!("| {name} | {state} | — | detail |\n"));
+            }
+            text
+        };
+        let alone = receipt(&[
+            ("tasks", "pass"),
+            ("advice", "advisory"),
+            ("prompt-size", "fail"),
+        ]);
+        assert!(super::preflight_fails_only_prompt_size(&alone));
+        for rows in [
+            &[("prompt-size", "fail"), ("workflow-not-done", "fail")][..],
+            &[("wrong-plan-guard", "not-run"), ("prompt-size", "fail")],
+            &[("workflow-not-done", "fail"), ("prompt-size", "pass")],
+            &[("prompt-size", "pass")],
+            &[],
+        ] {
+            assert!(
+                !super::preflight_fails_only_prompt_size(&receipt(rows)),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_prompt_size_a_resumed_converge_stops_with_the_size_reason() {
+        let _guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let repo = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let task = fixture_task_id();
+        let write = |path: &str, body: &str| {
+            let target = repo.path().join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, body).unwrap();
+        };
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=no-hooks-here",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let probe = task.replacen('T', "TP", 1);
+        let prompt_body = |workflow: &str| {
+            let body = format!(
+                "# Plan Prompt: Size\n\n## Tasks\n\n- [ ] {task} — Task goal description.\n  - **Verification Impact**: {{\"contract_docs\":false,\"code_logic\":true,\"cli_surface\":false,\"cross_boundary\":false}}\n  - **Files**: `src/size.rs`\n  - Change: Close the task.\n  - Acceptance: The task closes.\n\n## Status\n\nWorkflow: {workflow}\nCurrent Task: {task}\nTask Final Commit: —\n\n## Review Results\n\n## Verification Map\n\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {task} | unit | cargo test -p gal-cli size | pass | TESTER | test output |\n\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {probe} | unit | Size probe | {task} |\n\n## Debug Log\n\n"
+            );
+            let padding = super::super::prompt_check::PROMPT_RUNTIME_LIMIT + 1 - body.len();
+            body + &"x".repeat(padding)
+        };
+        let prompt = ".dev/plans/size.prompt.md";
+        write(".gitignore", ".dev/pipeline/\n");
+        write(
+            ".dev/state.md",
+            "# State\n\n| size | .dev/plans/size.prompt.md |\n",
+        );
+        write(".dev/plans/size.md", "# Plan: Size\n");
+        write(prompt, &prompt_body("IMPLEMENT"));
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+
+        let root = repo.path().join(".dev/pipeline/size");
+        std::fs::create_dir_all(&root).unwrap();
+        let coordinator = root.join("coordinator.json");
+        let converge_receipt = root.join(format!("{task}-converge.receipt.md"));
+        let worktree = std::fs::canonicalize(repo.path()).unwrap();
+        let executable = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let binding = super::coordinator_execution_binding("size", &worktree, &executable).unwrap();
+        let arrange = |workflow: &str| {
+            write(prompt, &prompt_body(workflow));
+            let hash = super::digest(&std::fs::read(repo.path().join(prompt)).unwrap());
+            let mut state = CoordinatorState::new_legacy("size", &hash, &task, "converge");
+            state.profile = ContinuationProfile::CodexStopV1;
+            state.guarded_entry(binding.clone()).unwrap();
+            state.revision = 1;
+            state.next_action = NextAction::StartTask {
+                task_id: task.clone(),
+                phase: "converge".into(),
+            };
+            std::fs::write(&coordinator, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+            let _ = std::fs::remove_file(&converge_receipt);
+        };
+        let resume = || {
+            let args = [
+                "pipeline",
+                "--require-codex-stop-v1",
+                prompt,
+                "--resume",
+                "--task",
+                &task,
+                "--phase",
+                "converge",
+            ]
+            .map(str::to_owned);
+            let exit = super::super::dispatch::cmd_pipeline(&args);
+            let state: CoordinatorState =
+                serde_json::from_slice(&std::fs::read(&coordinator).unwrap()).unwrap();
+            let preflight: String = std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("resume-preflight-")
+                })
+                .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+                .collect();
+            (exit, state, preflight)
+        };
+        let saved: Vec<_> = ["HOME", "USERPROFILE"]
+            .map(|name| (name, std::env::var_os(name)))
+            .into();
+        let old = std::env::current_dir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("USERPROFILE", home.path());
+        std::env::set_current_dir(repo.path()).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Another failed preflight row keeps the stop of the entry latch.
+            arrange("DONE");
+            let (exit, state, preflight) = resume();
+            assert_ne!(exit, super::ExitCode::Success);
+            assert!(preflight.contains("| prompt-size | fail |"), "{preflight}");
+            assert!(!converge_receipt.exists(), "{preflight}");
+            assert!(
+                !matches!(state.next_action, NextAction::Blocked { .. }),
+                "{state:?}"
+            );
+            for entry in std::fs::read_dir(&root).unwrap().flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("resume-preflight-")
+                {
+                    std::fs::remove_file(entry.path()).unwrap();
+                }
+            }
+
+            arrange("IMPLEMENT");
+            let (exit, state, preflight) = resume();
+            assert_ne!(exit, super::ExitCode::Success);
+            assert!(preflight.contains("overall: fail"), "{preflight}");
+            let receipt = std::fs::read_to_string(&converge_receipt)
+                .unwrap_or_else(|error| panic!("{error}: {preflight}"));
+            assert!(
+                receipt.contains("overall: fail")
+                    && receipt.contains("human-required reason prompt-size-exceeded"),
+                "{receipt}"
+            );
+            assert_eq!(
+                state.next_action,
+                NextAction::Blocked {
+                    reason: "prompt-size-exceeded".into()
+                },
+                "{preflight}"
+            );
+        }));
+        std::env::set_current_dir(old).unwrap();
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn report_lifecycle_driver_records_the_terminal_without_archiving() {
+        use super::super::report_capture::{
+            associate_run, request_terminal_archive, ArchiveIdentity,
+        };
+        let blocked = |reason: &str| NextAction::Blocked {
+            reason: reason.into(),
+        };
+        let design = blocked("design-defect:gate=contract");
+        assert_eq!(final_outcome(Some(&design), true), Some("design-defect"));
+        assert_eq!(final_outcome(Some(&design), false), None);
+        assert_eq!(
+            final_outcome(Some(&NextAction::Complete), false),
+            Some("goal-verified")
+        );
+        for resumable in [
+            "retry-limit-exhausted",
+            "executor-failure:test",
+            "format-repair:test",
+            "security-or-protected-path-finding",
+        ] {
+            assert_eq!(final_outcome(Some(&blocked(resumable)), true), None);
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            assert!(std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::create_dir_all(root.join(".dev/plans")).unwrap();
+        let prompt = root.join(".dev/plans/driver.prompt.md");
+        std::fs::write(&prompt, "# Driver\n").unwrap();
+        let receipt = root.join(".dev/pipeline/driver/preflight.receipt.md");
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(&receipt, "run_id: driver-run\n").unwrap();
+        let common = super::super::usage::git_common_dir_in(&root).unwrap();
+        associate_run(&common, &receipt, "driver-run", "op-00000000000000d1").unwrap();
+
+        let recorded = || {
+            pipeline::report::EvidenceStore::open(&common)
+                .unwrap()
+                .read("driver-run", "pipeline-terminal")
+        };
+        // Without a handback receipt of the same decision the driver records nothing.
+        record_final_outcome(&root, &prompt, "driver-run", "design-defect");
+        assert!(recorded().is_err());
+        let handback = receipt.with_file_name("pipeline-handback-check.receipt.md");
+        let observe = |run: &str, event_id: &str, text: &str| {
+            let content = serde_json::json!({"request":{"command":"pipeline-handback-check"},
+                "detail":{"receipt_text":text}});
+            pipeline::report::EvidenceStore::open(&common)
+                .unwrap()
+                .publish(&pipeline::report::EvidenceRecord {
+                    schema_version: 1,
+                    event_id: event_id.into(),
+                    operation_id: "op-00000000000000d2".into(),
+                    run_id: run.into(),
+                    plan_generation: None,
+                    task_id: None,
+                    attempt_id: None,
+                    parent_attempt_id: None,
+                    phase: "pipeline".into(),
+                    source_kind: "transition".into(),
+                    source_version: "1".into(),
+                    recorded_at_unix_ms: 1,
+                    content_hash: pipeline::usage::digest_bytes(
+                        &serde_json::to_vec(&content).unwrap(),
+                    ),
+                    content,
+                })
+                .unwrap();
+        };
+        std::fs::write(&handback, "decision: continue\n").unwrap();
+        observe("driver-run", "continued", "decision: continue\n");
+        record_final_outcome(&root, &prompt, "driver-run", "design-defect");
+        assert!(recorded().is_err());
+        // A receipt that only another run observed does not belong to this run.
+        std::fs::write(&handback, "decision: design-defect\n").unwrap();
+        observe("earlier-run", "earlier", "decision: design-defect\n");
+        record_final_outcome(&root, &prompt, "driver-run", "design-defect");
+        assert!(recorded().is_err());
+        observe("driver-run", "stopped", "decision: design-defect\n");
+        record_final_outcome(&root, &prompt, "driver-run", "design-defect");
+        assert_eq!(recorded().unwrap().content["outcome"], "design-defect");
+        let evidences = root.join(".dev/reports/evidences");
+        assert!(!evidences.exists());
+        assert!(receipt.exists());
+
+        // The archive did not follow the record, so it is requested.
+        let identity = ArchiveIdentity::Run("driver-run".into());
+        let (archive, cleanup) =
+            request_terminal_archive(&root, &prompt, &identity, false).unwrap();
+        assert!(cleanup.incomplete.is_empty(), "{:?}", cleanup.incomplete);
+        assert!(archive.path.is_file());
+        assert!(!receipt.exists());
+        assert_eq!(std::fs::read_dir(&evidences).unwrap().count(), 1);
     }
 }

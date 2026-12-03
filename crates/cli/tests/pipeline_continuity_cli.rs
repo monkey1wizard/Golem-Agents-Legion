@@ -2399,6 +2399,33 @@ fn main() {
                         "a".repeat(64), "b".repeat(40)
                     ));
                 }
+                if path.contains("-audit.receipt.md") {
+                    // An AUDIT receipt lists a PASS row for every file the task changed.
+                    let prompt_text = stdin_content
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Source prompt: "))
+                        .and_then(|prompt| std::fs::read_to_string(prompt.trim()).ok())
+                        .unwrap_or_default();
+                    let commit = |label: &str| {
+                        prompt_text
+                            .lines()
+                            .rev()
+                            .find_map(|line| line.trim_end().strip_prefix(label))
+                            .map(|value| value.trim().to_owned())
+                            .filter(|value| value.len() >= 7 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                    };
+                    if let (Some(base), Some(last)) = (commit("Task Base Commit:"), commit("Task Final Commit:")) {
+                        let listing = std::process::Command::new("git")
+                            .args(["diff", "--name-only", "-z", "--no-renames", &base, &last])
+                            .output()
+                            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                            .unwrap_or_default();
+                        content.push_str("\n| File | Verdict | Note |\n| --- | --- | --- |\n");
+                        for file in listing.split('\0').filter(|name| !name.is_empty()) {
+                            content.push_str(&format!("| {file} | PASS | fixture |\n"));
+                        }
+                    }
+                }
                 let _ = std::fs::write(path, content);
             }
         }
@@ -3403,7 +3430,7 @@ fn empty_criterion_binding_preserves_test_and_audit_spec_digests() {
         ),
         (
             "audit",
-            "784d890225968e34f4a9f8bca6245aff8bcc433ecda8f80281eacdbdd911d4d2",
+            "10de31674af983f1590cb42a784925645629f51f3e128dea6b102bb936051a3f",
         ),
     ] {
         let input = TaskSpecInput {
@@ -3926,6 +3953,12 @@ impl HostDriverFixture {
     /// Open a host attempt for `phase` and write `receipt` as the host result. A TEST or
     /// AUDIT phase without an explicit receipt gets a passing result with valid evidence.
     fn open_phase_with_receipt(phase: &str, receipt: Option<String>) -> Self {
+        Self::open_phase_seeded(phase, receipt, None)
+    }
+
+    /// Like `open_phase_with_receipt`. `history` adds earlier evidence lines to the review
+    /// results and binds the coordinator to the run of the preflight receipt.
+    fn open_phase_seeded(phase: &str, receipt: Option<String>, history: Option<&str>) -> Self {
         let repo = TempDir::new().unwrap();
         let root = fs::canonicalize(repo.path()).unwrap();
         let prompt = root.join(".dev/plans/host-driver.prompt.md");
@@ -3938,12 +3971,12 @@ impl HostDriverFixture {
             ""
         };
         fs::write(&prompt, format!(
-            "# Host driver\n\n## Tasks\n\n- [ ] {} — Update implementation.\n  - **Files**: `implementation.txt`\n{acceptance}\n## Test Results\n\n## Review Results\n",
-            task(1))).unwrap();
+            "# Host driver\n\n## Tasks\n\n- [ ] {} — Update implementation.\n  - **Files**: `implementation.txt`\n{acceptance}\n## Test Results\n\n## Review Results\n{}",
+            task(1), history.unwrap_or_default())).unwrap();
         fs::write(root.join("implementation.txt"), "before\n").unwrap();
         fs::write(
             root.join(".gitignore"),
-            ".dev/pipeline/\nhome/\ncustom/\ntarget/\n",
+            ".dev/pipeline/\n.dev/reports/\nhome/\ncustom/\ntarget/\nhistory-*.log\n",
         )
         .unwrap();
         if matches!(phase, "test" | "audit") {
@@ -4029,7 +4062,16 @@ impl HostDriverFixture {
         state.claim_attempt("driver-attempt".into()).unwrap();
         state.bind_process(999999, None).unwrap();
         let coordinator = scope.join("coordinator.json");
-        fs::write(&coordinator, serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut bytes = serde_json::to_vec(&state).unwrap();
+        if history.is_some() {
+            let mut saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            saved["accounting_run"] = serde_json::json!({
+                "version":1, "run_id":"run-host", "canonical_worktree":root,
+                "plan_scope":"host-driver", "host_session":null, "host_window":null
+            });
+            bytes = serde_json::to_vec(&saved).unwrap();
+        }
+        fs::write(&coordinator, bytes).unwrap();
         if matches!(phase, "test" | "audit") {
             let task_scope = scope.join(task(1));
             fs::create_dir_all(&task_scope).unwrap();
@@ -4118,6 +4160,11 @@ impl HostDriverFixture {
                 task(1)
             ),
         });
+        let receipt = if phase == "audit" {
+            format!("{receipt}{}", common::audit_receipt_tables(&root, &prompt))
+        } else {
+            receipt
+        };
         fs::write(manifest.receipt_path.as_ref().unwrap(), receipt).unwrap();
         if phase == "implement" {
             fs::write(root.join("implementation.txt"), "after\n").unwrap();
@@ -7075,4 +7122,995 @@ fn guarded_goal_ends_operation_once() {
         output.status.success() || stderr.contains("orchestrator-receipt.json"),
         "{stderr}"
     );
+}
+
+#[test]
+fn report_terminal_retired_run_keeps_documentation_state_and_preflight_starts_anew() {
+    let (repo, prompt, task) = documentation_fixture();
+    let root = repo.path().join(".dev/pipeline/documentation");
+    let output = documentation_test_entry(repo.path(), &prompt, &task);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state = fs::read(root.join("documentation-state.json")).unwrap();
+    let action = fs::read(root.join("documentation-action.json")).unwrap();
+    let receipt = documentation_receipt(repo.path(), 0);
+    fs::write(
+        root.join("orchestrator-receipt.json"),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    let content = serde_json::json!({"run_id":"documentation-run"});
+    pipeline::report::EvidenceStore::open(&repo.path().join(".git"))
+        .unwrap()
+        .publish(&pipeline::report::EvidenceRecord {
+            schema_version: 1,
+            event_id: "pipeline-terminal".into(),
+            operation_id: "fixture".into(),
+            run_id: "documentation-run".into(),
+            plan_generation: None,
+            task_id: None,
+            attempt_id: None,
+            parent_attempt_id: None,
+            phase: "pipeline".into(),
+            source_kind: "pipeline-terminal".into(),
+            source_version: "1".into(),
+            recorded_at_unix_ms: 0,
+            content_hash: hash(&serde_json::to_vec(&content).unwrap()),
+            content,
+        })
+        .unwrap();
+    let output = documentation_test_entry(repo.path(), &prompt, &task);
+    assert!(!output.status.success());
+    assert_refused_for(&output, "pipeline run is retired");
+    assert_eq!(
+        fs::read(root.join("documentation-state.json")).unwrap(),
+        state
+    );
+    assert_eq!(
+        fs::read(root.join("documentation-action.json")).unwrap(),
+        action
+    );
+    assert!(!root
+        .join(&task)
+        .join("documentation-accepted.json")
+        .exists());
+
+    let path = root.join("preflight.receipt.md");
+    let output = Command::new(test_gal_exe())
+        .current_dir(repo.path())
+        .env("HOME", repo.path().join("home"))
+        .env("USERPROFILE", repo.path().join("home"))
+        .args([
+            "pipeline-preflight",
+            prompt.to_str().unwrap(),
+            "--receipt",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    let runs: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("run_id: "))
+        .collect();
+    assert_eq!(
+        runs.len(),
+        1,
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_ne!(runs[0], "documentation-run");
+}
+
+#[test]
+fn report_entry_repair_links_the_refusal_chain_to_the_run() {
+    let (repo, prompt, _task) = documentation_fixture();
+    let ready = fs::read_to_string(&prompt).unwrap();
+    // The check command would leave a Git setting behind if anything ran it.
+    let marker = "`git config --local fixture.ran yes`";
+    let ready = ready.replace(
+        "## Status",
+        &format!("## Preconditions\n\n| ID | Requirement | Check command | Expected result | How to satisfy |\n| --- | --- | --- | --- | --- |\n| PC-01 | Setting | {marker} | exit 0 | Retry |\n\n## Status"),
+    );
+    let blocked = ready.replace("## Test Plan", "## Notes");
+    fs::write(&prompt, &blocked).unwrap();
+    let root = repo.path().join(".dev/pipeline/documentation");
+    let receipt = root.join("preflight.receipt.md");
+    // This chain starts unbound, so the receipt that pins the fixture run goes away.
+    fs::remove_file(&receipt).unwrap();
+    let evidence_entries = || -> std::collections::BTreeSet<String> {
+        fs::read_dir(repo.path().join(".git/gal/evidence/v1"))
+            .unwrap()
+            .map(|item| item.unwrap())
+            .filter(|item| item.file_type().unwrap().is_dir())
+            .map(|item| item.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let existing = evidence_entries();
+    let preflight = |target: &Path, extra: &[&str]| {
+        let output = Command::new(test_gal_exe())
+            .current_dir(repo.path())
+            .env("HOME", repo.path().join("home"))
+            .env("USERPROFILE", repo.path().join("home"))
+            .args(["pipeline-preflight", target.to_str().unwrap()])
+            .args(extra)
+            .output()
+            .unwrap();
+        let id = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("entry_operation_id: "))
+            .map(str::to_owned);
+        (output, id)
+    };
+    let evidence = repo.path().join("home/refusal.json");
+    fs::create_dir_all(evidence.parent().unwrap()).unwrap();
+    let mut observed = serde_json::json!({
+        "schema_version": 1,
+        "prompt_sha256": hash(blocked.as_bytes()),
+        "worktree": repo.path(),
+        "plan_scope": "documentation",
+        "reason": "PC-01 is unmet",
+        "rows": [{"id":"PC-01","command":marker,"expected":"exit 0","status":"observed","exit_status":1,"stdout":"","stderr":"denied"}]
+    });
+    fs::write(&evidence, serde_json::to_vec(&observed).unwrap()).unwrap();
+    let refusal = ["--precondition-refusal", evidence.to_str().unwrap()];
+
+    let (output, precondition) = preflight(&prompt, &refusal);
+    assert!(!output.status.success());
+    let precondition = precondition.expect("a recorded refusal prints its id");
+    assert!(!receipt.exists());
+    let store = pipeline::report::EvidenceStore::open(&repo.path().join(".git")).unwrap();
+    let entry = |operation: &str| format!("entry-{}", operation.strip_prefix("op-").unwrap());
+    let recorded = store
+        .read(
+            &entry(&precondition),
+            &format!("{precondition}-preflight-entry"),
+        )
+        .unwrap();
+    assert_eq!(recorded.content["kind"], "precondition-refusal");
+    assert_eq!(recorded.content["evidence"], observed);
+    // No run and no association appear: every new evidence directory belongs to an entry.
+    for name in evidence_entries().difference(&existing) {
+        assert!(
+            name.starts_with("entry-") && !name.starts_with("entry-scope-"),
+            "{name}"
+        );
+    }
+    observed["rows"][0]["command"] = serde_json::json!("`git status`");
+    fs::write(&evidence, serde_json::to_vec(&observed).unwrap()).unwrap();
+    let (output, rejected) = preflight(&prompt, &refusal);
+    assert!(rejected.is_none());
+    assert_refused_for(&output, "precondition refusal rejected");
+
+    let (output, first) = preflight(&prompt, &[]);
+    assert!(!output.status.success());
+    let first = first.expect("a refused preflight prints its id");
+    let chain = ["--entry-operation", first.as_str()];
+    let (output, second) = preflight(&prompt, &chain);
+    assert!(!output.status.success());
+    let second = second.expect("a refused attempt prints its id");
+    let before = fs::read(&receipt).unwrap();
+
+    let unknown = ["--entry-operation", "op-0000000000000000"];
+    let (output, id) = preflight(&prompt, &unknown);
+    assert!(id.is_none());
+    assert_refused_for(&output, "has no recorded preflight entry");
+    let other = prompt.with_file_name("other.prompt.md");
+    fs::write(&other, &ready).unwrap();
+    let (output, id) = preflight(&other, &chain);
+    assert!(id.is_none());
+    assert_refused_for(&output, "another worktree or plan scope");
+    assert!(!repo.path().join(".dev/pipeline/other").exists());
+    let content = serde_json::json!({});
+    store
+        .publish(&pipeline::report::EvidenceRecord {
+            schema_version: 1,
+            event_id: "pipeline-terminal".into(),
+            operation_id: precondition.clone(),
+            run_id: entry(&precondition),
+            plan_generation: None,
+            task_id: None,
+            attempt_id: None,
+            parent_attempt_id: None,
+            phase: "pipeline".into(),
+            source_kind: "pipeline-terminal".into(),
+            source_version: "1".into(),
+            recorded_at_unix_ms: 0,
+            content_hash: hash(&serde_json::to_vec(&content).unwrap()),
+            content,
+        })
+        .unwrap();
+    fs::write(&prompt, &ready).unwrap();
+    let (output, id) = preflight(&prompt, &["--entry-operation", &precondition]);
+    assert!(id.is_none());
+    assert_refused_for(&output, "is closed");
+    assert_eq!(fs::read(&receipt).unwrap(), before);
+
+    let (output, repair) = preflight(&prompt, &chain);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let repair = repair.expect("a passing attempt prints its id");
+    let text = fs::read_to_string(&receipt).unwrap();
+    let run = text
+        .lines()
+        .find_map(|line| line.strip_prefix("run_id: "))
+        .unwrap();
+    let linked = store.read(run, &format!("{first}-entry-chain")).unwrap();
+    assert_eq!(
+        linked.content["members"],
+        serde_json::json!([first, second, repair])
+    );
+    for (root, why) in [(&first, "already bound"), (&second, "not the root")] {
+        let (output, id) = preflight(&prompt, &["--entry-operation", root]);
+        assert!(id.is_none());
+        assert_refused_for(&output, why);
+    }
+    assert_eq!(fs::read_to_string(&receipt).unwrap(), text);
+    let ran = Command::new("git")
+        .current_dir(repo.path())
+        .args(["config", "--local", "--get", "fixture.ran"])
+        .output()
+        .unwrap();
+    assert!(!ran.status.success());
+}
+
+/// A guarded run at `goal` with the receipt, association and coordinator that a handback check
+/// ends. A run that is not `complete` has one open task.
+fn lifecycle_goal_fixture(complete: bool) -> (TempDir, PathBuf) {
+    let repo = TempDir::new().unwrap();
+    lifecycle_base_commit(repo.path());
+    let prompt = lifecycle_goal_scope(repo.path(), &repo.path().join(".git"), complete);
+    (repo, prompt)
+}
+
+/// A repository on `main` with the ignore rules of a pipeline run.
+fn lifecycle_base_commit(root: &Path) {
+    init_git_repo(root);
+    fs::write(root.join(".gitignore"), ".dev/pipeline/\n.dev/reports/\n").unwrap();
+    lifecycle_git(root, &["add", ".gitignore"]);
+    lifecycle_git(root, &["commit", "-q", "-m", "base"]);
+    lifecycle_git(root, &["branch", "-M", "main"]);
+}
+
+fn lifecycle_git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Writes the `goal` plan, scope files and association of one guarded run at `worktree`, and
+/// returns the prompt path. `common` is the Git common directory.
+fn lifecycle_goal_scope(worktree: &Path, common: &Path, complete: bool) -> PathBuf {
+    let head = lifecycle_git(worktree, &["rev-parse", "HEAD"]);
+    let task_id = fixture_task_id();
+    let plans = worktree.join(".dev/plans");
+    fs::create_dir_all(&plans).unwrap();
+    let prompt = plans.join("goal.prompt.md");
+    let tasks = if complete {
+        format!("- [x] {task_id} work *({head})*\n\n## Status\nCurrent Task: —\n")
+    } else {
+        format!("- [ ] {task_id} work\n\n## Status\nCurrent Task: {task_id}\nTest Retry Count: 0\n")
+    };
+    fs::write(&prompt, format!("# fixture\n\n## Tasks\n{tasks}")).unwrap();
+    fs::write(plans.join("goal.md"), "# goal\n").unwrap();
+    fs::write(worktree.join(".dev/mistake-register.md"), "# Mistakes\n").unwrap();
+    let root = worktree.join(".dev/pipeline/goal");
+    fs::create_dir_all(&root).unwrap();
+    if complete {
+        fs::write(
+            root.join("goal-verification.receipt.md"),
+            format!(
+                "prompt_path: {}\nprompt_sha256: {}\nhead: {head}\nverdict: VERIFIED\nchecked_tasks: {task_id}\nmust_have_1: cargo test passed\ncommand: cargo test\n",
+                fs::canonicalize(&prompt).unwrap().display(),
+                hash(&fs::read(&prompt).unwrap()),
+            ),
+        )
+        .unwrap();
+    }
+    let mut state = CoordinatorState::new_legacy("goal", "prompt", &task_id, "audit");
+    let digest = bind_fixture(&mut state, worktree);
+    state
+        .activate_codex_stop_v1("activation-digest".into())
+        .unwrap();
+    let binding = state.execution_binding.clone().unwrap();
+    let mut coordinator = serde_json::to_value(&state).unwrap();
+    coordinator["accounting_run"] = serde_json::json!({
+        "version":1, "run_id":"guarded-run",
+        "canonical_worktree":fs::canonicalize(worktree).unwrap(),
+        "plan_scope":"goal", "host_session":null, "host_window":null
+    });
+    fs::write(root.join("coordinator.json"), coordinator.to_string()).unwrap();
+    let coordinator_path = fs::canonicalize(root.join("coordinator.json"))
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    fs::write(
+        root.join("preflight.receipt.md"),
+        format!(
+            "host: codex\ndispatch_mode: routed\nbinding_scope: coordinator:goal\nexecution_binding_sha256: {digest}\nexecutable_path: {}\nexecutable_sha256: {}\nplan_scope: goal\ncoordinator_path: {coordinator_path}\nrun_id: guarded-run\n",
+            binding.executable_path, binding.executable_sha256,
+        ),
+    )
+    .unwrap();
+    let scope = fs::canonicalize(&root).unwrap();
+    let location = hash(scope.to_string_lossy().as_bytes());
+    let content = serde_json::json!({"run_id":"guarded-run"});
+    pipeline::report::EvidenceStore::open(common)
+        .unwrap()
+        .publish(&pipeline::report::EvidenceRecord {
+            schema_version: 1,
+            event_id: "run-association".into(),
+            operation_id: "op-00000000000000c2".into(),
+            run_id: format!("entry-scope-{}", &location[..24]),
+            plan_generation: None,
+            task_id: None,
+            attempt_id: None,
+            parent_attempt_id: None,
+            phase: "pipeline".into(),
+            source_kind: "run-association".into(),
+            source_version: "1".into(),
+            recorded_at_unix_ms: 1,
+            content_hash: hash(&serde_json::to_vec(&content).unwrap()),
+            content,
+        })
+        .unwrap();
+    prompt
+}
+
+fn lifecycle_handback(
+    repo: &Path,
+    prompt: &Path,
+    extra: &[&str],
+) -> (std::process::Output, PathBuf) {
+    let receipt = repo.join(".dev/pipeline/goal/pipeline-handback-check.receipt.md");
+    let output = Command::new(test_gal_exe())
+        .current_dir(repo)
+        .args([
+            "pipeline-handback-check",
+            prompt.to_str().unwrap(),
+            "--receipt",
+            receipt.to_str().unwrap(),
+        ])
+        .args(extra)
+        .output()
+        .unwrap();
+    (output, receipt)
+}
+
+fn lifecycle_zip_count(repo: &Path) -> usize {
+    fs::read_dir(repo.join(".dev/reports/evidences"))
+        .map(|files| files.count())
+        .unwrap_or(0)
+}
+
+/// The cutoff of the saved terminal record and the latest time of any other record of the run.
+fn lifecycle_cutoff(repo: &Path) -> (String, u64, u64) {
+    let store = pipeline::report::EvidenceStore::open(&repo.join(".git")).unwrap();
+    let terminal = store.read("guarded-run", "pipeline-terminal").unwrap();
+    let latest = store
+        .list_page("guarded-run", None, 256)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|item| store.read("guarded-run", &item.record_id).unwrap())
+        .filter(|record| {
+            !matches!(
+                record.source_kind.as_str(),
+                "pipeline-terminal" | "archive-selection"
+            )
+        })
+        .map(|record| record.recorded_at_unix_ms)
+        .max()
+        .unwrap_or_default();
+    (
+        terminal.content["outcome"].as_str().unwrap().to_owned(),
+        terminal.content["cutoff_unix_ms"].as_u64().unwrap(),
+        latest,
+    )
+}
+
+#[test]
+fn report_lifecycle_verified_goal_leaves_one_zip_and_replays_its_receipt() {
+    let (repo, prompt) = lifecycle_goal_fixture(true);
+    let root = repo.path().join(".dev/pipeline/goal");
+    let (output, receipt) = lifecycle_handback(repo.path(), &prompt, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("evidence_zip: "), "{stdout}\n{stderr}");
+    for removed in ["coordinator.json", "preflight.receipt.md"] {
+        assert!(!root.join(removed).exists(), "{removed}\n{stderr}");
+    }
+    assert!(!receipt.exists(), "{stderr}");
+    assert_eq!(lifecycle_zip_count(repo.path()), 1);
+    let (outcome, cutoff, latest) = lifecycle_cutoff(repo.path());
+    assert_eq!(outcome, "goal-verified");
+    assert!(cutoff >= latest, "{cutoff} < {latest}");
+
+    let (output, receipt) = lifecycle_handback(repo.path(), &prompt, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("evidence_zip: "), "{stdout}");
+    assert!(fs::read_to_string(&receipt)
+        .unwrap()
+        .contains("decision: goal-verified"));
+    assert_eq!(lifecycle_zip_count(repo.path()), 1);
+}
+
+#[test]
+fn report_lifecycle_design_defect_leaves_one_zip_and_replays_for_display_only() {
+    let (repo, prompt) = lifecycle_goal_fixture(false);
+    let root = repo.path().join(".dev/pipeline/goal");
+    let path = root.join("coordinator.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let accounting = saved["accounting_run"].clone();
+    let mut state: CoordinatorState = serde_json::from_value(saved).unwrap();
+    let event = state
+        .bind_design_stop("design-defect:gate=contract;premise=retry;rounds=1-2")
+        .unwrap();
+    state.record_design_stop(event).unwrap();
+    saved = serde_json::to_value(&state).unwrap();
+    saved["accounting_run"] = accounting;
+    fs::write(&path, saved.to_string()).unwrap();
+    let (output, receipt) = lifecycle_handback(repo.path(), &prompt, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("evidence_zip: "), "{stdout}\n{stderr}");
+    for removed in ["coordinator.json", "preflight.receipt.md"] {
+        assert!(!root.join(removed).exists(), "{removed}\n{stderr}");
+    }
+    assert!(!receipt.exists(), "{stderr}");
+    assert_eq!(lifecycle_zip_count(repo.path()), 1);
+    let (outcome, cutoff, latest) = lifecycle_cutoff(repo.path());
+    assert_eq!(outcome, "design-defect");
+    assert!(cutoff >= latest, "{cutoff} < {latest}");
+
+    let (output, receipt) = lifecycle_handback(repo.path(), &prompt, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("decision: design-defect"), "{stdout}");
+    assert!(stdout.contains("evidence_zip: "), "{stdout}");
+    assert!(!receipt.exists());
+    assert_eq!(lifecycle_zip_count(repo.path()), 1);
+}
+
+#[test]
+fn report_lifecycle_resumable_decisions_keep_records_and_write_no_zip() {
+    for decision in [
+        "retry-ceiling",
+        "gal-defect",
+        "format-repair",
+        "stop-at",
+        "human-required",
+    ] {
+        let task_id = fixture_task_id();
+        // A reached stop target and a human handback need a checked task and a cleared cursor.
+        let checked = matches!(decision, "stop-at" | "human-required");
+        let (repo, prompt) = lifecycle_goal_fixture(checked);
+        let root = repo.path().join(".dev/pipeline/goal");
+        let mut text = fs::read_to_string(&prompt).unwrap();
+        let blocked = match decision {
+            "gal-defect" => Some("executor-failure:test"),
+            "format-repair" => Some("format-repair:test"),
+            "stop-at" => Some("executor-failure:test"),
+            "human-required" => Some("security-or-protected-path-finding"),
+            _ => None,
+        };
+        if checked {
+            fs::remove_file(root.join("goal-verification.receipt.md")).unwrap();
+        }
+        match decision {
+            "retry-ceiling" => {
+                // The retry ceiling is read from the prompt of a run without a coordinator.
+                fs::remove_file(root.join("coordinator.json")).unwrap();
+                text = text.replace("Test Retry Count: 0", "Test Retry Count: 3");
+                text.push_str(&format!(
+                    "\n#### Retry Handoff — {task_id} / TEST\n\n- Status: OPEN\n"
+                ));
+            }
+            "stop-at" => {
+                let task_dir = root.join(&task_id);
+                fs::create_dir_all(&task_dir).unwrap();
+                for (ordinal, phase) in [(1, "implement"), (2, "test"), (3, "audit")] {
+                    let dirty = if phase == "implement" {
+                        "workdir_dirty_at_dispatch: []\n"
+                    } else {
+                        ""
+                    };
+                    fs::write(
+                        task_dir.join(format!("{ordinal:06}-000001-000001-{task_id}-{phase}.log")),
+                        format!("GAL-DISPATCH-LOG v1\nevidence_contract: v1\nexecutor: codex\ntask_id: {task_id}\nphase: {phase}\ntimestamp_start: 2026-10-15T00:00:0{ordinal}Z\n{dirty}terminal_state: completed\nattempt_id: attempt-{ordinal}\nsession_id: session-{ordinal}\nactual_model: model-{ordinal}\nactual_effort: high\ntier: standard\ntier_source: standard\nmodel_tier_applied: yes\n---STDOUT---\n"),
+                    )
+                    .unwrap();
+                }
+            }
+            "human-required" => {
+                let head = git_head(repo.path());
+                text.push_str(&format!(
+                    "\n#### Human Handback — security-protected-path\nStatus: OPEN\nReason: security-protected-path\nTask: {task_id}\nPhase: AUDIT\nProducer: AUDITOR\nProducer state: blocked\nNext human step: await the required decision\nWhat to check: the blocked task output\nExpected result: the output matches the task goal\nPass/fail rule: pass when every goal item is met\nGit HEAD: {head}\n"
+                ));
+            }
+            _ => {}
+        }
+        fs::write(&prompt, &text).unwrap();
+        fs::write(prompt.with_file_name("goal.md"), &text).unwrap();
+        if let Some(reason) = blocked {
+            let path = root.join("coordinator.json");
+            let mut state: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            state["next_action"] = serde_json::to_value(NextAction::Blocked {
+                reason: reason.into(),
+            })
+            .unwrap();
+            fs::write(&path, state.to_string()).unwrap();
+        }
+        let extra: &[&str] = if decision == "stop-at" {
+            &["--stop-at", &task_id]
+        } else {
+            &[]
+        };
+        let (output, receipt) = lifecycle_handback(repo.path(), &prompt, extra);
+        let written = fs::read_to_string(&receipt).unwrap_or_default();
+        assert!(
+            written.contains(&format!("decision: {decision}")),
+            "{decision}: {written}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.join("preflight.receipt.md").exists());
+        assert_eq!(
+            root.join("coordinator.json").exists(),
+            decision != "retry-ceiling"
+        );
+        assert_eq!(lifecycle_zip_count(repo.path()), 0);
+        assert!(
+            pipeline::report::EvidenceStore::open(&repo.path().join(".git"))
+                .unwrap()
+                .read("guarded-run", "pipeline-terminal")
+                .is_err()
+        );
+    }
+}
+
+/// The evidence line of one earlier AUDIT repair round with a regression that stays open.
+fn lifecycle_repair_round(round: u8) -> String {
+    format!(
+        "Pipeline Evidence: {{\"schema_version\":1,\"task_id\":\"{task}\",\"repair_round\":{round},\"attempt_id\":\"audit-{round}\",\"implement_fix_attempt_id\":\"fix-{round}\",\"prompt_sha256\":\"{}\",\"head_sha\":\"{}\",\"producer\":\"AUDITOR\",\"executor_terminal_state\":\"completed\",\"security_gate\":\"pass\",\"requires_out_of_allowlist_fix\":false,\"gates\":[{{\"gate_id\":\"repair-gate\",\"premise_id\":\"repair-premise\",\"premise_text\":\"repair premise\",\"outcome\":\"fail\",\"findings\":[{{\"finding_id\":\"finding-{round}\",\"severity\":\"medium\",\"origin\":\"fix-regression\",\"resolution\":\"open\",\"evidence\":[\"still failing\"]}}]}}]}}\n",
+        "a".repeat(64),
+        "b".repeat(40),
+        task = task(1),
+    )
+}
+
+#[test]
+fn report_lifecycle_driver_design_stop_defers_the_terminal_to_the_handback() {
+    let history = format!(
+        "\n{}{}",
+        lifecycle_repair_round(1),
+        lifecycle_repair_round(2)
+    );
+    let f = HostDriverFixture::open_phase_seeded("audit", None, Some(&history));
+    let root = fs::canonicalize(f.repo.path()).unwrap();
+    for round in [1, 2] {
+        for (id, phase) in [
+            (format!("audit-{round}"), "audit"),
+            (format!("fix-{round}"), "fix"),
+        ] {
+            fs::write(
+                root.join(format!("history-{id}.log")),
+                format!(
+                    "task_id: {}\nphase: {phase}\nterminal_state: completed\nattempt_id:       {id}\n",
+                    task(1)
+                ),
+            )
+            .unwrap();
+        }
+    }
+    let scope = root.join(".dev/pipeline/host-driver");
+    let location = hash(
+        fs::canonicalize(&scope)
+            .unwrap()
+            .to_string_lossy()
+            .as_bytes(),
+    );
+    let content = serde_json::json!({"run_id":"run-host"});
+    let store = pipeline::report::EvidenceStore::open(&root.join(".git")).unwrap();
+    store
+        .publish(&pipeline::report::EvidenceRecord {
+            schema_version: 1,
+            event_id: "run-association".into(),
+            operation_id: "op-00000000000000c3".into(),
+            run_id: format!("entry-scope-{}", &location[..24]),
+            plan_generation: None,
+            task_id: None,
+            attempt_id: None,
+            parent_attempt_id: None,
+            phase: "pipeline".into(),
+            source_kind: "run-association".into(),
+            source_version: "1".into(),
+            recorded_at_unix_ms: 1,
+            content_hash: hash(&serde_json::to_vec(&content).unwrap()),
+            content,
+        })
+        .unwrap();
+
+    let output = host_verdict_resume_ok(&f);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        matches!(
+            &f.state().next_action,
+            NextAction::Blocked { reason } if reason.starts_with("design-defect:")
+        ),
+        "{:?}\n{}",
+        f.state().next_action,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("terminal_record: deferred to pipeline-handback-check"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("run_id: run-host"), "{stdout}");
+    assert!(store.read("run-host", "pipeline-terminal").is_err());
+
+    // The handback reads the stop from an activated coordinator.
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&f.coordinator).unwrap()).unwrap();
+    saved["activation_digest"] = serde_json::json!("activation-digest");
+    fs::write(&f.coordinator, saved.to_string()).unwrap();
+    assert!(Command::new("git")
+        .current_dir(&root)
+        .args(["branch", "-M", "main"])
+        .status()
+        .unwrap()
+        .success());
+    let receipt = scope.join("pipeline-handback-check.receipt.md");
+    let output = Command::new(test_gal_exe())
+        .current_dir(&root)
+        .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("home"))
+        .args(["pipeline-handback-check", f.prompt.to_str().unwrap()])
+        .args(["--receipt", receipt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("evidence_zip: "), "{stdout}\n{stderr}");
+
+    let terminal = store.read("run-host", "pipeline-terminal").unwrap();
+    assert_eq!(terminal.content["outcome"], "design-defect");
+    // The handback publishes its observation after it writes the receipt, under the same run.
+    let observed = store
+        .list_page("run-host", None, 256)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|item| store.read("run-host", &item.record_id).unwrap())
+        .find(|record| {
+            record.source_kind == "transition"
+                && record.content["request"]["command"] == "pipeline-handback-check"
+        })
+        .expect("the handback observation belongs to the run");
+    assert!(observed.content["detail"]["receipt_text"]
+        .as_str()
+        .unwrap()
+        .contains("decision: design-defect"));
+    let cutoff = terminal.content["cutoff_unix_ms"].as_u64().unwrap();
+    assert!(
+        cutoff >= observed.recorded_at_unix_ms,
+        "{cutoff} < {}",
+        observed.recorded_at_unix_ms
+    );
+    assert!(!receipt.exists());
+    assert_eq!(lifecycle_zip_count(&root), 1);
+}
+
+#[test]
+fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
+    let main_dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    lifecycle_base_commit(main_dir.path());
+    let main = fs::canonicalize(main_dir.path()).unwrap();
+    let feature = outside.path().join("feature");
+    lifecycle_git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            feature.to_str().unwrap(),
+        ],
+    );
+    let feature = fs::canonicalize(&feature).unwrap();
+    let prompt = lifecycle_goal_scope(&feature, &main.join(".git"), true);
+    let scope = feature.join(".dev/pipeline/goal");
+
+    let gal = |root: &Path, args: &[&str]| {
+        Command::new(test_gal_exe())
+            .current_dir(root)
+            .env("HOME", outside.path())
+            .env("USERPROFILE", outside.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let value = |output: &std::process::Output, key: &str| -> String {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{key}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}: ")))
+            .unwrap_or_else(|| panic!("{key}: {stdout}"))
+            .to_owned()
+    };
+    let prompt_name = ".dev/plans/goal.prompt.md";
+    let retired = |root: &Path| gal(root, &["finalize-check", prompt_name, "--retired-run"]);
+    assert_eq!(value(&retired(&feature), "retired_run"), "none");
+
+    // The real handback check archives the run and removes its receipts.
+    let (output, _) = lifecycle_handback(&feature, &prompt, &[]);
+    assert!(
+        value(&output, "evidence_zip").ends_with("__goal__guarded-run.zip"),
+        "{output:?}"
+    );
+    assert!(!scope.join("preflight.receipt.md").exists());
+    assert_eq!(value(&retired(&feature), "run_id"), "guarded-run");
+
+    // Finalize merges the plan into main before it archives the worktree.
+    lifecycle_git(
+        &feature,
+        &["add", "-f", ".dev/plans", ".dev/mistake-register.md"],
+    );
+    lifecycle_git(&feature, &["commit", "-q", "-m", "plan"]);
+    lifecycle_git(&main, &["merge", "-q", "feature"]);
+
+    let finalize = |root: &Path| {
+        let begun = gal(
+            root,
+            &[
+                "usage",
+                "begin",
+                "--phase",
+                "finalize",
+                "--run",
+                "guarded-run",
+                "--worktree",
+                root.to_str().unwrap(),
+                "--host",
+                "unknown",
+            ],
+        );
+        let operation = value(&begun, "operation_id");
+        let ended = gal(
+            root,
+            &[
+                "usage",
+                "end",
+                "--operation",
+                &operation,
+                "--status",
+                "completed",
+            ],
+        );
+        assert!(ended.status.success(), "{ended:?}");
+    };
+    let boundary = |root: &Path, name: &str, prior: Option<&str>| -> String {
+        let source = root.to_str().unwrap();
+        let mut args = vec![
+            "finalize-check",
+            prompt_name,
+            "--archive",
+            "--run",
+            "guarded-run",
+            "--source-worktree",
+            source,
+            "--boundary",
+            name,
+        ];
+        if let Some(prior) = prior {
+            args.extend(["--prior-proof", prior]);
+        }
+        let archived = gal(root, &args);
+        let proof = value(&archived, "archive_proof_id");
+        let set = value(&archived, "source_set_id");
+        let verified = gal(
+            root,
+            &[
+                "finalize-check",
+                "--verify-archive",
+                "--archive-proof",
+                &proof,
+                "--source-set",
+                &set,
+                "--run",
+                "guarded-run",
+                "--source-worktree",
+                source,
+                "--boundary",
+                name,
+            ],
+        );
+        value(&verified, "terminal_operation_id");
+        proof
+    };
+    finalize(&feature);
+    // A record that names an archived file with another digest is still an uncovered source.
+    let content = serde_json::json!({"receipt_path":scope.join("preflight.receipt.md"),
+        "receipt_sha256":"0".repeat(64)});
+    pipeline::report::EvidenceStore::open(&main.join(".git"))
+        .unwrap()
+        .publish(&pipeline::report::EvidenceRecord {
+            schema_version: 1,
+            event_id: "foreign-digest".into(),
+            operation_id: "op-00000000000000c4".into(),
+            run_id: "guarded-run".into(),
+            plan_generation: None,
+            task_id: None,
+            attempt_id: None,
+            parent_attempt_id: None,
+            phase: "finalize".into(),
+            source_kind: "source-registration".into(),
+            source_version: "1".into(),
+            recorded_at_unix_ms: 1,
+            content_hash: hash(&serde_json::to_vec(&content).unwrap()),
+            content,
+        })
+        .unwrap();
+    let refused = gal(
+        &feature,
+        &[
+            "finalize-check",
+            prompt_name,
+            "--archive",
+            "--run",
+            "guarded-run",
+            "--source-worktree",
+            feature.to_str().unwrap(),
+            "--boundary",
+            "worktree-remove",
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("uncovered registered source"),
+        "{refused:?}"
+    );
+    // The store shards its files, so the two files of the added record are found by name.
+    let mut pending = vec![main.join(".git/gal/evidence/v1/guarded-run")];
+    let mut added = 0;
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(
+                fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("foreign-digest."))
+        {
+            fs::remove_file(path).unwrap();
+            added += 1;
+        }
+    }
+    assert_eq!(added, 2);
+    let removal = boundary(&feature, "worktree-remove", None);
+    lifecycle_git(
+        &main,
+        &["worktree", "remove", "--force", feature.to_str().unwrap()],
+    );
+    let landing = boundary(&main, "pipeline-clean", Some(&removal));
+    lifecycle_git(
+        &main,
+        &[
+            "rm",
+            "-q",
+            ".dev/plans/goal.md",
+            ".dev/plans/goal.prompt.md",
+        ],
+    );
+    lifecycle_git(&main, &["commit", "-q", "-m", "close the plan"]);
+    let cleaned = gal(
+        &main,
+        &[
+            "pipeline-clean",
+            prompt_name,
+            "--run",
+            "guarded-run",
+            "--archive-proof",
+            &landing,
+        ],
+    );
+    value(&cleaned, "terminal_operation_id");
+
+    // The later records of both boundaries are saved in the evidence store.
+    let mut pending = vec![main.join(".git/gal/evidence/v1")];
+    let mut saved = String::new();
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(
+                fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else if path.to_string_lossy().ends_with(".record.json")
+            && path.to_string_lossy().contains("boundary-")
+        {
+            saved.push_str(&fs::read_to_string(path).unwrap());
+        }
+    }
+    for kind in ["boundary-archive", "boundary-verified", "boundary-cleanup"] {
+        assert!(saved.contains(kind), "{kind}");
+    }
+    assert_eq!(lifecycle_zip_count(&main), 1);
+}
+
+#[test]
+fn report_lifecycle_archive_failure_keeps_the_handback_decision_and_exit_code() {
+    for decision in ["goal-verified", "design-defect"] {
+        let (repo, prompt) = lifecycle_goal_fixture(decision == "goal-verified");
+        let root = repo.path().join(".dev/pipeline/goal");
+        if decision == "design-defect" {
+            let path = root.join("coordinator.json");
+            let mut saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let accounting = saved["accounting_run"].clone();
+            let mut state: CoordinatorState = serde_json::from_value(saved).unwrap();
+            let event = state
+                .bind_design_stop("design-defect:gate=contract;premise=retry;rounds=1-2")
+                .unwrap();
+            state.record_design_stop(event).unwrap();
+            saved = serde_json::to_value(&state).unwrap();
+            saved["accounting_run"] = accounting;
+            fs::write(&path, saved.to_string()).unwrap();
+        }
+        // The ZIP cannot be written below a file.
+        fs::write(repo.path().join(".dev/reports"), "not a directory").unwrap();
+        let (output, receipt) = lifecycle_handback(repo.path(), &prompt, &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{decision}: {stdout}\n{stderr}"
+        );
+        let written = fs::read_to_string(&receipt).unwrap_or_default();
+        assert!(
+            written.contains(&format!("decision: {decision}")),
+            "{decision}: {written}"
+        );
+        assert!(stderr.contains("pipeline archive failed"), "{stderr}");
+        assert!(
+            stderr.contains("retry: gal finalize-check")
+                && stderr.contains("--boundary pipeline-terminal --run guarded-run"),
+            "{stderr}"
+        );
+        assert!(!stdout.contains("evidence_zip: "), "{stdout}");
+        assert!(root.join("preflight.receipt.md").exists());
+        assert_eq!(lifecycle_zip_count(repo.path()), 0);
+    }
 }

@@ -7,9 +7,9 @@
 #![allow(dead_code, clippy::unnecessary_map_or)]
 
 use super::converge_check::{
-    check_cursor_cleared, check_task_commit, check_three_surface_and_task, classify_phase,
-    current_task_value, dispatch_phases_for, scan_plan_log_dir, CurrentTaskValue, PhaseOutcome,
-    PhaseVerdict,
+    audit_requirement_line, check_cursor_cleared, check_task_commit, check_three_surface_and_task,
+    classify_phase, current_task_value, dispatch_phases_for, prompt_audit_requirement,
+    scan_plan_log_dir, CurrentTaskValue, PhaseOutcome, PhaseVerdict,
 };
 use super::dispatch::{resolve_log_dir_override, resolve_receipt_path};
 use super::finalize_check::{checked_task_ids, CheckState};
@@ -33,12 +33,15 @@ const DECISIONS: [&str; 8] = [
     "retry-ceiling",
     "stop-at",
 ];
-pub(crate) const HUMAN_REASONS: [&str; 5] = [
+/// The human-required reason of a prompt over the runtime limit.
+pub(crate) const PROMPT_SIZE_REASON: &str = "prompt-size-exceeded";
+pub(crate) const HUMAN_REASONS: [&str; 6] = [
     "security-protected-path",
     "goal-gaps-blocked",
     "head-drift",
     "boundary-scope-decision",
     "convergence-human-repair",
+    PROMPT_SIZE_REASON,
 ];
 const RUN_GOAL_BACKWARD_VERIFICATION: &str = "run-goal-backward-verification";
 const NO_CONTINUE_ACTION: &str = "none";
@@ -89,6 +92,46 @@ struct BindingIdentity {
     execution_binding_sha256: String,
 }
 
+/// Answers the handback of a retired run whose live scope is gone. It writes the verified
+/// archived receipt again and never computes a new binding. `false` means that live files or no
+/// retired run decide.
+fn replay_archived_handback(repo: &Path, scope: &str, receipt: &Path) -> Result<bool, String> {
+    let directory = repo.join(".dev/pipeline").join(scope);
+    if ["coordinator.json", "preflight.receipt.md"]
+        .iter()
+        .any(|name| directory.join(name).exists())
+    {
+        return Ok(false);
+    }
+    // A design stop is replayed for display only: nothing is written and no authority follows.
+    if let Some((bytes, archive)) = super::report_capture::read_archived_stop_receipt(repo, scope)
+        .map_err(|error| error.to_string())?
+    {
+        println!("{}", String::from_utf8_lossy(&bytes));
+        println!("evidence_zip: {}", archive.display());
+        return Ok(true);
+    }
+    let Some(handoff) = super::report_capture::read_archived_handoff(repo, scope)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(false);
+    };
+    let bytes = handoff
+        .handback_receipt()
+        .ok_or("the success handoff holds no handback receipt")?;
+    if let Some(parent) = receipt.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(receipt, bytes).map_err(|error| error.to_string())?;
+    println!("{}", String::from_utf8_lossy(bytes));
+    println!("success_handoff_sha256: {}", handoff.sha256);
+    let identity = super::report_capture::ArchiveIdentity::Run(handoff.run_id.clone());
+    let archive = super::report_capture::verify_run_archive(repo, &identity)
+        .map_err(|error| error.to_string())?;
+    println!("evidence_zip: {}", archive.path.display());
+    Ok(true)
+}
+
 /// Resolve the runtime receipt identity shared by pipeline evidence commands.
 /// A coordinator becomes authoritative only when it carries activation evidence.
 pub(crate) fn runtime_receipt_identity(prompt: &Path, repo: &Path) -> Result<String, String> {
@@ -102,16 +145,12 @@ pub(crate) fn runtime_receipt_identity(prompt: &Path, repo: &Path) -> Result<Str
         .join(".dev/pipeline")
         .join(scope)
         .join("coordinator.json");
-    let state = if coordinator.exists() {
-        Some(
-            serde_json::from_slice::<CoordinatorState>(
-                &std::fs::read(&coordinator).map_err(|e| format!("coordinator unreadable: {e}"))?,
-            )
-            .map_err(|_| "coordinator malformed")?,
-        )
-    } else {
-        None
-    };
+    let state = super::report_capture::read_scope_file(&coordinator)
+        .map_err(|e| format!("coordinator unreadable: {e}"))?
+        .map(|bytes| {
+            serde_json::from_slice::<CoordinatorState>(&bytes).map_err(|_| "coordinator malformed")
+        })
+        .transpose()?;
     let guarded = state.as_ref().is_some_and(|state| {
         state
             .activation_digest
@@ -169,10 +208,21 @@ pub(crate) fn runtime_receipt_identity(prompt: &Path, repo: &Path) -> Result<Str
         return Err("coordinator execution identity mismatch".into());
     }
     let digest = binding.digest().map_err(|e| e.to_string())?;
-    let coordinator = std::fs::canonicalize(coordinator).map_err(|e| e.to_string())?;
+    let (coordinator, citation) = match std::fs::canonicalize(&coordinator) {
+        Ok(path) => (path.to_string_lossy().replace('\\', "/"), String::new()),
+        Err(error) => {
+            let handoff = super::report_capture::archived_handoff_for(&coordinator)?
+                .ok_or_else(|| error.to_string())?;
+            let citation = format!("success_handoff_sha256: {}\n", handoff.sha256);
+            let path = handoff
+                .coordinator_path
+                .ok_or("the success handoff names no coordinator path")?;
+            (path, citation)
+        }
+    };
     Ok(format!(
-        "binding_scope: coordinator:{scope}\nplan_scope: {scope}\ncoordinator_path: {}\nexecution_digest: {digest}\nexecution_binding_sha256: {digest}\nprompt_sha256: {prompt_sha256}\nexecutable_path: {executable_path}\nexecutable_sha256: {executable_sha256}\n",
-        coordinator.to_string_lossy().replace('\\', "/")
+        "binding_scope: coordinator:{scope}\nplan_scope: {scope}\ncoordinator_path: {}\nexecution_digest: {digest}\nexecution_binding_sha256: {digest}\nprompt_sha256: {prompt_sha256}\nexecutable_path: {executable_path}\nexecutable_sha256: {executable_sha256}\n{citation}",
+        coordinator
     ))
 }
 
@@ -532,6 +582,7 @@ fn expected_producer(reason: &str) -> &'static str {
         "head-drift" => "PIPELINE",
         "boundary-scope-decision" => "BOUNDARY",
         "convergence-human-repair" => "CONVERGE",
+        PROMPT_SIZE_REASON => "PIPELINE",
         _ => "",
     }
 }
@@ -1962,6 +2013,23 @@ fn binding_text(
     )
 }
 
+/// The AUDIT decision of the task that the receipt judges: the stop-at target,
+/// else the active task, else the last checked task.
+fn handback_audit_line(prompt_path: &Path, prompt: &str, stop_at: Option<&str>) -> String {
+    let checked = checked_task_ids(prompt);
+    let unchecked = super::finalize_check::task_checkbox_projection(prompt).unchecked;
+    let target = stop_at
+        .filter(|target| checked.contains(*target) || unchecked.iter().any(|id| id == target))
+        .map(str::to_owned)
+        .or_else(|| match current_task_value(prompt) {
+            CurrentTaskValue::Active(active) => Some(active),
+            _ => checked.iter().next_back().cloned(),
+        });
+    target.map_or_else(String::new, |task| {
+        audit_requirement_line(&prompt_audit_requirement(prompt_path, prompt, &task))
+    })
+}
+
 /// How a produced handback decision ends the pipeline operation. `None` keeps it open.
 /// `Some(None)` records completion, and `Some(Some(reason))` records a stop.
 fn handback_termination(tuple: &HandbackTuple) -> Option<Option<&str>> {
@@ -2175,7 +2243,80 @@ pub(crate) fn cmd_pipeline_handback_check(args: &[String]) -> ExitCode {
             .and_then(|parsed| std::fs::read_to_string(&parsed.receipt).ok());
         observation.finish(result, serde_json::json!({"receipt_text":receipt,"outcome":if result == ExitCode::Success { "accepted" } else { "refused" }}));
     }
+    if let (Some(parsed), Some(repo)) = (parsed.as_ref(), repo.as_ref()) {
+        archive_final_handback(repo, &parsed.prompt, &parsed.receipt);
+    }
     result
+}
+
+/// Archives the run that the receipt of this call ends. It runs after the last observation, so the
+/// archive holds that receipt. A resumable decision archives nothing, and the decision keeps its
+/// exit code whether or not the archive succeeds.
+fn archive_final_handback(repo: &Path, prompt: &Path, receipt: &Path) {
+    use super::report_capture::{
+        archive_pipeline_terminal, latest_scope_run, record_pipeline_terminal,
+        report_terminal_archive, ArchiveIdentity,
+    };
+    let Some(scope) = prompt
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".prompt.md"))
+    else {
+        return;
+    };
+    let scope_receipt = repo
+        .join(".dev/pipeline")
+        .join(scope)
+        .join("pipeline-handback-check.receipt.md");
+    // A call that wrote no receipt ends nothing.
+    let Ok(written) = std::fs::canonicalize(receipt) else {
+        return;
+    };
+    // Only the receipt at the scope path can end the run. The notice goes to standard output,
+    // because a successful check with another receipt path keeps standard error empty.
+    if std::fs::canonicalize(&scope_receipt).ok().as_ref() != Some(&written) {
+        println!("pipeline archive skipped: receipt is not at the scope receipt path");
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(written) else {
+        return;
+    };
+    let Some(outcome) = text
+        .lines()
+        .find_map(|line| line.strip_prefix("decision: "))
+        .filter(|decision| matches!(*decision, "goal-verified" | "design-defect"))
+    else {
+        return;
+    };
+    // A replayed receipt has no live preflight receipt: that run is already archived.
+    let live = repo
+        .join(".dev/pipeline")
+        .join(scope)
+        .join("preflight.receipt.md");
+    if !live.is_file() {
+        return;
+    }
+    let run = match latest_scope_run(repo, scope) {
+        Ok(Some(run)) => run,
+        Ok(None) => {
+            println!("pipeline archive skipped: no run association at this scope");
+            return;
+        }
+        Err(error) => {
+            eprintln!("pipeline archive failed: {error}");
+            eprintln!("retry: gal pipeline-handback-check {}", prompt.display());
+            return;
+        }
+    };
+    if let Err(error) = record_pipeline_terminal(repo, prompt, &run, outcome) {
+        eprintln!("pipeline archive failed: {error}");
+        eprintln!("run_id: {run}");
+        eprintln!("retry: gal pipeline-handback-check {}", prompt.display());
+        return;
+    }
+    let identity = ArchiveIdentity::Run(run);
+    let result = archive_pipeline_terminal(repo, &identity);
+    report_terminal_archive(prompt, &identity, result);
 }
 
 fn pipeline_handback_check(
@@ -2224,6 +2365,16 @@ fn pipeline_handback_check(
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_suffix(".prompt.md"));
+    if let Some(scope) = scope {
+        match replay_archived_handback(&repo, scope, &parsed.receipt) {
+            Ok(false) => {}
+            Ok(true) => return ExitCode::Success,
+            Err(error) => {
+                eprintln!("gal pipeline-handback-check: {error}");
+                return ExitCode::Error;
+            }
+        }
+    }
     let coordinator = scope.map(|scope| {
         repo.join(".dev/pipeline")
             .join(scope)
@@ -2328,7 +2479,7 @@ fn pipeline_handback_check(
         let coordinator = coordinator.as_ref().expect("guarded coordinator path");
         let journal = coordinator.with_file_name("projection-journal.json");
         if journal.exists() {
-            if let Err(error) = pipeline::projection_journal::recover(&journal) {
+            if let Err(error) = super::report_capture::recover_run_journal(&journal) {
                 eprintln!(
                     "gal pipeline-handback-check: pending projection journal recovery failed: {error}"
                 );
@@ -2378,7 +2529,14 @@ fn pipeline_handback_check(
                 }
                 return ExitCode::Error;
             }
-            let consumed = state.consume_checkpoint_receipt(receipt);
+            // An unreadable prompt leaves AUDIT required.
+            let prompt_text = std::fs::read_to_string(&canonical).unwrap_or_default();
+            let consumed = super::documentation_verification::consume_audit_checkpoint(
+                state,
+                &repo,
+                &prompt_text,
+                receipt,
+            );
             if let Some(observation) = observation.as_mut() {
                 match &consumed {
                     Ok(_) => observation.invariant("inv-authorization-binding", true),
@@ -2438,6 +2596,10 @@ fn pipeline_handback_check(
         }
         _ => String::new(),
     };
+    let stop_lines = format!(
+        "{stop_lines}{}",
+        handback_audit_line(&canonical, &prompt, parsed.stop_at.as_deref())
+    );
     if !DECISIONS.contains(&tuple.decision.as_str())
         || (tuple.voluntary_response_authorized && tuple.decision == "continue")
         || !valid_continue_action(&tuple.decision, &tuple.continue_action)
@@ -2471,15 +2633,11 @@ fn pipeline_handback_check(
         revision,
         commit,
     );
-    let handback = if stop_lines.is_empty() {
-        handback
-    } else {
-        handback.replacen(
-            "repair_context_authority: none\n",
-            &format!("repair_context_authority: none\n{stop_lines}"),
-            1,
-        )
-    };
+    let handback = handback.replacen(
+        "repair_context_authority: none\n",
+        &format!("repair_context_authority: none\n{stop_lines}"),
+        1,
+    );
     let handback = format!(
         "{}{}{}",
         handback,
@@ -3176,7 +3334,7 @@ mod tests {
             "gal-defect stop",
             tuple("gal-defect", "executor-failure", true, NO_CONTINUE_ACTION),
         ));
-        assert_eq!(cases.len(), 34, "fixture inventory changed without review");
+        assert_eq!(cases.len(), 35, "fixture inventory changed without review");
         assert!(DECISIONS.iter().all(|decision| {
             cases
                 .iter()
@@ -3448,6 +3606,43 @@ mod tests {
             "VERIFY",
             "0".repeat(40).as_str()
         ));
+    }
+
+    #[test]
+    fn unified_prompt_size_handback_accepts_the_reason_from_pipeline_at_converge() {
+        let task = format!("T-{:02}", 1);
+        let head = "0".repeat(40);
+        let block = |producer: &str, phase: &str| {
+            format!(
+                "#### Human Handback — {PROMPT_SIZE_REASON}\n\n\
+- Status: OPEN\n\
+- Reason: {PROMPT_SIZE_REASON}\n\
+- Task: {task}\n\
+- Phase: {phase}\n\
+- Producer: {producer}\n\
+- Producer state: blocked\n\
+- Git HEAD: {head}\n\
+- Next human step: shrink the prompt\n\
+- What to check: prompt size\n\
+- Expected result: at most the runtime limit\n\
+- Pass/fail rule: pass only at or under the limit\n"
+            )
+        };
+        assert_eq!(PROMPT_SIZE_REASON, "prompt-size-exceeded");
+        assert!(HUMAN_REASONS.contains(&PROMPT_SIZE_REASON));
+        assert_eq!(expected_producer(PROMPT_SIZE_REASON), "PIPELINE");
+        let accepts = |producer: &str, phase: &str| {
+            valid_human(
+                &block(producer, phase),
+                PROMPT_SIZE_REASON,
+                &task,
+                "CONVERGE",
+                &head,
+            )
+        };
+        assert!(accepts("PIPELINE", "CONVERGE"));
+        assert!(!accepts("CONVERGE", "CONVERGE"));
+        assert!(!accepts("PIPELINE", "AUDIT"));
     }
 
     #[test]

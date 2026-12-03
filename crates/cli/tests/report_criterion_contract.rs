@@ -21,15 +21,15 @@ fn cell(declarations: Vec<Value>) -> String {
         .replace('|', "\\u007c")
 }
 
-fn row(number: u32, covers: &str, criteria: &str) -> String {
+fn criterion_row(number: u32, covers: &str, criteria: &str) -> String {
     format!(
         "| {} | integration | Behavior | {covers} | {criteria} |\n",
         test_id(number)
     )
 }
 
-fn plan(rows: &str, count: u32) -> String {
-    let tasks = (1..=count).map(|number| format!("- [ ] {} behavior\n  - **Verification Impact**: `{{\"contract_docs\":false,\"code_logic\":true,\"cli_surface\":false,\"cross_boundary\":false}}`\n  - **Files**: `product.json`\n  - **Change**: Verify behavior.\n  - **Acceptance**: Assertion holds.\n", task(number))).collect::<String>();
+fn criterion_plan(rows: &str, count: u32) -> String {
+    let tasks = (1..=count).map(|number| format!("- [ ] {} behavior\n  - **Verification Impact**: `{{\"contract_docs\":false,\"code_logic\":true,\"cli_surface\":false,\"cross_boundary\":false}}`\n  - **Risk**: none\n  - **Files**: `product.json`\n  - **Change**: Verify behavior.\n  - **Acceptance**: Assertion holds.\n", task(number))).collect::<String>();
     let map = (1..=count)
         .map(|number| {
             format!(
@@ -157,7 +157,10 @@ impl Fixture {
 }
 
 fn valid_plan() -> String {
-    plan(&row(1, &task(1), &cell(vec![declaration("behavior")])), 1)
+    criterion_plan(
+        &criterion_row(1, &task(1), &cell(vec![declaration("behavior")])),
+        1,
+    )
 }
 
 #[test]
@@ -300,7 +303,7 @@ fn malformed_declarations_and_references_refuse_with_locations() {
     ];
     let fixture = Fixture::new(&valid_plan());
     for invalid in cases {
-        let text = plan(&row(1, &task(1), &invalid), 1);
+        let text = criterion_plan(&criterion_row(1, &task(1), &invalid), 1);
         fixture.write(&text, &text);
         let (passed, receipt) = fixture.run("refining-check", false);
         assert!(!passed, "{invalid}");
@@ -315,13 +318,13 @@ fn malformed_declarations_and_references_refuse_with_locations() {
         task(99),
         format!("{}, {}", task(1), task(1)),
     ] {
-        let text = plan(&row(1, &covers, &valid), 1);
+        let text = criterion_plan(&criterion_row(1, &covers, &valid), 1);
         fixture.write(&text, &text);
         let (_, receipt) = fixture.run("refining-check", false);
         assert!(check_row(&receipt, "criterion-contract").contains("| fail |"));
     }
-    let text = plan(
-        &row(1, &task(1), &valid).replace(&test_id(1), "TP-invalid"),
+    let text = criterion_plan(
+        &criterion_row(1, &task(1), &valid).replace(&test_id(1), "TP-invalid"),
         1,
     );
     fixture.write(&text, &text);
@@ -333,8 +336,8 @@ fn malformed_declarations_and_references_refuse_with_locations() {
 fn shared_criteria_union_rows_and_tasks_and_reject_conflicts() {
     let declarations = cell(vec![declaration("behavior"), declaration("integrity")]);
     let covers = format!("{}..{}", task(1), task(2));
-    let rows = row(1, &covers, &declarations) + &row(2, &covers, &declarations);
-    let text = plan(&rows, 2);
+    let rows = criterion_row(1, &covers, &declarations) + &criterion_row(2, &covers, &declarations);
+    let text = criterion_plan(&rows, 2);
     let fixture = Fixture::new(&text);
     let (_, manifest) = fixture.freeze();
     let criteria = manifest["contract"]["criteria"].as_object().unwrap();
@@ -344,11 +347,11 @@ fn shared_criteria_union_rows_and_tasks_and_reject_conflicts() {
         4
     );
     for rows in [
-        rows.clone() + &row(1, &covers, &declarations),
-        row(1, &covers, &declarations)
-            + &row(2, &covers, &declarations.replace("值含有", "changed")),
+        rows.clone() + &criterion_row(1, &covers, &declarations),
+        criterion_row(1, &covers, &declarations)
+            + &criterion_row(2, &covers, &declarations.replace("值含有", "changed")),
     ] {
-        let text = plan(&rows, 2);
+        let text = criterion_plan(&rows, 2);
         fixture.write(&text, &text);
         let (_, receipt) = fixture.run("refining-check", false);
         assert!(check_row(&receipt, "criterion-contract").contains("| fail |"));
@@ -358,8 +361,8 @@ fn shared_criteria_union_rows_and_tasks_and_reject_conflicts() {
 #[test]
 fn translation_checkboxes_order_and_range_expansion_preserve_hashes() {
     let declarations = cell(vec![declaration("behavior"), declaration("integrity")]);
-    let source = plan(
-        &row(1, &format!("{}..{}", task(1), task(2)), &declarations),
+    let source = criterion_plan(
+        &criterion_row(1, &format!("{}..{}", task(1), task(2)), &declarations),
         2,
     );
     let fixture = Fixture::new(&source);
@@ -415,7 +418,7 @@ fn fenced_examples_are_ignored_and_legacy_plans_keep_checks() {
     let text = valid_plan();
     let example = format!(
         "~~~text\n## Test Plan\n| ID | Type | Description | Covers | Criteria |\n{}~~~\n",
-        row(99, &task(99), "[]")
+        criterion_row(99, &task(99), "[]")
     );
     let with_example = text.replace(
         "| ID | Type | Description | Covers | Criteria |",
@@ -517,8 +520,8 @@ fn terminal_refuses_unresolvable_and_tampered_manifest_digests() {
 
 #[test]
 fn revisions_keep_old_manifests_and_evidence_readable() {
-    let source = plan(
-        &row(
+    let source = criterion_plan(
+        &criterion_row(
             1,
             &task(1),
             &cell(vec![declaration("behavior"), declaration("integrity")]),

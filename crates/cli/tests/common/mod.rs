@@ -1,7 +1,11 @@
 //! Shared helpers for `gal-cli` integration tests.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+static BINARY_COPY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn is_worktrees_component(component: &Component<'_>) -> bool {
     ["worktrees", ".worktrees"].iter().any(|name| {
@@ -15,10 +19,12 @@ fn is_worktrees_component(component: &Component<'_>) -> bool {
 /// Returns the `gal` binary path for tests to spawn.
 ///
 /// A binary built inside a `worktrees` or `.worktrees` directory is copied to
-/// `<repo root>/target/gal-test-bin-<pid>/`, so the spawned binary runs outside
-/// any worktree. The repo root is the path above the first worktrees component,
-/// minus a trailing `.claude`. The copy stays under the repository so a
-/// repository-scoped antivirus exclusion still covers it.
+/// `<repo root>/target/gal-test-bin-<hash>/`, so the spawned binary runs outside
+/// any worktree. The hash comes from the source path, size and mtime, so every
+/// test process reuses one copy per `gal` build. The repo root is the path above
+/// the first worktrees component, minus a trailing `.claude`. The copy stays
+/// under the repository so a repository-scoped antivirus exclusion still covers
+/// it.
 #[allow(dead_code)]
 pub fn test_gal_exe() -> &'static Path {
     static TEST_EXE: OnceLock<PathBuf> = OnceLock::new();
@@ -35,14 +41,38 @@ pub fn test_gal_exe() -> &'static Path {
         {
             root.pop();
         }
-        let dir = root
-            .join("target")
-            .join(format!("gal-test-bin-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let dst = dir.join(src.file_name().unwrap());
-        let _ = std::fs::copy(&src, &dst);
-        dst
+        stable_binary_copy(&src, &root.join("target"))
     })
+}
+
+/// Returns one shared copy of `src` under `target_dir/gal-test-bin-<hash>/`.
+///
+/// The hash covers the source path, size and mtime. An existing copy is reused.
+/// Otherwise the copy goes to a temp file unique per pid and call, then is
+/// renamed into place, so no process writes a file another process runs.
+#[allow(dead_code)]
+pub fn stable_binary_copy(src: &Path, target_dir: &Path) -> PathBuf {
+    let meta = std::fs::metadata(src).unwrap();
+    let mut hasher = DefaultHasher::new();
+    src.hash(&mut hasher);
+    meta.len().hash(&mut hasher);
+    meta.modified().ok().hash(&mut hasher);
+    let dir = target_dir.join(format!("gal-test-bin-{:016x}", hasher.finish()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = src.file_name().unwrap().to_string_lossy().into_owned();
+    let dst = dir.join(&name);
+    if !dst.exists() {
+        let counter = BINARY_COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{name}.{}.{counter}.tmp", std::process::id()));
+        std::fs::copy(src, &tmp).unwrap();
+        if let Err(error) = std::fs::rename(&tmp, &dst) {
+            // Another process may have finished the same copy first.
+            let _ = std::fs::remove_file(&tmp);
+            assert!(dst.exists(), "rename {tmp:?} to {dst:?} failed: {error}");
+        }
+    }
+    wait_until_executable(&dst);
+    dst
 }
 
 /// Copies an executable and returns once it can be executed.
@@ -53,9 +83,15 @@ pub fn test_gal_exe() -> &'static Path {
 #[allow(dead_code)]
 pub fn copy_executable(src: &Path, dst: &Path) {
     std::fs::copy(src, dst).unwrap();
+    wait_until_executable(dst);
+}
+
+/// Returns once `path` can be executed, retrying while exec reports a busy file.
+#[allow(dead_code)]
+pub fn wait_until_executable(path: &Path) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        match std::process::Command::new(dst).arg("--version").output() {
+        match std::process::Command::new(path).arg("--version").output() {
             Err(error)
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy
                     && std::time::Instant::now() < deadline =>
@@ -184,4 +220,89 @@ pub fn evidence_fixture_engine_pointer(task_dir: &Path, prompt: &Path) {
         serde_json::json!({"run": record, "head": head}).to_string(),
     )
     .unwrap();
+}
+
+/// The verdict tables of an AUDIT receipt for the task of `prompt`. The File table has one
+/// PASS row for each file of `git diff --name-only --no-renames <Task Base Commit>..<Task Final
+/// Commit>`. With `PROSE_AUDIT: required` the Lines table has one PASS row for each run of
+/// changed lines of an English Markdown document. A prompt without both commits gives no table.
+#[allow(dead_code)]
+pub fn audit_receipt_tables(repo: &Path, prompt: &Path) -> String {
+    let text = std::fs::read_to_string(prompt)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let commit = |label: &str| {
+        text.lines()
+            .rev()
+            .find_map(|line| line.strip_prefix(label))
+            .map(|value| value.trim().to_owned())
+            .filter(|value| value.len() >= 7 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let (Some(base), Some(last)) = (commit("Task Base Commit:"), commit("Task Final Commit:"))
+    else {
+        return String::new();
+    };
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let flags = [
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-relative",
+        "--ignore-submodules=none",
+        "--submodule=short",
+    ];
+    let mut names = vec!["diff", "--name-only", "-z"];
+    names.extend(flags);
+    names.push(&base);
+    names.push(&last);
+    let listing = git(&names);
+    let files: Vec<&str> = listing
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mut out = String::from("\n| File | Verdict | Note |\n| --- | --- | --- |\n");
+    for file in &files {
+        out.push_str(&format!("| {file} | PASS | fixture |\n"));
+    }
+    if pipeline::task_spec::prose_audit_declared(&text) {
+        out.push_str("\n| Lines | Verdict | Note |\n| --- | --- | --- |\n");
+        for file in files
+            .iter()
+            .filter(|file| pipeline::task_spec::is_english_markdown_path(file))
+        {
+            let spec = format!(":(top,literal){file}");
+            let mut args = vec!["diff", "-U0", "--text", "--inter-hunk-context=0"];
+            args.extend(flags);
+            args.extend([base.as_str(), last.as_str(), "--", spec.as_str()]);
+            for line in git(&args).lines().filter(|line| line.starts_with("@@ ")) {
+                let new = line
+                    .split_whitespace()
+                    .nth(2)
+                    .unwrap()
+                    .trim_start_matches('+');
+                let (start, count) = match new.split_once(',') {
+                    Some((start, count)) => {
+                        (start.parse::<u64>().unwrap(), count.parse::<u64>().unwrap())
+                    }
+                    None => (new.parse::<u64>().unwrap(), 1),
+                };
+                if count > 0 {
+                    out.push_str(&format!(
+                        "| {file}:{start}-{} | PASS | fixture |\n",
+                        start + count - 1
+                    ));
+                }
+            }
+        }
+    }
+    out
 }

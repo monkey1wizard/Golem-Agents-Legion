@@ -2,7 +2,8 @@
 
 use super::dispatch::resolve_scope;
 use super::report_capture::{
-    linked_metadata, read_link_node, refuse_proofless_cleanup, resolve_run, RunAssociation,
+    linked_metadata, read_link_node, refuse_proofless_cleanup, resolve_run, LinkNode,
+    RunAssociation,
 };
 use gal_engine::ExitCode;
 use gal_foundation::validated_repo_path::{ValidatedRepoPath, ValidatedRepoPathMode};
@@ -174,6 +175,16 @@ fn clean_scope(top: &Path, scope: &str, target: &Path) -> Result<&'static str, S
 /// Removes every link node under the scope before the plain directories are cleared. All nodes
 /// are classified first, so an unsupported node refuses before anything is removed.
 fn unlink_scope_links(scope: &Path) -> Result<(), String> {
+    for (path, node) in scope_link_nodes(scope)? {
+        node.remove(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Classifies every link node under the scope without following any of them. An unsupported node
+/// is an error.
+pub(crate) fn scope_link_nodes(scope: &Path) -> Result<Vec<(PathBuf, LinkNode)>, String> {
     let mut pending = vec![scope.to_path_buf()];
     let mut links = Vec::new();
     while let Some(directory) = pending.pop() {
@@ -189,11 +200,7 @@ fn unlink_scope_links(scope: &Path) -> Result<(), String> {
             }
         }
     }
-    for (path, node) in links {
-        node.remove(&path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-    }
-    Ok(())
+    Ok(links)
 }
 
 #[cfg(test)]

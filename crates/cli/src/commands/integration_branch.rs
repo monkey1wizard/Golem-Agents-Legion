@@ -83,6 +83,30 @@ pub(crate) fn common_base(repo: &Path, branch: &str, head: &str) -> Option<Strin
     }
 }
 
+/// The commit whose Protected Paths bind the tasks of a plan with the integration branch
+/// `branch`. It is the merge base of the branch and HEAD, which no commit of the plan precedes.
+/// When the merge base is HEAD itself, as on the integration branch or on a detached HEAD there,
+/// it is `refs/gal/last-good`. A merge base or ref that cannot be resolved is an error.
+pub(crate) fn protected_paths_base(repo: &Path, branch: &str) -> Result<String, String> {
+    let head = git(repo, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .ok_or("HEAD cannot be resolved to a commit")?;
+    let base = git(
+        repo,
+        &["merge-base", &format!("refs/heads/{branch}"), &head],
+    )
+    .ok_or_else(|| format!("no merge base of HEAD and the integration branch {branch}"))?;
+    if base != head {
+        return Ok(base);
+    }
+    git(
+        repo,
+        &["rev-parse", "--verify", "refs/gal/last-good^{commit}"],
+    )
+    .ok_or_else(|| {
+        format!("HEAD is the merge base with {branch} and refs/gal/last-good cannot be resolved")
+    })
+}
+
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .current_dir(repo)

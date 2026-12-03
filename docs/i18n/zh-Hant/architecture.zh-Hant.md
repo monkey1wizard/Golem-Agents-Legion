@@ -260,7 +260,7 @@ GAL 無法確立單元的輸入涵蓋時，該單元改為綁定整個受測 tre
 
 帶 prompt 的執行使用計畫管道目錄下的兩個建置槽位，即 `cargo-target-base` 與 `cargo-target-head`。過長的槽位路徑會移到系統暫存目錄下。同一計畫的後續執行可以重用某個槽位以相同建置鍵保存的建置。本機執行器上的 routed 管道 TESTER 把 `CARGO_TARGET_DIR` 指向 `test-slot.current.json` 指出的槽位，該檔案不存在時指向槽位 0。遠端的管道 TEST 派送會得到指向遠端工作目錄下槽位 0 的 `CARGO_TARGET_DIR` 前綴。
 
-容量預算是名為 `regression-capacity-<digest>.lock` 的鎖檔。帶 prompt 的執行把該檔案放在計畫管道目錄中。執行依槽位編號順序取得槽位鎖，然後取得預算。
+容量預算是名為 `regression-capacity-<digest>.lock` 的鎖檔。帶 prompt 的執行把該檔案放在計畫管道目錄中。執行依槽位編號順序取得槽位鎖，然後取得預算。預算的 CPU 槽位數是本機設定中的 `testRun.unitCapacity`。沒有這個欄位時，依邏輯 CPU 數 `n` 計算 `max(min(n, 3), n / 3)`，無法取得 CPU 數時為 1。記憶體大小是 `testRun.memoryMib`，沒有這個欄位時為每個 CPU 槽位 512 MiB。
 
 把 finalize 與 quickfix 移到引擎上，屬於計畫 `feat-finalize-test-rounds`。該計畫落地之前，這兩個流程維持目前的測試執行方式。
 

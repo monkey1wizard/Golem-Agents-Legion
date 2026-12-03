@@ -12,10 +12,13 @@
 //! Extraction is pure (operates on the prompt text); git/clock/routing context is
 //! passed in by the caller so the assembly stays deterministic and testable.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{report::CriterionBinding, PipelineError};
+use claims_table::{ClaimProof, ClaimRow};
 use thiserror::Error;
+
+pub mod claims_table;
 
 /// Closed top-level key set for TEST and AUDIT `Pipeline Evidence` objects.
 pub const PIPELINE_EVIDENCE_KEYS: [&str; 12] = [
@@ -188,6 +191,191 @@ pub fn audit_verdict(receipt: &str) -> Result<(), VerdictError> {
     }
 }
 
+/// The fixed input list of one AUDIT receipt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditScope {
+    /// The files that the task changed, as repository-relative paths.
+    pub files: Vec<String>,
+    /// The runs of changed lines of English documents as `path:start-end`. It is `None` when the
+    /// prompt does not declare `PROSE_AUDIT: required`.
+    pub prose_ranges: Option<Vec<String>>,
+}
+
+const AUDIT_FILE_COLUMNS: [&str; 3] = ["File", "Verdict", "Note"];
+const AUDIT_PROSE_COLUMNS: [&str; 3] = ["Lines", "Verdict", "Note"];
+
+/// The verdict rows of the tables of `receipt` with the header `columns`, outside code fences.
+/// A table is a run of lines that start with a pipe. The second value is every shape error.
+fn audit_table_rows(receipt: &str, columns: &[&str; 3]) -> (Vec<(String, String)>, Vec<String>) {
+    let mut rows = Vec::new();
+    let mut errors = Vec::new();
+    let mut tables = 0;
+    let mut in_table = false;
+    let mut in_fence = false;
+    for line in receipt.lines() {
+        if is_fence(line) {
+            in_fence = !in_fence;
+            in_table = false;
+            continue;
+        }
+        let line = line.trim();
+        if in_fence || !line.starts_with('|') {
+            in_table = false;
+            continue;
+        }
+        let cells = l3_table_cells(line);
+        if !in_table {
+            in_table = true;
+            if cells == *columns {
+                tables += 1;
+            } else {
+                // Another table. Its rows are no verdict.
+                in_table = false;
+                continue;
+            }
+            continue;
+        }
+        if cells
+            .iter()
+            .all(|cell| cell.chars().all(|ch| matches!(ch, '-' | ':')))
+        {
+            continue;
+        }
+        if !(2..=3).contains(&cells.len()) {
+            errors.push(format!(
+                "row {line:?} does not have the cells {}",
+                columns.join(", ")
+            ));
+            continue;
+        }
+        let item = cells[0]
+            .trim_matches('`')
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        rows.push((item, cells[1].clone()));
+    }
+    if tables > 1 {
+        errors.push(format!(
+            "the receipt holds {tables} tables with the header {}",
+            columns.join(" | ")
+        ));
+    }
+    if tables == 0 {
+        errors.push(format!(
+            "the receipt has no table with the header {}",
+            columns.join(" | ")
+        ));
+    }
+    (rows, errors)
+}
+
+/// Compares the rows of one table with the expected items and lists every difference.
+fn audit_table_problems(
+    name: &str,
+    rows: &[(String, String)],
+    expected: &[String],
+) -> (Vec<String>, bool) {
+    let mut problems = Vec::new();
+    let missing: Vec<&str> = expected
+        .iter()
+        .filter(|item| !rows.iter().any(|(row, _)| row == *item))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        problems.push(format!(
+            "{name} has no verdict for [{}]",
+            missing.join(", ")
+        ));
+    }
+    let mut extra: Vec<&str> = Vec::new();
+    let mut repeated: Vec<&str> = Vec::new();
+    let mut invalid: Vec<String> = Vec::new();
+    let mut failed = false;
+    for (index, (item, verdict)) in rows.iter().enumerate() {
+        if !expected.contains(item) && !extra.contains(&item.as_str()) {
+            extra.push(item);
+        }
+        if rows[..index].iter().any(|(earlier, _)| earlier == item)
+            && !repeated.contains(&item.as_str())
+        {
+            repeated.push(item);
+        }
+        match verdict.as_str() {
+            "PASS" | "N/A" => {}
+            "FAIL" => failed = true,
+            other => invalid.push(format!("{item}: {other:?}")),
+        }
+    }
+    if !extra.is_empty() {
+        problems.push(format!(
+            "{name} lists [{}] outside the scope",
+            extra.join(", ")
+        ));
+    }
+    if !repeated.is_empty() {
+        problems.push(format!(
+            "{name} lists [{}] more than once",
+            repeated.join(", ")
+        ));
+    }
+    if !invalid.is_empty() {
+        problems.push(format!(
+            "{name} has a Verdict that is not PASS, FAIL, or N/A for [{}]",
+            invalid.join(", ")
+        ));
+    }
+    (problems, failed)
+}
+
+/// Checks that an AUDIT receipt gives one verdict for every item of its fixed input. The file table
+/// `| File | Verdict | Note |` covers `scope.files`. The table `| Lines | Verdict | Note |` covers
+/// `scope.prose_ranges` when the prompt declares `PROSE_AUDIT: required` and a range exists. Every
+/// difference is listed at once, and a `FAIL` verdict beside `<!-- AUDIT_REVIEW: CLEAR -->` is a
+/// format error. Every failure is a format error. The check applies to a receipt when it is
+/// placed, so a receipt that an earlier version placed is not checked again.
+pub fn check_audit_scope(receipt: &str, scope: &AuditScope) -> Result<(), VerdictError> {
+    let mut problems = Vec::new();
+    let mut failed = Vec::new();
+    let tables = [
+        ("the file table", &AUDIT_FILE_COLUMNS, Some(&scope.files)),
+        (
+            "the prose-audit table",
+            &AUDIT_PROSE_COLUMNS,
+            scope.prose_ranges.as_ref(),
+        ),
+    ];
+    for (name, columns, expected) in tables {
+        let Some(expected) = expected.filter(|items| !items.is_empty()) else {
+            continue;
+        };
+        let (rows, errors) = audit_table_rows(receipt, columns);
+        problems.extend(errors.into_iter().map(|error| format!("{name}: {error}")));
+        let (found, has_failure) = audit_table_problems(name, &rows, expected);
+        problems.extend(found);
+        if has_failure {
+            failed.push(name);
+        }
+    }
+    let clear = receipt
+        .lines()
+        .any(|line| line.trim() == "<!-- AUDIT_REVIEW: CLEAR -->");
+    if clear && !failed.is_empty() {
+        problems.push(format!(
+            "AUDIT_REVIEW is CLEAR but {} holds FAIL",
+            failed.join(" and ")
+        ));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(VerdictError::Format(format!(
+            "AUDIT receipt is incomplete: {}",
+            problems.join("; ")
+        )))
+    }
+}
+
 /// 5 KB soft target for a task spec (legacy warns past this).
 pub const SPEC_SIZE_TARGET_BYTES: usize = 5 * 1024;
 
@@ -308,6 +496,53 @@ pub fn commit_note_hash(line: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Every commit that the note of a `[x]` task line records. This is the only owner of the
+/// note grammar for lists of commits.
+///
+/// The note is the group that starts last in the line, either `*(<hash>, <hash>)*` or
+/// `` (`<hash>`, `<hash>`) ``. Tokens are separated by a comma and optional whitespace. The
+/// backtick form wraps each token in its own backticks. Every token has to be 7 to 40 hex
+/// digits. When one token fails, the whole group is no note and the result is empty. A
+/// failing later group is not replaced by an earlier one. Plain parentheses, an unchecked
+/// line and a line without a group give an empty list.
+pub fn commit_note_hashes(line: &str) -> Vec<String> {
+    if !line.trim_start().starts_with("- [x]") {
+        return Vec::new();
+    }
+    let star = line.rfind("*(").map(|at| (at, at + 2, ")*", false));
+    let tick = line.rfind("(`").map(|at| (at, at + 1, ")", true));
+    let group = match (star, tick) {
+        (Some(star), Some(tick)) => Some(if star.0 > tick.0 { star } else { tick }),
+        (star, tick) => star.or(tick),
+    };
+    let Some((_, from, end, ticked)) = group else {
+        return Vec::new();
+    };
+    let Some(len) = line[from..].find(end) else {
+        return Vec::new();
+    };
+    let mut hashes = Vec::new();
+    for token in line[from..from + len].split(',') {
+        let token = token.trim();
+        let token = if ticked {
+            match token
+                .strip_prefix('`')
+                .and_then(|inner| inner.strip_suffix('`'))
+            {
+                Some(inner) => inner,
+                None => return Vec::new(),
+            }
+        } else {
+            token
+        };
+        if !(7..=40).contains(&token.len()) || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Vec::new();
+        }
+        hashes.push(token.to_string());
+    }
+    hashes
 }
 
 /// Project the immutable contract of a plan prompt: remove exactly the progress
@@ -1463,6 +1698,143 @@ pub fn parse_plan_task_files(
     Ok(paths)
 }
 
+/// The `**Risk**` value of one plan task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskRisk {
+    /// The task block has no `**Risk**` field.
+    Missing,
+    /// The field is exactly `none`.
+    None,
+    /// The field lists only high-risk tags.
+    Tags(Vec<String>),
+    /// The field holds a value outside the tag set, or `none` with other values.
+    Unknown(String),
+}
+
+/// Whether a task needs a task-stage AUDIT, and the first reason that decided it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRequirement {
+    pub required: bool,
+    pub reason: String,
+}
+
+const HIGH_RISK_TAGS: [&str; 4] = ["security", "data-migration", "concurrency", "public-api"];
+
+/// Read the `**Risk**` field of one task. A task that cannot be located has no field.
+pub fn task_risk(prompt: &str, task: &str) -> TaskRisk {
+    let lines: Vec<&str> = prompt.lines().collect();
+    let block = match strict_plan_task_block(&lines, task) {
+        Ok(block) => block,
+        Err(_) => return TaskRisk::Missing,
+    };
+    let values: Vec<&str> = block
+        .iter()
+        .filter_map(|line| {
+            line.trim_start()
+                .strip_prefix("- ")?
+                .strip_prefix("**Risk**:")
+                .map(str::trim)
+        })
+        .collect();
+    match values.as_slice() {
+        [] => TaskRisk::Missing,
+        [value] => parse_risk_value(value),
+        _ => TaskRisk::Unknown("duplicate Risk field".to_string()),
+    }
+}
+
+fn parse_risk_value(value: &str) -> TaskRisk {
+    let tokens: Vec<&str> = value.split(',').map(str::trim).collect();
+    if tokens == ["none"] {
+        return TaskRisk::None;
+    }
+    let mut tags = Vec::new();
+    for token in tokens {
+        if token == "none" || !HIGH_RISK_TAGS.contains(&token) {
+            return TaskRisk::Unknown(token.to_string());
+        }
+        tags.push(token.to_string());
+    }
+    TaskRisk::Tags(tags)
+}
+
+/// Decide whether a task needs AUDIT. Checks run in order and the first match is the reason.
+pub fn audit_requirement(
+    prompt: &str,
+    task: &str,
+    protected: Result<&[String], &str>,
+) -> AuditRequirement {
+    let required = |reason: String| AuditRequirement {
+        required: true,
+        reason,
+    };
+    match task_risk(prompt, task) {
+        TaskRisk::Missing => return required("risk-missing".to_string()),
+        TaskRisk::Tags(tags) => return required(format!("risk-tag:{}", tags.join(","))),
+        TaskRisk::Unknown(value) => return required(format!("risk-unknown:{value}")),
+        TaskRisk::None => {}
+    }
+    let files = match parse_plan_task_files(prompt, task) {
+        Ok(files) => files,
+        Err(error) => return required(format!("files-unreadable:{error}")),
+    };
+    let entries = match protected {
+        Ok(entries) => entries,
+        Err(cause) => return required(format!("protected-paths-unreadable:{cause}")),
+    };
+    let normalized: Vec<String> = files.iter().map(|file| normalize_repo_path(file)).collect();
+    if let Some(path) = normalized.iter().find(|path| {
+        entries
+            .iter()
+            .map(|entry| normalize_repo_path(entry))
+            .any(|entry| path_is_under(path, &entry) || path_is_under(&entry, path))
+    }) {
+        return required(format!("protected-path:{path}"));
+    }
+    if prose_audit_declared(prompt) && normalized.iter().any(|path| is_english_doc_path(path)) {
+        return required("prose-audit".to_string());
+    }
+    if let Some(name) = normalized.iter().find(|path| !path.contains('/')) {
+        return required(format!("protected-path-ambiguous:{name}"));
+    }
+    AuditRequirement {
+        required: false,
+        reason: "risk-none".to_string(),
+    }
+}
+
+fn normalize_repo_path(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn path_is_under(path: &str, entry: &str) -> bool {
+    path == entry || path.starts_with(&format!("{entry}/"))
+}
+
+/// An English Markdown document, which is what a prose-audit covers.
+pub fn is_english_markdown_path(path: &str) -> bool {
+    is_english_doc_path(path) && path.ends_with(".md")
+}
+
+fn is_english_doc_path(path: &str) -> bool {
+    path == "README.md"
+        || path == "docs"
+        || (path.starts_with("docs/") && !path.starts_with("docs/i18n/"))
+        || (!path.contains('/') && path.ends_with(".md"))
+}
+
+/// The `PROSE_AUDIT: required` line must appear before the first `## ` heading.
+pub fn prose_audit_declared(prompt: &str) -> bool {
+    prompt
+        .lines()
+        .take_while(|line| !line.starts_with("## "))
+        .any(|line| line.trim() == "PROSE_AUDIT: required")
+}
+
 /// A unique, still-open remediation instruction owned by the orchestrator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRetryHandoff {
@@ -1947,7 +2319,7 @@ fn phase_receipt_format_instruction(
         )
     } else {
         (
-            "Write exactly one marker: `<!-- AUDIT_REVIEW: CLEAR -->` or `<!-- AUDIT_REVIEW: FINDINGS-OPEN -->`.",
+            "Write exactly one marker: `<!-- AUDIT_REVIEW: CLEAR -->` or `<!-- AUDIT_REVIEW: FINDINGS-OPEN -->`. Also write `| File | Verdict | Note |` and, with `PROSE_AUDIT: required`, `| Lines | Verdict | Note |`.",
             "AUDITOR",
         )
     };
@@ -2463,6 +2835,213 @@ pub fn render_finalize_review_writeback(
     Ok(rendered)
 }
 
+const L3_TABLE_COLUMNS: [&str; 6] = ["ID", "Claim", "Code", "Proof", "Verdict", "Commit"];
+
+/// One row of the L3 table of an earlier managed review block.
+struct L3Record {
+    claim: String,
+    code: String,
+    proof: String,
+    verdict: String,
+    commit: String,
+}
+
+impl L3Record {
+    /// True when the record holds a judgment of this claim, code and proof that can be carried
+    /// forward.
+    fn l3_record_holds(&self, row: &ClaimRow) -> bool {
+        self.claim == row.claim
+            && self.code == row.code
+            && self.proof == l3_proof_text(&row.proof)
+            && !self.verdict.is_empty()
+            && !self.commit.is_empty()
+    }
+}
+
+/// The IDs of the claims rows that the finalize review must compare again, in row order.
+///
+/// `prior` is the previous managed review block. A row is carried forward only when `prior`
+/// holds a verdict for the same Claim, Code and Proof, no file that Code cites is in `changed_paths`
+/// and, for a row that cites a test, every test file of `proof_files` is outside
+/// `changed_paths`. A row that cites a test without a known test file is compared again.
+pub fn l3_rows_needing_review(
+    rows: &[ClaimRow],
+    changed_paths: &BTreeSet<String>,
+    prior: Option<&str>,
+    proof_files: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
+    let records = l3_prior_records(prior);
+    rows.iter()
+        .filter(|row| {
+            let held = records
+                .get(&row.id)
+                .is_some_and(|record| record.l3_record_holds(row));
+            let test_changed = match row.proof {
+                ClaimProof::Rationale(_) => false,
+                ClaimProof::Test { .. } | ClaimProof::MissingReference => proof_files
+                    .get(&row.id)
+                    .is_none_or(|files| files.is_empty() || !files.is_disjoint(changed_paths)),
+            };
+            !held || test_changed || l3_code_cites(&row.code, changed_paths)
+        })
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+/// The full L3 table of `rows`. `fresh` holds the ID, Verdict and Commit of each row that the
+/// review agent compared. Another row keeps the verdict and commit of `prior` while its Claim,
+/// Code and Proof are the same, and has empty cells otherwise.
+pub fn merge_l3_verdicts(
+    rows: &[ClaimRow],
+    prior: Option<&str>,
+    fresh: &[(String, String, String)],
+) -> String {
+    let records = l3_prior_records(prior);
+    let mut table = format!(
+        "| {} |\n|{}\n",
+        L3_TABLE_COLUMNS.join(" | "),
+        " --- |".repeat(L3_TABLE_COLUMNS.len())
+    );
+    for row in rows {
+        let (verdict, commit) = fresh
+            .iter()
+            .find(|(id, _, _)| *id == row.id)
+            .map(|(_, verdict, commit)| (verdict.as_str(), commit.as_str()))
+            .or_else(|| {
+                records
+                    .get(&row.id)
+                    .filter(|record| record.l3_record_holds(row))
+                    .map(|record| (record.verdict.as_str(), record.commit.as_str()))
+            })
+            .unwrap_or_default();
+        let proof = l3_proof_text(&row.proof);
+        let cells = [
+            row.id.as_str(),
+            row.claim.as_str(),
+            row.code.as_str(),
+            proof.as_str(),
+            verdict,
+            commit,
+        ]
+        .map(l3_cell_text);
+        table.push_str(&format!("| {} |\n", cells.join(" | ")));
+    }
+    table
+}
+
+/// The rows of the first L3 table of `prior` by ID. An ID that the table holds twice has no
+/// record.
+fn l3_prior_records(prior: Option<&str>) -> BTreeMap<String, L3Record> {
+    let mut records = BTreeMap::new();
+    let mut repeated = BTreeSet::new();
+    let mut in_table = false;
+    let mut in_fence = false;
+    for line in prior.unwrap_or_default().lines() {
+        if is_fence(line) {
+            in_fence = !in_fence;
+        }
+        let line = line.trim();
+        if in_fence || !line.starts_with('|') {
+            if in_table {
+                break;
+            }
+            continue;
+        }
+        let cells = l3_table_cells(line);
+        if !in_table {
+            in_table = cells == L3_TABLE_COLUMNS;
+            continue;
+        }
+        // The separator line has only dashes and colons, which is no claim.
+        let separator = cells
+            .iter()
+            .all(|cell| cell.chars().all(|ch| matches!(ch, '-' | ':')));
+        let Ok([id, claim, code, proof, verdict, commit]) = <[String; 6]>::try_from(cells) else {
+            continue;
+        };
+        if separator {
+            continue;
+        }
+        let record = L3Record {
+            claim,
+            code,
+            proof,
+            verdict,
+            commit,
+        };
+        if records.insert(id.clone(), record).is_some() {
+            repeated.insert(id);
+        }
+    }
+    records.retain(|id, _| !repeated.contains(id));
+    records
+}
+
+/// Cells of one L3 table line. `\|` is a literal pipe inside a cell.
+fn l3_table_cells(line: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut chars = line.chars().peekable();
+    chars.next_if_eq(&'|');
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&'|') => cell.extend(chars.next()),
+            '|' => cells.push(std::mem::take(&mut cell).trim().to_string()),
+            other => cell.push(other),
+        }
+    }
+    if !cell.trim().is_empty() {
+        cells.push(cell.trim().to_string());
+    }
+    cells
+}
+
+fn l3_cell_text(text: &str) -> String {
+    text.replace(['\r', '\n'], " ").replace('|', "\\|")
+}
+
+/// The Proof cell of a claims row in one canonical spelling.
+fn l3_proof_text(proof: &ClaimProof) -> String {
+    match proof {
+        ClaimProof::Test { package, case } => format!("test: {package} {case}"),
+        ClaimProof::MissingReference => "test:".to_string(),
+        ClaimProof::Rationale(reason) => format!("rationale: {reason}").trim_end().to_string(),
+    }
+}
+
+/// The IDs of the claims rows whose Code cell names none of `tracked_paths`, in row order. No
+/// later change of a file selects such a row, so the finalize review must compare it again.
+pub fn l3_rows_without_code_path(
+    rows: &[ClaimRow],
+    tracked_paths: &BTreeSet<String>,
+) -> Vec<String> {
+    rows.iter()
+        .filter(|row| !l3_code_cites(&row.code, tracked_paths))
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+/// True when the Code cell cites one of `changed_paths`. A cited file is a path, or the end of
+/// a path after a `/`, with an optional `:line` suffix. A cited directory ends with `/`.
+fn l3_code_cites(code: &str, changed_paths: &BTreeSet<String>) -> bool {
+    code.split(|ch: char| ch.is_whitespace() || ",;()[]{}<>\"'`，；、（）".contains(ch))
+        .filter_map(|token| {
+            let token = token.split([':', '#']).next()?.replace('\\', "/");
+            let token = token.trim_start_matches("./").trim_end_matches('.');
+            (!token.is_empty()).then(|| token.to_string())
+        })
+        .any(|token| {
+            changed_paths.iter().any(|path| {
+                if token.ends_with('/') {
+                    path.starts_with(&token)
+                } else {
+                    path.strip_suffix(&token)
+                        .is_some_and(|head| head.is_empty() || head.ends_with('/'))
+                }
+            })
+        })
+}
+
 /// Length-prefixed binary framing: `u64be(len) || bytes`.
 pub fn lp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + data.len());
@@ -2533,6 +3112,10 @@ pub fn validate_repo_path(path: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    fn fixture_task(n: u32) -> String {
+        format!("T-{n:02}")
+    }
+
     #[test]
     fn commit_note_hash_extracts_only_hex() {
         let tid = |n: u32| format!("T-{n:02}");
@@ -2547,6 +3130,140 @@ mod tests {
         assert_eq!(
             commit_note_hash(&format!("- [ ] {} — pending *(ff62d9c)*", tid(2))),
             None
+        );
+    }
+
+    fn hashes(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn commit_note_hashes_reads_every_token_of_a_star_group() {
+        assert_eq!(
+            commit_note_hashes(&format!("- [x] {} — a. *(ff62d9c)*", fixture_task(1))),
+            hashes(&["ff62d9c"])
+        );
+        assert_eq!(
+            commit_note_hashes(&format!(
+                "- [x] {} — a. *(ff62d9c, 8de46d82a)*",
+                fixture_task(1)
+            )),
+            hashes(&["ff62d9c", "8de46d82a"])
+        );
+        // Commas with and without whitespace mix in one list.
+        assert_eq!(
+            commit_note_hashes(&format!(
+                "- [x] {} — a. *(ff62d9c,8de46d82a,  0123456789abcdef)*",
+                fixture_task(1)
+            )),
+            hashes(&["ff62d9c", "8de46d82a", "0123456789abcdef"])
+        );
+        // One bad token makes the group no note. So does a short, long or empty token.
+        for note in [
+            "*(ff62d9c, verify-only)*",
+            "*(ff62d9c, abc12)*",
+            "*(ff62d9c, )*",
+            "*(ff62d9c,, 8de46d82a)*",
+            &format!("*(ff62d9c, {})*", "a".repeat(41)),
+        ] {
+            assert!(
+                commit_note_hashes(&format!("- [x] {} — a. {note}", fixture_task(1))).is_empty(),
+                "{note}"
+            );
+        }
+        // A forty-digit id is the longest accepted token.
+        let full = "a".repeat(40);
+        assert_eq!(
+            commit_note_hashes(&format!("- [x] {} — a. *({full})*", fixture_task(1))),
+            vec![full]
+        );
+    }
+
+    #[test]
+    fn commit_note_hashes_reads_the_backtick_form() {
+        assert_eq!(
+            commit_note_hashes(&format!("- [x] {} — a (`55bb5266`)", fixture_task(7))),
+            hashes(&["55bb5266"])
+        );
+        assert_eq!(
+            commit_note_hashes(&format!(
+                "- [x] {} — a (`55bb5266`, `bdb457b95`)",
+                fixture_task(7)
+            )),
+            hashes(&["55bb5266", "bdb457b95"])
+        );
+        assert_eq!(
+            commit_note_hashes(&format!(
+                "- [x] {} — a (`55bb5266`,`bdb457b95`)",
+                fixture_task(7)
+            )),
+            hashes(&["55bb5266", "bdb457b95"])
+        );
+        // Every token needs its own backticks, and the backtick text has to be hex.
+        for note in [
+            "(`55bb5266`, bdb457b95)",
+            "(`55bb5266, bdb457b95`)",
+            "(`55bb5266`, `verify-only`)",
+            "(`55bb5266`, ``)",
+            "(`55bb5266`",
+        ] {
+            assert!(
+                commit_note_hashes(&format!("- [x] {} — a {note}", fixture_task(7))).is_empty(),
+                "{note}"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_note_hashes_takes_the_later_group_in_either_order() {
+        assert_eq!(
+            commit_note_hashes(&format!(
+                "- [x] {} — a *(1111111)* (`2222222`)",
+                fixture_task(2)
+            )),
+            hashes(&["2222222"])
+        );
+        assert_eq!(
+            commit_note_hashes(&format!(
+                "- [x] {} — a (`1111111`) *(2222222)*",
+                fixture_task(2)
+            )),
+            hashes(&["2222222"])
+        );
+        // A later group that fails is not replaced by the earlier one.
+        assert!(commit_note_hashes(&format!(
+            "- [x] {} — a *(1111111)* (`verify-only`)",
+            fixture_task(2)
+        ))
+        .is_empty());
+        assert!(commit_note_hashes(&format!(
+            "- [x] {} — a (`1111111`) *(verify-only)*",
+            fixture_task(2)
+        ))
+        .is_empty());
+    }
+
+    #[test]
+    fn commit_note_hashes_ignores_plain_parentheses_and_unchecked_lines() {
+        assert!(
+            commit_note_hashes(&format!("- [x] {} — a (verify-only)", fixture_task(3))).is_empty()
+        );
+        assert!(commit_note_hashes(&format!("- [x] {} — a (ff62d9c)", fixture_task(3))).is_empty());
+        assert!(commit_note_hashes(&format!("- [x] {} — a", fixture_task(3))).is_empty());
+        assert!(
+            commit_note_hashes(&format!("- [ ] {} — a *(ff62d9c)*", fixture_task(3))).is_empty()
+        );
+        assert!(
+            commit_note_hashes(&format!("- [ ] {} — a (`ff62d9c`)", fixture_task(3))).is_empty()
+        );
+        assert!(commit_note_hashes(&format!("{} — a *(ff62d9c)*", fixture_task(3))).is_empty());
+        // Plain parentheses after the note do not hide it.
+        assert_eq!(
+            commit_note_hashes(&format!(
+                "- [x] {} — a (see R13) *(ff62d9c)*",
+                fixture_task(3)
+            )),
+            hashes(&["ff62d9c"])
         );
     }
 
@@ -4783,5 +5500,834 @@ mod finalize_review_tests {
             render_finalize_review_writeback(&[0xff, 0xfe], b"### Finalize Review 2026-10-08\n"),
             Err(FinalizeReviewError::Pipeline(PipelineError::PromptUtf8(_)))
         ));
+    }
+
+    // Plan-task identities are four characters wide, so compose them at runtime.
+    fn risk_tid(n: u32) -> String {
+        format!("T-{:02}", n)
+    }
+
+    fn risk_prompt(risk_field: Option<&str>, files_block: &str, header: bool) -> String {
+        let mut out = String::new();
+        if header {
+            out.push_str("PROSE_AUDIT: required\n\n");
+        }
+        out.push_str(&format!("## Tasks\n\n- [ ] {} — Change.\n", risk_tid(2)));
+        if let Some(risk) = risk_field {
+            out.push_str(&format!("  - **Risk**: {risk}\n"));
+        }
+        out.push_str(files_block);
+        out
+    }
+
+    fn risk_files(paths: &[&str]) -> String {
+        let mut out = String::from("  - **Files**:\n");
+        for path in paths {
+            out.push_str(&format!("    - `{path}`\n"));
+        }
+        out
+    }
+
+    #[test]
+    fn unified_risk_task_risk_parses_none_alone() {
+        let prompt = risk_prompt(Some("none"), &risk_files(&["src/a.rs"]), false);
+        assert_eq!(task_risk(&prompt, &risk_tid(2)), TaskRisk::None);
+    }
+
+    #[test]
+    fn unified_risk_task_risk_parses_trimmed_tags() {
+        let prompt = risk_prompt(
+            Some("security ,  public-api"),
+            &risk_files(&["src/a.rs"]),
+            false,
+        );
+        assert_eq!(
+            task_risk(&prompt, &risk_tid(2)),
+            TaskRisk::Tags(vec!["security".to_string(), "public-api".to_string()])
+        );
+    }
+
+    #[test]
+    fn unified_risk_none_with_other_values_is_unknown() {
+        for value in ["none, security", "security, none"] {
+            let prompt = risk_prompt(Some(value), &risk_files(&["src/a.rs"]), false);
+            assert_eq!(
+                task_risk(&prompt, &risk_tid(2)),
+                TaskRisk::Unknown("none".to_string()),
+                "value {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_risk_unknown_tag_is_unknown() {
+        let prompt = risk_prompt(Some("ui"), &risk_files(&["src/a.rs"]), false);
+        assert_eq!(
+            task_risk(&prompt, &risk_tid(2)),
+            TaskRisk::Unknown("ui".to_string())
+        );
+        let mixed = risk_prompt(Some("security, ui"), &risk_files(&["src/a.rs"]), false);
+        assert_eq!(
+            task_risk(&mixed, &risk_tid(2)),
+            TaskRisk::Unknown("ui".to_string())
+        );
+    }
+
+    #[test]
+    fn unified_risk_missing_or_misspelled_field_is_missing() {
+        let absent = risk_prompt(None, &risk_files(&["src/a.rs"]), false);
+        assert_eq!(task_risk(&absent, &risk_tid(2)), TaskRisk::Missing);
+        let misspelled = format!(
+            "## Tasks\n\n- [ ] {} — Change.\n  - **Risks**: none\n  - **Files**: `src/a.rs`\n",
+            risk_tid(2)
+        );
+        assert_eq!(task_risk(&misspelled, &risk_tid(2)), TaskRisk::Missing);
+        assert_eq!(task_risk(&absent, &risk_tid(99)), TaskRisk::Missing);
+    }
+
+    #[test]
+    fn unified_risk_audit_missing_risk_requires_audit() {
+        let prompt = risk_prompt(None, &risk_files(&["src/a.rs"]), false);
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&[])),
+            AuditRequirement {
+                required: true,
+                reason: "risk-missing".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_each_high_risk_tag_requires_audit() {
+        for tag in ["security", "data-migration", "concurrency", "public-api"] {
+            let prompt = risk_prompt(Some(tag), &risk_files(&["src/a.rs"]), false);
+            let decision = audit_requirement(&prompt, &risk_tid(2), Ok(&[]));
+            assert!(decision.required, "tag {tag}");
+            assert_eq!(decision.reason, format!("risk-tag:{tag}"));
+        }
+    }
+
+    #[test]
+    fn unified_risk_audit_unknown_value_requires_audit() {
+        let prompt = risk_prompt(Some("ui"), &risk_files(&["src/a.rs"]), false);
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&[])),
+            AuditRequirement {
+                required: true,
+                reason: "risk-unknown:ui".to_string(),
+            }
+        );
+        let none_mixed = risk_prompt(Some("none, security"), &risk_files(&["src/a.rs"]), false);
+        assert_eq!(
+            audit_requirement(&none_mixed, &risk_tid(2), Ok(&[])).reason,
+            "risk-unknown:none"
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_files_parse_failure_requires_audit() {
+        let prompt = risk_prompt(Some("none"), "  - **Files**: src/a.rs\n", false);
+        let cause = parse_plan_task_files(&prompt, &risk_tid(2)).unwrap_err();
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&[])),
+            AuditRequirement {
+                required: true,
+                reason: format!("files-unreadable:{cause}"),
+            }
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_protected_err_requires_audit_even_for_none() {
+        let prompt = risk_prompt(Some("none"), &risk_files(&["src/a.rs"]), false);
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Err("no heading")),
+            AuditRequirement {
+                required: true,
+                reason: "protected-paths-unreadable:no heading".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_protected_equal_path_requires_audit() {
+        let prompt = risk_prompt(Some("none"), &risk_files(&["src/core.rs"]), false);
+        let entries = vec!["src/core.rs".to_string()];
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&entries)),
+            AuditRequirement {
+                required: true,
+                reason: "protected-path:src/core.rs".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_protected_prefix_with_slash_requires_audit() {
+        let prompt = risk_prompt(Some("none"), &risk_files(&["src/core/mod.rs"]), false);
+        let entries = vec!["src/core/".to_string()];
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&entries)).reason,
+            "protected-path:src/core/mod.rs"
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_protected_string_prefix_without_slash_is_not_protected() {
+        let prompt = risk_prompt(Some("none"), &risk_files(&["src/core.rs"]), false);
+        let entries = vec!["src/core".to_string()];
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&entries)),
+            AuditRequirement {
+                required: false,
+                reason: "risk-none".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_prose_english_docs_requires_audit() {
+        for path in ["docs/guide.md", "README.md"] {
+            let prompt = risk_prompt(Some("none"), &risk_files(&[path]), true);
+            assert_eq!(
+                audit_requirement(&prompt, &risk_tid(2), Ok(&[])),
+                AuditRequirement {
+                    required: true,
+                    reason: "prose-audit".to_string(),
+                },
+                "path {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_risk_audit_prose_header_without_english_docs_is_not_required() {
+        let prompt = risk_prompt(Some("none"), &risk_files(&["src/lib.rs"]), true);
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&[])).reason,
+            "risk-none"
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_english_docs_without_header_is_not_required() {
+        let prompt = risk_prompt(Some("none"), &risk_files(&["docs/guide.md"]), false);
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&[])).reason,
+            "risk-none"
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_i18n_docs_do_not_trigger_prose_audit() {
+        let prompt = risk_prompt(
+            Some("none"),
+            &risk_files(&["docs/i18n/zh-TW/guide.zh-TW.md"]),
+            true,
+        );
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&[])),
+            AuditRequirement {
+                required: false,
+                reason: "risk-none".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_header_after_first_heading_is_ignored() {
+        let prompt = format!(
+            "## Tasks\n\nPROSE_AUDIT: required\n\n- [ ] {} — Change.\n  - **Risk**: none\n{}",
+            risk_tid(2),
+            risk_files(&["docs/guide.md"])
+        );
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&[])).reason,
+            "risk-none"
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_ancestor_directory_in_files_requires_audit() {
+        let entries = vec!["plugins/gal-core/commands".to_string()];
+        for dir in ["plugins/gal-core/", "plugins/"] {
+            let prompt = risk_prompt(Some("none"), &risk_files(&[dir]), false);
+            let decision = audit_requirement(&prompt, &risk_tid(2), Ok(&entries));
+            assert!(decision.required, "dir {dir}");
+            assert!(decision.reason.starts_with("protected-path:"), "dir {dir}");
+        }
+    }
+
+    #[test]
+    fn unified_risk_audit_bare_basename_in_files_requires_audit() {
+        let entries = vec!["crates/cli/Cargo.toml".to_string()];
+        let prompt = risk_prompt(Some("none"), &risk_files(&["Cargo.toml"]), false);
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&entries)),
+            AuditRequirement {
+                required: true,
+                reason: "protected-path-ambiguous:Cargo.toml".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_prose_docs_ancestor_requires_audit() {
+        for dir in ["docs/"] {
+            let prompt = risk_prompt(Some("none"), &risk_files(&[dir]), true);
+            assert_eq!(
+                audit_requirement(&prompt, &risk_tid(2), Ok(&[])).reason,
+                "prose-audit",
+                "dir {dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_risk_audit_prose_bare_markdown_basename_requires_audit() {
+        let prompt = risk_prompt(Some("none"), &risk_files(&["CHANGELOG.md"]), true);
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&[])).reason,
+            "prose-audit"
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_shared_string_prefix_does_not_intersect_ancestor() {
+        let prompt = risk_prompt(Some("none"), &risk_files(&["src/co"]), false);
+        let entries = vec!["src/core/mod.rs".to_string()];
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&entries)).reason,
+            "risk-none"
+        );
+    }
+
+    #[test]
+    fn unified_risk_audit_risk_none_is_not_required() {
+        let prompt = risk_prompt(Some("none"), &risk_files(&["src/a.rs"]), false);
+        assert_eq!(
+            audit_requirement(&prompt, &risk_tid(2), Ok(&[])),
+            AuditRequirement {
+                required: false,
+                reason: "risk-none".to_string(),
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod l3_review_tests {
+    use super::*;
+
+    fn unified_l3_row(id: &str, claim: &str, code: &str, proof: ClaimProof) -> ClaimRow {
+        ClaimRow {
+            id: id.to_string(),
+            document: claims_table::DocumentRange {
+                path: "README.md".to_string(),
+                start: 1,
+                end: 1,
+            },
+            claim: claim.to_string(),
+            code: code.to_string(),
+            proof,
+        }
+    }
+
+    /// C1 cites a test, C2 has a rationale and C3 cites a test and a directory.
+    fn unified_l3_rows() -> Vec<ClaimRow> {
+        let test = |case: &str| ClaimProof::Test {
+            package: "core".to_string(),
+            case: case.to_string(),
+        };
+        vec![
+            unified_l3_row(
+                "C1",
+                "The tool counts rows.",
+                "src/count.rs:12-20",
+                test("counts"),
+            ),
+            unified_l3_row(
+                "C2",
+                "Rows keep a | pipe and a \\| pair.",
+                "`crates/core/src/pipe.rs`, split_cells",
+                ClaimProof::Rationale("a design reason".to_string()),
+            ),
+            unified_l3_row(
+                "C3",
+                "The tool lists reports.",
+                "crates/report/",
+                test("lists"),
+            ),
+        ]
+    }
+
+    fn unified_l3_paths(paths: &[&str]) -> BTreeSet<String> {
+        paths.iter().map(|path| path.to_string()).collect()
+    }
+
+    fn unified_l3_files() -> BTreeMap<String, BTreeSet<String>> {
+        BTreeMap::from([
+            (
+                "C1".to_string(),
+                unified_l3_paths(&["crates/core/tests/count.rs", "crates/core/tests/more.rs"]),
+            ),
+            (
+                "C3".to_string(),
+                unified_l3_paths(&["crates/core/tests/list.rs"]),
+            ),
+        ])
+    }
+
+    fn unified_l3_judged(rows: &[ClaimRow], commit: &str) -> String {
+        let fresh: Vec<(String, String, String)> = rows
+            .iter()
+            .map(|row| (row.id.clone(), "PASS".to_string(), commit.to_string()))
+            .collect();
+        merge_l3_verdicts(rows, None, &fresh)
+    }
+
+    fn unified_l3_needing(rows: &[ClaimRow], changed: &[&str], prior: &str) -> Vec<String> {
+        l3_rows_needing_review(
+            rows,
+            &unified_l3_paths(changed),
+            Some(prior),
+            &unified_l3_files(),
+        )
+    }
+
+    #[test]
+    fn unified_l3_every_row_needs_review_without_a_prior_table() {
+        let rows = unified_l3_rows();
+        let judged = unified_l3_judged(&rows, "abc");
+        let fenced = format!("```\n{judged}```\n");
+        for prior in [
+            None,
+            Some("### Finalize Review 2026-12-01\n"),
+            Some(fenced.as_str()),
+        ] {
+            assert_eq!(
+                l3_rows_needing_review(&rows, &BTreeSet::new(), prior, &unified_l3_files()),
+                ["C1", "C2", "C3"],
+                "{prior:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_l3_unchanged_rows_are_carried_forward() {
+        let rows = unified_l3_rows();
+        let prior = unified_l3_judged(&rows, "abc");
+        let changed = [
+            "crates/core/src/other.rs",
+            "crates/core/src/recount.rs",
+            "crates/report.rs",
+        ];
+        assert!(unified_l3_needing(&rows, &changed, &prior).is_empty());
+        assert_eq!(merge_l3_verdicts(&rows, Some(&prior), &[]), prior);
+    }
+
+    #[test]
+    fn unified_l3_changed_claim_or_code_needs_review() {
+        let mut rows = unified_l3_rows();
+        let prior = unified_l3_judged(&rows, "abc");
+        rows[0].claim = "The tool counts every row.".to_string();
+        rows[2].code = "crates/report/src/list.rs".to_string();
+        rows.push(unified_l3_row(
+            "C4",
+            "A new claim.",
+            "src/new.rs",
+            ClaimProof::Rationale("a design reason".to_string()),
+        ));
+        assert_eq!(unified_l3_needing(&rows, &[], &prior), ["C1", "C3", "C4"]);
+    }
+
+    #[test]
+    fn unified_l3_changed_code_file_or_test_file_needs_review() {
+        let rows = unified_l3_rows();
+        let prior = unified_l3_judged(&rows, "abc");
+        for (changed, expected) in [
+            ("crates/core/src/count.rs", "C1"),
+            ("src/count.rs", "C1"),
+            ("crates/core/src/pipe.rs", "C2"),
+            ("crates/report/src/deep/list.rs", "C3"),
+            ("crates/core/tests/more.rs", "C1"),
+            ("crates/core/tests/list.rs", "C3"),
+        ] {
+            assert_eq!(
+                unified_l3_needing(&rows, &[changed], &prior),
+                [expected],
+                "{changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_l3_a_code_cell_without_a_tracked_path_needs_review() {
+        let mut rows = unified_l3_rows();
+        let tracked = unified_l3_paths(&[
+            "crates/core/src/count.rs",
+            "crates/core/src/pipe.rs",
+            "crates/report/src/list.rs",
+        ]);
+        assert!(l3_rows_without_code_path(&rows, &tracked).is_empty());
+        rows[0].code = "split_cells, Type::method".to_string();
+        rows[2].code = "the report and/or list".to_string();
+        assert_eq!(l3_rows_without_code_path(&rows, &tracked), ["C1", "C3"]);
+        assert_eq!(
+            l3_rows_without_code_path(&rows, &BTreeSet::new()),
+            ["C1", "C2", "C3"]
+        );
+    }
+
+    #[test]
+    fn unified_l3_test_row_without_a_known_test_file_needs_review() {
+        let mut rows = unified_l3_rows();
+        rows[1].proof = ClaimProof::MissingReference;
+        let prior = unified_l3_judged(&rows, "abc");
+        let mut files = unified_l3_files();
+        files.remove("C1");
+        files.insert("C3".to_string(), BTreeSet::new());
+        assert_eq!(
+            l3_rows_needing_review(&rows, &BTreeSet::new(), Some(&prior), &files),
+            ["C1", "C2", "C3"]
+        );
+    }
+
+    #[test]
+    fn unified_l3_incomplete_or_repeated_prior_rows_need_review() {
+        let rows = unified_l3_rows();
+        let judged = unified_l3_judged(&rows, "abc");
+        let unjudged = judged.replacen("| PASS | abc |", "|  |  |", 1);
+        assert_ne!(unjudged, judged);
+        assert_eq!(unified_l3_needing(&rows, &[], &unjudged), ["C1"]);
+        let last = judged.lines().last().unwrap();
+        let repeated = format!("{judged}{last}\n");
+        assert_eq!(unified_l3_needing(&rows, &[], &repeated), ["C3"]);
+    }
+
+    #[test]
+    fn unified_l3_merge_holds_every_row_and_prefers_fresh_verdicts() {
+        let mut rows = unified_l3_rows();
+        let prior = unified_l3_judged(&rows, "abc");
+        rows[0].claim = "The tool counts every row.".to_string();
+        rows[2].claim = "The tool lists every report.".to_string();
+        let fresh = [("C1".to_string(), "FAIL".to_string(), "def".to_string())];
+        let merged = merge_l3_verdicts(&rows, Some(&prior), &fresh);
+        assert_eq!(
+            merged,
+            concat!(
+                "| ID | Claim | Code | Proof | Verdict | Commit |\n",
+                "| --- | --- | --- | --- | --- | --- |\n",
+                "| C1 | The tool counts every row. | src/count.rs:12-20 | ",
+                "test: core counts | FAIL | def |\n",
+                "| C2 | Rows keep a \\| pipe and a \\\\| pair. | ",
+                "`crates/core/src/pipe.rs`, split_cells | rationale: a design reason | ",
+                "PASS | abc |\n",
+                "| C3 | The tool lists every report. | crates/report/ | test: core lists |  |  |\n",
+            )
+        );
+        assert_eq!(unified_l3_needing(&rows, &[], &merged), ["C3"]);
+    }
+
+    #[test]
+    fn unified_l3_changed_proof_needs_review_and_drops_the_old_verdict() {
+        let mut rows = unified_l3_rows();
+        let prior = unified_l3_judged(&rows, "abc");
+        rows[0].proof = ClaimProof::Rationale("a design reason".to_string());
+        rows[2].proof = ClaimProof::Test {
+            package: "core".to_string(),
+            case: "lists_all".to_string(),
+        };
+        assert_eq!(unified_l3_needing(&rows, &[], &prior), ["C1", "C3"]);
+        let merged = merge_l3_verdicts(&rows, Some(&prior), &[]);
+        assert!(
+            merged.contains("| rationale: a design reason |  |  |\n"),
+            "{merged}"
+        );
+        assert!(
+            merged.contains("| test: core lists_all |  |  |\n"),
+            "{merged}"
+        );
+    }
+
+    #[test]
+    fn unified_l3_prior_table_without_a_proof_column_needs_review_of_every_row() {
+        let rows = unified_l3_rows();
+        let judged = unified_l3_judged(&rows, "abc");
+        let mut old = String::from(
+            "| ID | Claim | Code | Verdict | Commit |\n| --- | --- | --- | --- | --- |\n",
+        );
+        for row in &rows {
+            old.push_str(&format!(
+                "| {} | {} | {} | PASS | abc |\n",
+                row.id,
+                l3_cell_text(&row.claim),
+                l3_cell_text(&row.code)
+            ));
+        }
+        assert!(unified_l3_needing(&rows, &[], &judged).is_empty());
+        assert_eq!(unified_l3_needing(&rows, &[], &old), ["C1", "C2", "C3"]);
+    }
+
+    #[test]
+    fn unified_l3_table_is_read_back_from_the_managed_review_block() {
+        let rows = unified_l3_rows();
+        let table = unified_l3_judged(&rows, "abc");
+        let payload = format!(
+            "### Finalize Review 2026-12-01\n\n| Requirement | L1 | L2 | L3 | L4 |\n| --- | --- | --- | --- | --- |\n| R1 | pass | pass | pass | pass |\n\n{table}"
+        );
+        let prompt = "## Review Results\n\n## Debug Log\n";
+        let written =
+            render_finalize_review_writeback(prompt.as_bytes(), payload.as_bytes()).unwrap();
+        let written = String::from_utf8(written).unwrap();
+        assert!(unified_l3_needing(&rows, &[], &written).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod audit_scope_tests {
+    use super::*;
+
+    fn unified_audit_scope(files: &[&str], prose: Option<&[&str]>) -> AuditScope {
+        AuditScope {
+            files: files.iter().map(|file| file.to_string()).collect(),
+            prose_ranges: prose.map(|ranges| ranges.iter().map(|r| r.to_string()).collect()),
+        }
+    }
+
+    fn unified_audit_table(header: &str, rows: &[(&str, &str)]) -> String {
+        let mut table = format!("| {header} | Verdict | Note |\n| --- | --- | --- |\n");
+        for (item, verdict) in rows {
+            table.push_str(&format!("| `{item}` | {verdict} | a note |\n"));
+        }
+        table
+    }
+
+    fn unified_audit_receipt(
+        files: &[(&str, &str)],
+        prose: &[(&str, &str)],
+        marker: &str,
+    ) -> String {
+        let task = format!("T-{:02}", 1);
+        let mut receipt = format!("### [{task}] 2026-12-02\n\n#### Summary\n\nScope is fine.\n\n");
+        if !files.is_empty() {
+            receipt.push_str("#### File Verdicts\n\n");
+            receipt.push_str(&unified_audit_table("File", files));
+            receipt.push('\n');
+        }
+        if !prose.is_empty() {
+            receipt.push_str("#### Prose-audit Verdicts\n\n");
+            receipt.push_str(&unified_audit_table("Lines", prose));
+            receipt.push('\n');
+        }
+        receipt.push_str(&format!("<!-- AUDIT_REVIEW: {marker} -->\n"));
+        receipt
+    }
+
+    fn unified_audit_error(receipt: &str, scope: &AuditScope) -> String {
+        let error = check_audit_scope(receipt, scope).unwrap_err();
+        assert!(error.is_format(), "{error}");
+        error.verdict_message().to_string()
+    }
+
+    #[test]
+    fn unified_audit_scope_a_complete_file_table_is_accepted() {
+        let scope = unified_audit_scope(&["a.rs", "b/c.rs"], None);
+        let receipt = unified_audit_receipt(&[("a.rs", "PASS"), ("./b/c.rs", "N/A")], &[], "CLEAR");
+        assert_eq!(check_audit_scope(&receipt, &scope), Ok(()));
+        // The order of the rows does not matter.
+        let receipt = unified_audit_receipt(&[("b/c.rs", "PASS"), ("a.rs", "PASS")], &[], "CLEAR");
+        assert_eq!(check_audit_scope(&receipt, &scope), Ok(()));
+    }
+
+    #[test]
+    fn unified_audit_scope_missing_files_are_all_listed() {
+        let scope = unified_audit_scope(&["a.rs", "b.rs", "c.rs"], None);
+        let one = unified_audit_receipt(&[("a.rs", "PASS"), ("b.rs", "PASS")], &[], "CLEAR");
+        let message = unified_audit_error(&one, &scope);
+        assert!(message.contains("no verdict for [c.rs]"), "{message}");
+        let two = unified_audit_receipt(&[("a.rs", "PASS")], &[], "CLEAR");
+        let message = unified_audit_error(&two, &scope);
+        assert!(message.contains("no verdict for [b.rs, c.rs]"), "{message}");
+        let none = unified_audit_receipt(&[], &[], "CLEAR");
+        let message = unified_audit_error(&none, &scope);
+        assert!(
+            message.contains("no table with the header File | Verdict | Note")
+                && message.contains("no verdict for [a.rs, b.rs, c.rs]"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unified_audit_scope_extra_repeated_and_invalid_rows_are_rejected() {
+        let scope = unified_audit_scope(&["a.rs"], None);
+        let rows = [("a.rs", "PASS"), ("z.rs", "PASS"), ("y.rs", "PASS")];
+        let message = unified_audit_error(&unified_audit_receipt(&rows, &[], "CLEAR"), &scope);
+        assert!(
+            message.contains("lists [z.rs, y.rs] outside the scope"),
+            "{message}"
+        );
+        let twice = unified_audit_receipt(&[("a.rs", "PASS"), ("a.rs", "PASS")], &[], "CLEAR");
+        let message = unified_audit_error(&twice, &scope);
+        assert!(message.contains("lists [a.rs] more than once"), "{message}");
+        let invalid = unified_audit_receipt(&[("a.rs", "OK")], &[], "CLEAR");
+        let message = unified_audit_error(&invalid, &scope);
+        assert!(
+            message.contains("not PASS, FAIL, or N/A for [a.rs: \"OK\"]"),
+            "{message}"
+        );
+        let both = format!(
+            "{}\n{}",
+            unified_audit_receipt(&[("a.rs", "PASS")], &[], "CLEAR"),
+            unified_audit_table("File", &[("a.rs", "PASS")])
+        );
+        let message = unified_audit_error(&both, &scope);
+        assert!(message.contains("holds 2 tables"), "{message}");
+    }
+
+    #[test]
+    fn unified_audit_scope_a_failed_row_needs_findings_open() {
+        let scope = unified_audit_scope(&["a.rs", "b.rs"], None);
+        let rows = [("a.rs", "FAIL"), ("b.rs", "PASS")];
+        let message = unified_audit_error(&unified_audit_receipt(&rows, &[], "CLEAR"), &scope);
+        assert!(
+            message.contains("CLEAR but the file table holds FAIL"),
+            "{message}"
+        );
+        let open = unified_audit_receipt(&rows, &[], "FINDINGS-OPEN");
+        assert_eq!(check_audit_scope(&open, &scope), Ok(()));
+        assert!(audit_verdict(&open).is_err());
+    }
+
+    #[test]
+    fn unified_audit_scope_the_prose_table_covers_every_range() {
+        let ranges = ["README.md:3-5", "docs/a.md:9-9", "docs/b.md:1-2"];
+        let scope = unified_audit_scope(&["README.md"], Some(&ranges));
+        let files = [("README.md", "PASS")];
+        let full = [
+            ("README.md:3-5", "PASS"),
+            ("docs/a.md:9-9", "N/A"),
+            ("docs/b.md:1-2", "PASS"),
+        ];
+        let receipt = unified_audit_receipt(&files, &full, "CLEAR");
+        assert_eq!(check_audit_scope(&receipt, &scope), Ok(()));
+
+        let missing = unified_audit_receipt(&files, &full[..1], "CLEAR");
+        let message = unified_audit_error(&missing, &scope);
+        assert!(
+            message.contains(
+                "the prose-audit table has no verdict for [docs/a.md:9-9, docs/b.md:1-2]"
+            ),
+            "{message}"
+        );
+        let none = unified_audit_receipt(&files, &[], "CLEAR");
+        let message = unified_audit_error(&none, &scope);
+        assert!(
+            message.contains("no table with the header Lines | Verdict | Note"),
+            "{message}"
+        );
+
+        let extra = [full[0], full[1], full[2], ("docs/c.md:1-1", "PASS")];
+        let message = unified_audit_error(&unified_audit_receipt(&files, &extra, "CLEAR"), &scope);
+        assert!(
+            message.contains("lists [docs/c.md:1-1] outside the scope"),
+            "{message}"
+        );
+        let twice = [full[0], full[1], full[2], full[0]];
+        let message = unified_audit_error(&unified_audit_receipt(&files, &twice, "CLEAR"), &scope);
+        assert!(
+            message.contains("lists [README.md:3-5] more than once"),
+            "{message}"
+        );
+        let failed = [("README.md:3-5", "FAIL"), full[1], full[2]];
+        let message = unified_audit_error(&unified_audit_receipt(&files, &failed, "CLEAR"), &scope);
+        assert!(
+            message.contains("CLEAR but the prose-audit table holds FAIL"),
+            "{message}"
+        );
+        let open = unified_audit_receipt(&files, &failed, "FINDINGS-OPEN");
+        assert_eq!(check_audit_scope(&open, &scope), Ok(()));
+    }
+
+    #[test]
+    fn unified_audit_scope_a_crlf_receipt_and_backslash_paths_are_read() {
+        let scope = unified_audit_scope(&["src/a.rs", "b/c.rs"], Some(&["docs/x.md:1-2"]));
+        let receipt = unified_audit_receipt(
+            &[("src\\a.rs", "PASS"), (".\\b\\c.rs", "N/A")],
+            &[("docs/x.md:1-2", "PASS")],
+            "CLEAR",
+        )
+        .replace('\n', "\r\n");
+        assert!(receipt.contains("\r\n"));
+        assert_eq!(check_audit_scope(&receipt, &scope), Ok(()));
+        let failed = receipt.replace("PASS", "FAIL");
+        let message = unified_audit_error(&failed, &scope);
+        assert!(message.contains("CLEAR but"), "{message}");
+    }
+
+    #[test]
+    fn unified_audit_scope_each_table_reports_its_own_problems_together() {
+        let ranges = ["README.md:1-1", "README.md:4-4"];
+        let scope = unified_audit_scope(&["a.rs", "b.rs"], Some(&ranges));
+        let receipt =
+            unified_audit_receipt(&[("a.rs", "PASS")], &[("README.md:1-1", "PASS")], "CLEAR");
+        let message = unified_audit_error(&receipt, &scope);
+        assert!(
+            message.contains("the file table has no verdict for [b.rs]")
+                && message.contains("the prose-audit table has no verdict for [README.md:4-4]"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unified_audit_scope_an_absent_requirement_checks_nothing() {
+        let receipt = unified_audit_receipt(&[], &[], "CLEAR");
+        assert_eq!(check_audit_scope(&receipt, &AuditScope::default()), Ok(()));
+        // No prose-audit declaration, and a declaration with no changed run, need no table.
+        let files = unified_audit_scope(&["a.rs"], None);
+        let with_files = unified_audit_receipt(&[("a.rs", "PASS")], &[], "CLEAR");
+        assert_eq!(check_audit_scope(&with_files, &files), Ok(()));
+        let empty = unified_audit_scope(&["a.rs"], Some(&[]));
+        assert_eq!(check_audit_scope(&with_files, &empty), Ok(()));
+        // The table of a code fence is no verdict.
+        let task = format!("T-{:02}", 1);
+        let fenced = format!(
+            "### [{task}] 2026-12-02\n\n```\n{}```\n<!-- AUDIT_REVIEW: CLEAR -->\n",
+            unified_audit_table("File", &[("a.rs", "PASS")])
+        );
+        assert!(check_audit_scope(&fenced, &files).is_err());
+    }
+
+    #[test]
+    fn unified_audit_scope_the_prose_predicate_is_english_markdown_only() {
+        for path in [
+            "README.md",
+            "CONTRIBUTING.md",
+            "docs/a.md",
+            "docs/deep/b.md",
+        ] {
+            assert!(is_english_markdown_path(path), "{path}");
+        }
+        for path in [
+            "docs/i18n/x.md",
+            "docs/a.rst",
+            "src/a.md",
+            "src/a.rs",
+            "docs",
+        ] {
+            assert!(!is_english_markdown_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn unified_audit_scope_a_receipt_placed_by_an_earlier_version_still_renders() {
+        // The pure write-back does not look at the tables, so a receipt without them stays valid
+        // wherever it is read again. Only the cli placement applies the scope.
+        let task = format!("T-{:02}", 1);
+        let receipt = format!("### [{task}] 2026-08-26\n\n<!-- AUDIT_REVIEW: CLEAR -->\n");
+        let prompt = "## Review Results\n\n";
+        let rendered =
+            render_phase_writeback(prompt.as_bytes(), receipt.as_bytes(), "audit", &task);
+        assert!(rendered.is_ok());
     }
 }

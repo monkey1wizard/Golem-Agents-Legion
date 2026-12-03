@@ -4,6 +4,9 @@
 
 use super::cargo_test_commands::SelectionUnit;
 use gal_engine::ExitCode;
+use pipeline::task_spec::claims_table::{
+    check_claims, ClaimProof, ClaimResult, ClaimsReport, ProofOutcome,
+};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,6 +77,8 @@ pub(crate) enum IssueKind {
     Timeout,
     CleanupFailed,
     RetryCarryUnavailable,
+    /// A failure of the claims table check of the plan.
+    ClaimsTable,
 }
 
 impl IssueKind {
@@ -90,6 +95,7 @@ impl IssueKind {
             IssueKind::Timeout => "timeout",
             IssueKind::CleanupFailed => "cleanup-failed",
             IssueKind::RetryCarryUnavailable => "retry-carry-unavailable",
+            IssueKind::ClaimsTable => "claims-table",
         }
     }
 }
@@ -539,7 +545,7 @@ pub(crate) fn write_run_record(run_dir: &Path, input: &RunInput) -> std::io::Res
     Ok(path)
 }
 
-fn plan_scope_key(prompt: &Path) -> String {
+pub(crate) fn plan_scope_key(prompt: &Path) -> String {
     let name = prompt
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -1296,6 +1302,60 @@ fn testrun_resolve_entry(root: &Path, args: &TestRunArgs, evidence_only: bool) -
     (resolve(&args.base), head, tree, uncommitted, refused)
 }
 
+/// Checks that a failures run starts at the head of its previous record. The run record has no
+/// other start, since an earlier failure is only known for the diff that ended at that head. The
+/// error text is the line that the refused run prints, and no run record is written for it.
+fn testrun_failures_start(root: &Path, args: &TestRunArgs) -> Result<(), String> {
+    let (Some(previous), Some(base)) = (args.previous.as_deref(), args.base.as_deref()) else {
+        return Ok(());
+    };
+    let commit_of = |revision: &str| {
+        testrun_git_output(
+            root,
+            &["rev-parse", "--verify", &format!("{revision}^{{commit}}")],
+        )
+    };
+    let Some(requested) = commit_of(base) else {
+        return Err(format!("--base {base} is no commit of this repository"));
+    };
+    let recorded = super::test_engine_selection::previous_record_head(
+        root,
+        previous,
+        args.prompt.as_deref(),
+    )
+    .map_err(|error| match error {
+        super::test_engine_selection::PreviousHeadError::Unreadable(reason) => {
+            format!("the previous record cannot be used: {reason}")
+        }
+        super::test_engine_selection::PreviousHeadError::NoHead => {
+            "the previous record has no head, so failures mode has no start".to_owned()
+        }
+        super::test_engine_selection::PreviousHeadError::Incomplete => {
+            "the previous record is incomplete: its run stopped before its selection or left a change it could not place. Run task mode or affected mode instead"
+                .to_owned()
+        }
+    })?;
+    // A full id is compared as it is written. Any other text has to name a commit.
+    let full = recorded.len() == 40 && recorded.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let head = if full {
+        Some(recorded.clone())
+    } else {
+        commit_of(&recorded)
+    };
+    let Some(head) = head else {
+        return Err(format!(
+            "the previous record cannot be used: its head {recorded} is no commit of this repository"
+        ));
+    };
+    if head.eq_ignore_ascii_case(&requested) {
+        Ok(())
+    } else {
+        Err(format!(
+            "--base {base} is not the head {head} of the previous record. In failures mode use --base {head}"
+        ))
+    }
+}
+
 fn testrun_execute(parsed: TestRunArgs, evidence_only: bool) -> ExitCode {
     let root = match super::pipeline_execution::current_worktree_root() {
         Ok(root) => root,
@@ -1315,6 +1375,12 @@ fn testrun_execute(parsed: TestRunArgs, evidence_only: bool) -> ExitCode {
         run_stage("entry", HEARTBEAT_INTERVAL, &emit, |_wait| {
             testrun_resolve_entry(&root, &parsed, evidence_only)
         });
+    if parsed.mode == RunMode::Failures {
+        if let Err(message) = testrun_failures_start(&root, &parsed) {
+            eprintln!("gal test-run: {message}");
+            return ExitCode::Usage;
+        }
+    }
     let contract_digest = testrun_contract_digest(&root, &parsed);
     let task_contract_digest = testrun_task_level_digest(&root, &parsed);
     if evidence_only {
@@ -1439,6 +1505,13 @@ fn testrun_finish_selected(
         mut selected,
     } = prepared;
     let run_dir = run_dir_for(root, parsed.prompt.as_deref(), &run_id);
+    // Every mode comes through here, also a selection that the caller computed.
+    super::test_engine_selection::selection_claims_extend(
+        root,
+        parsed.prompt.as_deref(),
+        head.as_deref().unwrap_or("HEAD"),
+        &mut selected,
+    );
     // Fixed before the build, because a build may rewrite files such as the lock.
     let evidence_working_copy = buildable
         && testrun_version_mode(&parsed) != RunMode::Task
@@ -1568,6 +1641,25 @@ fn testrun_finish_selected(
     } else {
         testrun_ledger_units(&selected.units, &engine.units, engine.issues, &mut issues);
     }
+    // A run that the precheck blocked ran nothing, so it has no proof to check.
+    let claims = buildable
+        .then(|| {
+            testrun_claims_check(&ClaimsRun {
+                root,
+                args: &parsed,
+                base: base.as_deref(),
+                head: head.as_deref().unwrap_or("HEAD"),
+                selection: &selected.units,
+                units: &engine.units,
+                cases: &cases,
+                citations: &reuse.citations,
+            })
+        })
+        .flatten();
+    let claim_results = claims.map(|checked| {
+        issues.extend(checked.issues);
+        checked.results
+    });
     let mut input = RunInput {
         run_id,
         args: parsed,
@@ -1592,6 +1684,9 @@ fn testrun_finish_selected(
     };
     testrun_retry_carry(root, &mut input);
     let path = write_run_record(&run_dir, &input)?;
+    if let Some(results) = &claim_results {
+        testrun_write_claims(&path, results)?;
+    }
     if let Err(error) = super::test_evidence_index::index_record_run(
         root,
         &path,
@@ -1602,6 +1697,186 @@ fn testrun_finish_selected(
         eprintln!("gal test-run: evidence index entries were not written: {error}");
     }
     Ok((path, input))
+}
+
+/// What the claims check reads from one run.
+struct ClaimsRun<'a> {
+    root: &'a Path,
+    args: &'a TestRunArgs,
+    base: Option<&'a str>,
+    head: &'a str,
+    selection: &'a [SelectionUnit],
+    units: &'a [UnitResult],
+    cases: &'a BTreeMap<String, String>,
+    citations: &'a BTreeMap<String, Value>,
+}
+
+/// The issues of one claims check and the proof result of each row that cites a test.
+struct ClaimsChecked {
+    issues: Vec<Issue>,
+    results: Vec<ClaimResult>,
+}
+
+/// Runs the claims check of the plan of this run over every claims table of the HEAD. It gives
+/// nothing when the plan has no claims table and its diff changes no covered document. A check that cannot run is one issue.
+fn testrun_claims_check(run: &ClaimsRun) -> Option<ClaimsChecked> {
+    let prompt = run.args.prompt.as_deref()?;
+    let path = super::test_engine_selection::selection_claims_path(prompt);
+    let issue = |detail: String| Issue {
+        kind: IssueKind::ClaimsTable,
+        unit_id: None,
+        path: Some(path.clone()),
+        symbol: None,
+        detail: Some(detail),
+    };
+    match testrun_claims_report(run, prompt) {
+        Ok(report) => report.map(|report| ClaimsChecked {
+            issues: report.failures.into_iter().map(issue).collect(),
+            results: report.results,
+        }),
+        Err(error) => Some(ClaimsChecked {
+            issues: vec![issue(format!("the claims check did not run: {error}"))],
+            results: Vec::new(),
+        }),
+    }
+}
+
+fn testrun_claims_report(run: &ClaimsRun, prompt: &Path) -> Result<Option<ClaimsReport>, String> {
+    let tables = super::test_engine_selection::selection_claims_tables(run.root, run.head, prompt)?;
+    let base = match testrun_claims_base(run, prompt) {
+        Ok(base) => base,
+        // A plan with a table needs the diff of its own base.
+        Err(error) if tables.own => return Err(error),
+        // The selection of a task run already reports a base that it cannot use.
+        Err(_) if run.args.mode == RunMode::Task => return Ok(None),
+        // Without a table, the base of the run still shows which documents changed.
+        Err(error) => run.base.map(str::to_owned).ok_or(error)?,
+    };
+    let changed_lines =
+        super::test_engine_selection::selection_claims_changed_lines(run.root, &base, run.head)?;
+    if !tables.own && changed_lines.values().all(BTreeSet::is_empty) {
+        return Ok(None);
+    }
+    let scan = tables.scan;
+    let mut documents = BTreeMap::new();
+    let named = scan.rows.iter().map(|row| &row.document.path);
+    for document in named.chain(changed_lines.keys()) {
+        if documents.contains_key(document) {
+            continue;
+        }
+        if let Some(text) =
+            super::test_engine_selection::selection_claims_file(run.root, run.head, document)?
+        {
+            documents.insert(document.clone(), text);
+        }
+    }
+    let mut outcomes = testrun_claims_outcomes(run);
+    let unrun: Vec<(String, String)> = scan
+        .rows
+        .iter()
+        .filter_map(|row| match &row.proof {
+            ClaimProof::Test { package, case } => Some((package.clone(), case.clone())),
+            _ => None,
+        })
+        .filter(|cited| !outcomes.contains_key(cited))
+        .collect();
+    let reused =
+        super::test_evidence_query::query_case_reuse(run.root, Some(prompt), run.head, &unrun);
+    for (cited, reuse) in unrun.into_iter().zip(reused) {
+        if matches!(reuse, super::test_evidence_query::CaseReuse::Hit(_)) {
+            outcomes.insert(cited, ProofOutcome::Reused);
+        }
+    }
+    Ok(Some(check_claims(
+        &scan,
+        &documents,
+        &changed_lines,
+        |package, case| {
+            outcomes
+                .get(&(package.to_owned(), case.to_owned()))
+                .copied()
+                .unwrap_or(ProofOutcome::Missing)
+        },
+    )))
+}
+
+/// The base of the diff that the claims check covers: the Task Base Commit of a run for a task,
+/// the common base of the integration branch in another failures run, else the base option.
+fn testrun_claims_base(run: &ClaimsRun, prompt: &Path) -> Result<String, String> {
+    if run.args.task.is_none() && run.args.mode != RunMode::Failures {
+        return run
+            .base
+            .map(str::to_owned)
+            .ok_or_else(|| "the run names no base".to_owned());
+    }
+    let body = std::fs::read_to_string(run.root.join(prompt))
+        .map_err(|error| format!("prompt unreadable {}: {error}", prompt.display()))?;
+    if run.args.task.is_some() {
+        let base = super::test_engine_selection::selection_prompt_base(&body)
+            .ok_or_else(|| "the prompt has no Task Base Commit".to_owned())?;
+        let commit = format!("{base}^{{commit}}");
+        return match testrun_git_output(run.root, &["rev-parse", "--verify", &commit]) {
+            Some(_) => Ok(base),
+            None => Err(format!("the Task Base Commit {base} is not a commit")),
+        };
+    }
+    let branch = super::integration_branch::declared(&body)?;
+    super::integration_branch::common_base(run.root, &branch, run.head)
+        .ok_or_else(|| format!("no common base with the integration branch {branch}"))
+}
+
+/// What this run established for each package and case that it ran or cited. A failed result of a
+/// case wins over a passed one, and a result of this run wins over a cited one.
+fn testrun_claims_outcomes(run: &ClaimsRun) -> BTreeMap<(String, String), ProofOutcome> {
+    let mut outcomes = BTreeMap::new();
+    for unit in run.units {
+        let Some(case) = run.cases.get(&unit.unit_id) else {
+            continue;
+        };
+        let owner =
+            super::test_engine_selection::selection_previous_owner(run.selection, &unit.unit_id);
+        let package = run
+            .selection
+            .iter()
+            .find(|entry| Some(entry.id.as_str()) == owner)
+            .and_then(|entry| entry.package.clone());
+        let Some(package) = package else {
+            continue;
+        };
+        let outcome = match unit.status.as_str() {
+            "passed" if run.citations.contains_key(&unit.unit_id) => ProofOutcome::Reused,
+            "passed" => ProofOutcome::Ran,
+            _ => ProofOutcome::Failed,
+        };
+        let known = outcomes.entry((package, case.clone())).or_insert(outcome);
+        if outcome == ProofOutcome::Failed
+            || (outcome == ProofOutcome::Ran && *known == ProofOutcome::Reused)
+        {
+            *known = outcome;
+        }
+    }
+    outcomes
+}
+
+/// Adds the proof results to the written record. The record is replaced as a whole, so a failure
+/// leaves the earlier valid record.
+fn testrun_write_claims(path: &Path, results: &[ClaimResult]) -> std::io::Result<()> {
+    let mut record: Value =
+        serde_json::from_slice(&std::fs::read(path)?).map_err(std::io::Error::other)?;
+    record["claims"] = results
+        .iter()
+        .map(|result| {
+            let outcome = match result.outcome {
+                ProofOutcome::Ran => "run-now",
+                ProofOutcome::Reused => "reused",
+                ProofOutcome::Failed => "failed",
+                ProofOutcome::Missing => "missing",
+            };
+            json!({"id": result.id, "outcome": outcome})
+        })
+        .collect();
+    let text = serde_json::to_string_pretty(&record).map_err(std::io::Error::other)?;
+    super::pipeline_driver::atomic_write(path, text.as_bytes())
 }
 
 /// Runs a selection that the caller computed, through the same runner as `gal test-run`. The
@@ -2051,6 +2326,7 @@ mod tests {
             (IssueKind::Timeout, "timeout"),
             (IssueKind::CleanupFailed, "cleanup-failed"),
             (IssueKind::RetryCarryUnavailable, "retry-carry-unavailable"),
+            (IssueKind::ClaimsTable, "claims-table"),
         ];
         assert_eq!(exit_code_for(&[]), ExitCode::Success);
         for (kind, name) in kinds {
@@ -2164,9 +2440,7 @@ mod tests {
 
     #[test]
     fn record_redecide_a_written_record_is_decided_again_by_a_failures_selection() {
-        use super::super::test_engine_selection::{
-            previous_failures, run_selection, SelectionRequest,
-        };
+        use super::super::test_engine_selection::previous_failures;
         let dir = TempDir::new().unwrap();
         let root = dir.path();
         let holder = TempDir::new().unwrap();
@@ -2204,56 +2478,25 @@ mod tests {
         let mut built = ledger_issue(IssueKind::BuildFailed, None);
         built.path = Some(root.display().to_string());
         input.issues = vec![timed_out, built, ledger_issue(IssueKind::ScopeGap, None)];
-        // A record of a task run has no base option, so its selection base is what a later run
-        // can widen to. A record without that field offers its base option.
-        for (option, selection_base, expected) in [
-            (None, Some(base.clone()), Some(&base)),
-            (Some(base.clone()), None, Some(&base)),
-            (None, None, None),
-        ] {
-            input.base = option;
-            input.selection_base = selection_base;
-            let run_dir = run_dir_for(root, Some(&prompt), "r1");
-            let path = write_run_record(&run_dir, &input).unwrap();
-            let (Ok(found) | Err(found)) =
-                previous_failures(root, &path, Some(&head), Some(&prompt));
-            let rows: Vec<(&str, Option<&str>)> = found
-                .reruns
-                .iter()
-                .map(|unit| (unit.id.as_str(), unit.filter.as_deref()))
-                .collect();
-            assert_eq!(
-                rows,
-                [
-                    ("unit-002", Some("slow_case")),
-                    ("unit-003", Some("unit-003"))
-                ]
-            );
-            assert_eq!(found.issues.len(), usize::from(expected.is_none()));
-            assert!(found.issues.iter().all(|issue| issue
-                .detail
-                .as_deref()
-                .unwrap()
-                .starts_with("ledger:")));
-            // The failures run over this record writes the base that its own diff started at.
-            let run = run_selection(&SelectionRequest {
-                root,
-                mode: RunMode::Failures,
-                prompt: Some(&prompt),
-                task: None,
-                base: Some(&head),
-                head: Some(&head),
-                previous: Some(&path),
-            });
-            let mut next = sample_input(Vec::new());
-            next.base = Some(head.clone());
-            next.selection_base = run.selection_base;
-            let written = write_run_record(&dir.path().join("next"), &next).unwrap();
-            assert_eq!(
-                read_record(&written)["selection_base"],
-                expected.unwrap_or(&head).as_str()
-            );
-        }
+        // The record that a task run writes decides again which units run, and the earlier
+        // pathless gap no longer widens the diff of the failures run.
+        input.base = None;
+        input.selection_base = Some(base.clone());
+        let run_dir = run_dir_for(root, Some(&prompt), "r1");
+        let path = write_run_record(&run_dir, &input).unwrap();
+        let (Ok(found) | Err(found)) = previous_failures(root, &path, Some(&head), Some(&prompt));
+        let rows: Vec<(&str, Option<&str>)> = found
+            .reruns
+            .iter()
+            .map(|unit| (unit.id.as_str(), unit.filter.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("unit-002", Some("slow_case")),
+                ("unit-003", Some("unit-003"))
+            ]
+        );
     }
 
     fn ledger_selection(ids: &[&str]) -> Vec<SelectionUnit> {
@@ -2749,7 +2992,7 @@ mod tests {
     }
 
     #[test]
-    fn ledger_compile_tree_record_of_a_stopped_retry_keeps_the_reruns_and_the_wider_base() {
+    fn ledger_compile_tree_record_of_a_stopped_retry_keeps_the_reruns_and_the_requested_base() {
         use super::super::test_engine_selection::{run_selection, SelectionRequest};
         let module = [
             "pub ",
@@ -2822,7 +3065,7 @@ mod tests {
         two.units = Vec::new();
         let two = write_run_record(&run_dir_for(&root, Some(&prompt), "r2"), &two).unwrap();
         let three = run_selection(&request(&second, &second, &two));
-        assert_eq!(three.selection_base, Some(wider));
+        assert_eq!(three.selection_base, Some(second.clone()));
         assert!(
             three
                 .units
@@ -2954,5 +3197,576 @@ mod tests {
             lines.iter().all(|line| !line.starts_with("TEST_RUN:")),
             "{lines:?}"
         );
+    }
+
+    const CLAIMS_ENGINE_PROMPT: &str = ".dev/plans/demo.prompt.md";
+    const CLAIMS_ENGINE_TABLE: &str = ".dev/plans/demo.claims.md";
+
+    /// A package `claimed` with one passing and one failing test, a README and a prompt, in one
+    /// commit on `main`, with the branch `work` checked out.
+    fn claims_engine_repo() -> (TempDir, PathBuf, impl Fn(&[&str]) -> String) {
+        let lib = [
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    ",
+            "fn",
+            " passes() {}\n    #[test]\n    ",
+            "fn",
+            " breaks() {\n        panic!(\"broken\")\n    }\n}\n",
+        ]
+        .concat();
+        let (dir, root, git) = ledger_compile_tree_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"claimed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+            ),
+            ("src/lib.rs", &lib),
+            ("README.md", "# Demo\n\nIt works.\n"),
+            (".gitignore", "target/\n.dev/pipeline/\n"),
+            (
+                CLAIMS_ENGINE_PROMPT,
+                "## Status\n\nTask Base Commit: —\n\n## Tasks\n",
+            ),
+        ]);
+        assert!(Command::new("cargo")
+            .current_dir(&root)
+            .args(["generate-lockfile", "--offline"])
+            .status()
+            .unwrap()
+            .success());
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "lock"]);
+        git(&["branch", "-M", "main"]);
+        git(&["checkout", "-q", "-b", "work"]);
+        (dir, root, git)
+    }
+
+    /// Writes `files`, commits them and gives the new commit.
+    fn claims_engine_commit(
+        root: &Path,
+        git: &impl Fn(&[&str]) -> String,
+        files: &[(&str, &str)],
+    ) -> String {
+        for (path, text) in files {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "change"]);
+        git(&["rev-parse", "HEAD"])
+    }
+
+    fn claims_engine_table(rows: &[(&str, &str)]) -> String {
+        let mut table =
+            "| ID | Document | Claim | Code | Proof |\n|---|---|---|---|---|\n".to_owned();
+        for (id, proof) in rows {
+            table.push_str(&format!(
+                "| {id} | README.md:3-3 | It works. | src/lib.rs | {proof} |\n"
+            ));
+        }
+        table
+    }
+
+    /// One affected or failures run of the plan, with its record.
+    fn claims_engine_run(
+        root: &Path,
+        mode: RunMode,
+        base: &str,
+        head: &str,
+    ) -> (PathBuf, RunInput, Value) {
+        let prompt = Path::new(CLAIMS_ENGINE_PROMPT);
+        let selected = match mode {
+            RunMode::Failures => super::super::test_engine_selection::select_failures_from(
+                root,
+                base,
+                head,
+                &[],
+                false,
+            ),
+            _ => super::super::test_engine_selection::run_selection(
+                &super::super::test_engine_selection::SelectionRequest {
+                    root,
+                    mode,
+                    prompt: Some(prompt),
+                    task: None,
+                    base: Some(base),
+                    head: Some(head),
+                    previous: None,
+                },
+            ),
+        };
+        let (path, input) = run_selected(
+            root,
+            Some(prompt),
+            mode,
+            Some(base),
+            Some(head),
+            selected,
+            &|_| {},
+        )
+        .unwrap();
+        let record = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        (path, input, record)
+    }
+
+    fn claims_engine_details(record: &Value) -> Vec<String> {
+        record["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|issue| issue["kind"] == "claims-table")
+            .map(|issue| issue["detail"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn unified_claims_engine_table_change_adds_the_cited_case_then_reuses_its_pass() {
+        let (_dir, root, git) = claims_engine_repo();
+        let base = git(&["rev-parse", "HEAD"]);
+        let table = claims_engine_table(&[("C1", "test: claimed tests::passes")]);
+        let head = claims_engine_commit(&root, &git, &[(CLAIMS_ENGINE_TABLE, &table)]);
+
+        let (_, input, record) = claims_engine_run(&root, RunMode::Affected, &base, &head);
+        assert!(input.issues.is_empty(), "{record}");
+        assert_eq!(record["selection"].as_array().unwrap().len(), 1, "{record}");
+        let reason = record["selection"][0]["reason"].as_str().unwrap();
+        assert!(reason.starts_with("claims-added "), "{reason}");
+        assert_eq!(
+            record["claims"],
+            json!([{"id": "C1", "outcome": "run-now"}])
+        );
+
+        // The pass of the first run stands, so nothing is selected and the check still runs.
+        let (_, input, record) = claims_engine_run(&root, RunMode::Affected, &base, &head);
+        assert!(input.issues.is_empty(), "{record}");
+        assert_eq!(record["selection"], json!([]), "{record}");
+        assert_eq!(record["claims"], json!([{"id": "C1", "outcome": "reused"}]));
+    }
+
+    #[test]
+    fn unified_claims_engine_failed_and_absent_cases_fail_the_run() {
+        let (_dir, root, git) = claims_engine_repo();
+        let base = git(&["rev-parse", "HEAD"]);
+        let table = claims_engine_table(&[
+            ("C1", "test: claimed tests::breaks"),
+            ("C2", "test: claimed tests::gone"),
+        ]);
+        let head = claims_engine_commit(&root, &git, &[(CLAIMS_ENGINE_TABLE, &table)]);
+
+        let (path, input, record) = claims_engine_run(&root, RunMode::Affected, &base, &head);
+        assert_eq!(exit_code_for(&input.issues), ExitCode::Error);
+        assert_eq!(
+            claims_engine_details(&record),
+            [
+                "C1: failed test `claimed tests::breaks`",
+                "C2: nonexistent test `claimed tests::gone`",
+            ],
+            "{record}"
+        );
+        assert_eq!(
+            record["claims"],
+            json!([{"id": "C1", "outcome": "failed"}, {"id": "C2", "outcome": "missing"}])
+        );
+
+        // The next failures run does not turn the claims failures into a build or a path.
+        let again = super::super::test_engine_selection::run_selection(
+            &super::super::test_engine_selection::SelectionRequest {
+                root: &root,
+                mode: RunMode::Failures,
+                prompt: Some(Path::new(CLAIMS_ENGINE_PROMPT)),
+                task: None,
+                base: Some(&head),
+                head: Some(&head),
+                previous: Some(&path),
+            },
+        );
+        assert!(!again.build_head, "{again:?}");
+        assert!(
+            again.issues.iter().all(|issue| issue.path.is_none()),
+            "{again:?}"
+        );
+    }
+
+    #[test]
+    fn unified_claims_engine_documents_without_a_table_fail_each_changed_line() {
+        let (_dir, root, git) = claims_engine_repo();
+        let base = git(&["rev-parse", "HEAD"]);
+        let readme = "# Demo\n\nIt works.\n\n## More\nFirst new line.\nSecond new line.\n";
+        let head = claims_engine_commit(&root, &git, &[("README.md", readme)]);
+
+        let (_, _, record) = claims_engine_run(&root, RunMode::Affected, &base, &head);
+        assert_eq!(
+            claims_engine_details(&record),
+            [
+                "README.md:6: changed line is not registered",
+                "README.md:7: changed line is not registered",
+            ],
+            "{record}"
+        );
+    }
+
+    #[test]
+    fn unified_claims_engine_tables_of_every_plan_cover_the_branch_diff_together() {
+        let (_dir, root, git) = claims_engine_repo();
+        let base = git(&["rev-parse", "HEAD"]);
+        let table = |id: &str, line: usize, claim: &str| {
+            format!(
+                "| ID | Document | Claim | Code | Proof |\n|---|---|---|---|---|\n| {id} | README.md:{line}-{line} | {claim} | src/lib.rs | rationale: r |\n"
+            )
+        };
+        let readme = "# Demo\n\nIt works.\nFirst new line.\nSecond new line.\n";
+        let own = table("C1", 4, "First new line.");
+        let other = table("C2", 5, "Second new line.");
+        let head = claims_engine_commit(
+            &root,
+            &git,
+            &[
+                ("README.md", readme),
+                (CLAIMS_ENGINE_TABLE, &own),
+                (".dev/plans/other.claims.md", &other),
+            ],
+        );
+        let (_, _, record) = claims_engine_run(&root, RunMode::Affected, &base, &head);
+        assert_eq!(
+            claims_engine_details(&record),
+            Vec::<String>::new(),
+            "{record}"
+        );
+
+        // A line that neither table covers fails.
+        let readme = format!("{readme}Third new line.\n");
+        let head = claims_engine_commit(&root, &git, &[("README.md", &readme)]);
+        let (_, _, record) = claims_engine_run(&root, RunMode::Affected, &base, &head);
+        assert_eq!(
+            claims_engine_details(&record),
+            ["README.md:6: changed line is not registered"],
+            "{record}"
+        );
+
+        // Rows of the other table are checked, and its IDs must differ from this one.
+        let other = table("C1", 6, "Absent claim.");
+        let head = claims_engine_commit(&root, &git, &[(".dev/plans/other.claims.md", &other)]);
+        let (_, _, record) = claims_engine_run(&root, RunMode::Affected, &base, &head);
+        assert_eq!(
+            claims_engine_details(&record),
+            [
+                "duplicate ID `C1` in .dev/plans/demo.claims.md and .dev/plans/other.claims.md",
+                "C1: Claim text is not in README.md:6-6",
+                "README.md:5: changed line is not registered",
+            ],
+            "{record}"
+        );
+    }
+
+    #[test]
+    fn unified_claims_engine_failures_run_checks_the_whole_branch_diff() {
+        let (_dir, root, git) = claims_engine_repo();
+        let readme = "# Demo\n\nIt works.\nAn earlier branch line.\n";
+        let earlier = claims_engine_commit(&root, &git, &[("README.md", readme)]);
+        let head = claims_engine_commit(&root, &git, &[("notes.txt", "later\n")]);
+
+        let (_, _, record) = claims_engine_run(&root, RunMode::Failures, &earlier, &head);
+        assert_eq!(
+            claims_engine_details(&record),
+            ["README.md:4: changed line is not registered"],
+            "{record}"
+        );
+    }
+
+    #[test]
+    fn unified_claims_engine_no_document_change_and_no_table_changes_nothing() {
+        let (_dir, root, git) = claims_engine_repo();
+        let base = git(&["rev-parse", "HEAD"]);
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        let changed = format!("{manifest}# comment\n");
+        let head = claims_engine_commit(&root, &git, &[("Cargo.toml", &changed)]);
+
+        let mut selected = super::super::test_engine_selection::Selection::default();
+        super::super::test_engine_selection::selection_claims_extend(
+            &root,
+            Some(Path::new(CLAIMS_ENGINE_PROMPT)),
+            &head,
+            &mut selected,
+        );
+        assert!(selected.units.is_empty() && selected.issues.is_empty());
+        let (_, _, record) = claims_engine_run(&root, RunMode::Affected, &base, &head);
+        assert!(claims_engine_details(&record).is_empty(), "{record}");
+        assert!(record.get("claims").is_none(), "{record}");
+    }
+
+    #[test]
+    fn unified_claims_engine_run_without_a_prompt_does_not_check_claims() {
+        let (_dir, root, git) = claims_engine_repo();
+        let base = git(&["rev-parse", "HEAD"]);
+        let readme = "# Demo\n\nIt works.\nAn unregistered line.\n";
+        let head = claims_engine_commit(&root, &git, &[("README.md", readme)]);
+
+        for mode in [RunMode::Affected, RunMode::Failures] {
+            let selected = match mode {
+                RunMode::Failures => super::super::test_engine_selection::select_failures_from(
+                    &root,
+                    &base,
+                    &head,
+                    &[],
+                    false,
+                ),
+                _ => super::super::test_engine_selection::run_selection(
+                    &super::super::test_engine_selection::SelectionRequest {
+                        root: &root,
+                        mode,
+                        prompt: None,
+                        task: None,
+                        base: Some(&base),
+                        head: Some(&head),
+                        previous: None,
+                    },
+                ),
+            };
+            let (path, _) = run_selected(
+                &root,
+                None,
+                mode,
+                Some(&base),
+                Some(&head),
+                selected,
+                &|_| {},
+            )
+            .unwrap();
+            let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert!(claims_engine_details(&record).is_empty(), "{record}");
+            assert!(record.get("claims").is_none(), "{record}");
+
+            // The same run of the plan fails the changed line.
+            let (_, _, record) = claims_engine_run(&root, mode, &base, &head);
+            assert_eq!(
+                claims_engine_details(&record),
+                ["README.md:4: changed line is not registered"],
+                "{record}"
+            );
+        }
+    }
+
+    /// Runs the engine on a computed selection with the given mode, task and precheck verdict.
+    fn claims_engine_prepared_run(
+        root: &Path,
+        mode: RunMode,
+        task: Option<&str>,
+        base: Option<&str>,
+        head: &str,
+        buildable: bool,
+    ) -> (RunInput, Value) {
+        let prompt = Path::new(CLAIMS_ENGINE_PROMPT);
+        let selected = match task {
+            Some(_) => super::super::test_engine_selection::run_selection(
+                &super::super::test_engine_selection::SelectionRequest {
+                    root,
+                    mode,
+                    prompt: Some(prompt),
+                    task,
+                    base: None,
+                    head: Some(head),
+                    previous: None,
+                },
+            ),
+            None => super::super::test_engine_selection::Selection::default(),
+        };
+        let args = TestRunArgs {
+            mode,
+            prompt: Some(prompt.to_path_buf()),
+            task: task.map(str::to_owned),
+            base: base.map(str::to_owned),
+            head: Some(head.to_owned()),
+            previous: None,
+        };
+        let (path, input) = testrun_finish_selected(
+            PreparedRun {
+                root,
+                run_id: new_run_id(),
+                args,
+                stages: Vec::new(),
+                base: base.map(str::to_owned),
+                head: Some(head.to_owned()),
+                tree: None,
+                uncommitted: None,
+                contract_digest: None,
+                task_contract_digest: None,
+                buildable,
+                selected,
+            },
+            &|_| {},
+        )
+        .unwrap();
+        let record = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        (input, record)
+    }
+
+    #[test]
+    fn unified_claims_engine_blocked_run_skips_the_check() {
+        let (_dir, root, git) = claims_engine_repo();
+        let base = git(&["rev-parse", "HEAD"]);
+        let readme = "# Demo\n\nIt works.\nAn unregistered line.\n";
+        let head = claims_engine_commit(&root, &git, &[("README.md", readme)]);
+        let run = |buildable: bool| {
+            let mode = RunMode::Affected;
+            claims_engine_prepared_run(&root, mode, None, Some(&base), &head, buildable).1
+        };
+
+        let blocked = run(false);
+        assert!(claims_engine_details(&blocked).is_empty(), "{blocked}");
+        assert!(blocked.get("claims").is_none(), "{blocked}");
+        assert_eq!(
+            claims_engine_details(&run(true)),
+            ["README.md:4: changed line is not registered"]
+        );
+    }
+
+    #[test]
+    fn unified_claims_engine_unresolved_failures_base_uses_the_run_base() {
+        let (_dir, root, git) = claims_engine_repo();
+        let base = git(&["rev-parse", "HEAD"]);
+        let prompt = "## Status\n\nIntegration Branch: absent\n\n## Tasks\n";
+        let quiet = claims_engine_commit(&root, &git, &[(CLAIMS_ENGINE_PROMPT, prompt)]);
+        let readme = "# Demo\n\nIt works.\nAn unregistered line.\n";
+        let changed = claims_engine_commit(&root, &git, &[("README.md", readme)]);
+        let table = claims_engine_table(&[("C1", "rationale: design")]);
+        let tabled = claims_engine_commit(&root, &git, &[(CLAIMS_ENGINE_TABLE, &table)]);
+        let run = |head: &str| {
+            let mode = RunMode::Failures;
+            claims_engine_prepared_run(&root, mode, None, Some(&base), head, true).1
+        };
+
+        let record = run(&quiet);
+        assert!(claims_engine_details(&record).is_empty(), "{record}");
+        assert!(record.get("claims").is_none(), "{record}");
+        assert_eq!(
+            claims_engine_details(&run(&changed)),
+            ["README.md:4: changed line is not registered"]
+        );
+        assert_eq!(
+            claims_engine_details(&run(&tabled)),
+            ["the claims check did not run: \
+              no common base with the integration branch absent"]
+        );
+    }
+
+    #[test]
+    fn unified_claims_engine_task_run_without_a_usable_base_needs_a_table() {
+        let absent = "0000000000000000000000000000000000000001";
+        for (field, reason) in [
+            (
+                String::new(),
+                "the prompt has no Task Base Commit".to_owned(),
+            ),
+            (
+                format!("Task Base Commit: {absent}\n"),
+                format!("the Task Base Commit {absent} is not a commit"),
+            ),
+        ] {
+            let (_dir, root, git) = claims_engine_repo();
+            let prompt = format!(
+                "## Tasks\n- [ ] alpha - change\n  - **Acceptance**: \
+                 `cargo test -p claimed --lib tests::passes`\n\n## Status\n\n{field}"
+            );
+            let readme = "# Demo\n\nIt works.\nAn unregistered line.\n";
+            let changed = claims_engine_commit(
+                &root,
+                &git,
+                &[(CLAIMS_ENGINE_PROMPT, &prompt), ("README.md", readme)],
+            );
+            let table = claims_engine_table(&[("C1", "rationale: design")]);
+            let tabled = claims_engine_commit(&root, &git, &[(CLAIMS_ENGINE_TABLE, &table)]);
+            let run = |head: &str| {
+                claims_engine_prepared_run(&root, RunMode::Task, Some("alpha"), None, head, true)
+            };
+
+            let (input, record) = run(&changed);
+            assert!(claims_engine_details(&record).is_empty(), "{record}");
+            assert_eq!(exit_code_for(&input.issues), ExitCode::Error, "{record}");
+            // The selection reports the base itself, so the run does not pass without a check.
+            let named = if field.is_empty() {
+                "Task Base Commit"
+            } else {
+                absent
+            };
+            assert!(
+                input.issues.iter().any(|issue| {
+                    issue.kind == IssueKind::ScopeGap
+                        && issue
+                            .detail
+                            .as_deref()
+                            .is_some_and(|detail| detail.contains(named))
+                }),
+                "{record}"
+            );
+            let (_, record) = run(&tabled);
+            assert_eq!(
+                claims_engine_details(&record),
+                [format!("the claims check did not run: {reason}")],
+                "{record}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_claims_engine_reuse_answers_each_case_in_order() {
+        use super::super::test_evidence_query::{query_case_reuse, CaseReuse};
+        let (_dir, root, git) = claims_engine_repo();
+        let base = git(&["rev-parse", "HEAD"]);
+        let table = claims_engine_table(&[("C1", "test: claimed tests::passes")]);
+        let head = claims_engine_commit(&root, &git, &[(CLAIMS_ENGINE_TABLE, &table)]);
+        let (_, input, record) = claims_engine_run(&root, RunMode::Affected, &base, &head);
+        assert!(input.issues.is_empty(), "{record}");
+
+        let case = |name: &str| ("claimed".to_owned(), name.to_owned());
+        let cases = [
+            case("tests::gone"),
+            case("tests::passes"),
+            case("tests::passes"),
+        ];
+        let prompt = Some(Path::new(CLAIMS_ENGINE_PROMPT));
+        let answers = query_case_reuse(&root, prompt, &head, &cases);
+        assert_eq!(answers.len(), 3, "{answers:?}");
+        assert!(matches!(answers[0], CaseReuse::Miss(_)), "{answers:?}");
+        assert!(matches!(answers[1], CaseReuse::Hit(_)), "{answers:?}");
+        assert_eq!(answers[1], answers[2]);
+        assert_eq!(
+            query_case_reuse(&root, None, &head, &cases),
+            vec![CaseReuse::Miss("no plan scope"); 3]
+        );
+    }
+
+    #[test]
+    fn unified_claims_engine_base_follows_the_task_the_branch_or_the_option() {
+        let (_dir, root, git) = claims_engine_repo();
+        let main = git(&["rev-parse", "HEAD"]);
+        let head = claims_engine_commit(&root, &git, &[("notes.txt", "later\n")]);
+        let prompt = Path::new(CLAIMS_ENGINE_PROMPT);
+        std::fs::write(
+            root.join(prompt),
+            format!("## Status\n\nTask Base Commit: {head}\n\n## Tasks\n"),
+        )
+        .unwrap();
+        let base_of = |mode: RunMode, task: Option<&str>| {
+            let args = TestRunArgs {
+                mode,
+                prompt: Some(prompt.to_path_buf()),
+                task: task.map(str::to_owned),
+                base: None,
+                head: None,
+                previous: None,
+            };
+            let run = ClaimsRun {
+                root: &root,
+                args: &args,
+                base: Some("given"),
+                head: &head,
+                selection: &[],
+                units: &[],
+                cases: &BTreeMap::new(),
+                citations: &BTreeMap::new(),
+            };
+            testrun_claims_base(&run, prompt).unwrap()
+        };
+        assert_eq!(base_of(RunMode::Task, Some("alpha")), head);
+        assert_eq!(base_of(RunMode::Failures, Some("alpha")), head);
+        assert_eq!(base_of(RunMode::Failures, None), main);
+        assert_eq!(base_of(RunMode::Affected, None), "given");
     }
 }

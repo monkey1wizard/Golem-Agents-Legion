@@ -73,17 +73,30 @@ pub enum FreezeError {
 }
 
 pub fn freeze_inputs(common_dir: &Path, run_id: &str) -> Result<FrozenInputs, FreezeError> {
+    let cutoff_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| FreezeError::Integrity(e.to_string()))?
+        .as_millis()
+        .try_into()
+        .map_err(|_| FreezeError::Integrity("cutoff overflow".into()))?;
+    freeze_inputs_at(common_dir, run_id, cutoff_unix_ms)
+}
+
+/// Freezes the inputs of a run as of a caller-supplied cutoff.
+///
+/// A caller that saved an earlier cutoff passes it again, so evidence and usage
+/// recorded after it stay out of the result.
+pub fn freeze_inputs_at(
+    common_dir: &Path,
+    run_id: &str,
+    cutoff_unix_ms: u64,
+) -> Result<FrozenInputs, FreezeError> {
     use crate::usage::{SnapshotEvidence, UsageSnapshot};
     let evidence = EvidenceStore::open(common_dir)?;
     let usage = UsageStore::open(common_dir)?;
     let mut frozen = FrozenInputs {
         run_id: run_id.to_owned(),
-        cutoff_unix_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| FreezeError::Integrity(e.to_string()))?
-            .as_millis()
-            .try_into()
-            .map_err(|_| FreezeError::Integrity("cutoff overflow".into()))?,
+        cutoff_unix_ms,
         scoped_evidence: Vec::new(),
         records: Vec::new(),
         missing_references: Vec::new(),

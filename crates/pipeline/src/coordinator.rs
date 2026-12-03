@@ -1093,6 +1093,16 @@ impl CoordinatorState {
         &mut self,
         receipt: CheckpointReceipt,
     ) -> Result<u64, CoordinatorError> {
+        self.consume_checkpoint_receipt_with_audit(receipt, true)
+    }
+
+    /// Same as `consume_checkpoint_receipt`, except that an accepted documentation
+    /// verification checkpoint moves to convergence when AUDIT is not required.
+    pub fn consume_checkpoint_receipt_with_audit(
+        &mut self,
+        receipt: CheckpointReceipt,
+        audit_required: bool,
+    ) -> Result<u64, CoordinatorError> {
         self.reject_design_stop()?;
         self.reject_pending_host_work()?;
         if self
@@ -1148,13 +1158,22 @@ impl CoordinatorState {
                 "checkpoint:{};receipt:{}",
                 checkpoint.checkpoint_id, receipt.receipt_id
             ));
-            if checkpoint.kind == CheckpointKind::DocumentationVerification {
-                self.phase = "audit".into();
+            let documentation = checkpoint.kind == CheckpointKind::DocumentationVerification;
+            if documentation && !audit_required {
+                self.phase = "converge".into();
+                self.next_action = NextAction::StartTask {
+                    task_id: self.task_id.clone(),
+                    phase: self.phase.clone(),
+                };
+            } else {
+                if documentation {
+                    self.phase = "audit".into();
+                }
+                self.next_action = NextAction::ResumeTask {
+                    task_id: self.task_id.clone(),
+                    phase: self.phase.clone(),
+                };
             }
-            self.next_action = NextAction::ResumeTask {
-                task_id: self.task_id.clone(),
-                phase: self.phase.clone(),
-            };
         }
         checkpoint.consumed_receipt_id = Some(receipt.receipt_id.clone());
         self.consumed_checkpoint_receipts.push(receipt.receipt_id);
@@ -1976,4 +1995,127 @@ pub fn verify_bounded_model() -> Result<BoundedModelReport, ModelViolation> {
     }
     report.elapsed = start.elapsed();
     Ok(report)
+}
+
+#[cfg(test)]
+mod checkpoint_audit_tests {
+    use super::*;
+
+    fn audit_checkpoint_state(kind: CheckpointKind) -> (CoordinatorState, CheckpointReceipt) {
+        let mut state = CoordinatorState::new_legacy("plan", "prompt", "task", "test");
+        state.activate_codex_stop_v1("activation".into()).unwrap();
+        state
+            .guarded_entry(ExecutionBinding {
+                version: ExecutionBinding::VERSION,
+                binding_scope: "task".into(),
+                worktree_root: "worktree".into(),
+                executable_path: "codex".into(),
+                executable_sha256: "digest".into(),
+            })
+            .unwrap();
+        state
+            .checkpoint("checkpoint".into(), kind, Some("commit".into()))
+            .unwrap();
+        let checkpoint = state.checkpoint.as_ref().unwrap();
+        let receipt = CheckpointReceipt {
+            receipt_id: "receipt".into(),
+            checkpoint_id: checkpoint.checkpoint_id.clone(),
+            revision: checkpoint.revision,
+            prompt_sha256: checkpoint.prompt_sha256.clone(),
+            execution_binding_sha256: checkpoint.execution_binding_sha256.clone(),
+            commit: checkpoint.commit.clone(),
+            accepted: true,
+        };
+        (state, receipt)
+    }
+
+    #[test]
+    fn unified_audit_coordinator_skips_to_converge_when_audit_not_required() {
+        let (mut state, receipt) =
+            audit_checkpoint_state(CheckpointKind::DocumentationVerification);
+
+        state
+            .consume_checkpoint_receipt_with_audit(receipt, false)
+            .unwrap();
+
+        assert_eq!(state.phase, "converge");
+        assert_eq!(
+            state.next_action,
+            NextAction::StartTask {
+                task_id: "task".into(),
+                phase: "converge".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn unified_audit_coordinator_moves_to_audit_when_audit_required() {
+        let (mut state, receipt) =
+            audit_checkpoint_state(CheckpointKind::DocumentationVerification);
+
+        state
+            .consume_checkpoint_receipt_with_audit(receipt, true)
+            .unwrap();
+
+        assert_eq!(state.phase, "audit");
+        assert_eq!(
+            state.next_action,
+            NextAction::ResumeTask {
+                task_id: "task".into(),
+                phase: "audit".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn unified_audit_coordinator_existing_method_matches_required_audit() {
+        let (mut existing, receipt) =
+            audit_checkpoint_state(CheckpointKind::DocumentationVerification);
+        let mut required = existing.clone();
+
+        assert_eq!(
+            existing.consume_checkpoint_receipt(receipt.clone()),
+            required.consume_checkpoint_receipt_with_audit(receipt, true)
+        );
+        assert_eq!(existing, required);
+    }
+
+    #[test]
+    fn unified_audit_coordinator_keeps_phase_for_other_checkpoint_kinds() {
+        let (mut state, receipt) = audit_checkpoint_state(CheckpointKind::TaskQuality);
+
+        state
+            .consume_checkpoint_receipt_with_audit(receipt, false)
+            .unwrap();
+
+        assert_eq!(state.phase, "test");
+        assert_eq!(
+            state.next_action,
+            NextAction::ResumeTask {
+                task_id: "task".into(),
+                phase: "test".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn unified_audit_coordinator_rejected_receipt_retries_without_converging() {
+        let (mut state, mut receipt) =
+            audit_checkpoint_state(CheckpointKind::DocumentationVerification);
+        receipt.accepted = false;
+
+        state
+            .consume_checkpoint_receipt_with_audit(receipt, false)
+            .unwrap();
+
+        assert_eq!(state.phase, "test");
+        assert_eq!(
+            state.next_action,
+            NextAction::RetryTask {
+                task_id: "task".into(),
+                phase: "test".into(),
+                attempt: 1,
+            }
+        );
+    }
 }

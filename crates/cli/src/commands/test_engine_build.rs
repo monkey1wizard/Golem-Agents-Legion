@@ -75,13 +75,17 @@ pub(crate) fn ebuild_slot_dirs(scope_dir: &Path, canonical_root: &Path) -> [Path
     dirs
 }
 
-/// The five components of a build key.
+/// The seven components of a build key.
 pub(crate) struct BuildKeyParts {
     pub(crate) tree: String,
     pub(crate) target_triple: String,
     pub(crate) toolchain: String,
     pub(crate) profile: String,
     pub(crate) env: BTreeMap<String, String>,
+    /// The commit that a build script reads as the checked-out one.
+    pub(crate) commit: String,
+    /// True when the build reads uncommitted changes that can reach a compiler.
+    pub(crate) dirty: bool,
 }
 
 pub(crate) fn ebuild_key_digest(parts: &BuildKeyParts) -> String {
@@ -91,8 +95,46 @@ pub(crate) fn ebuild_key_digest(parts: &BuildKeyParts) -> String {
         "toolchain": parts.toolchain,
         "profile": parts.profile,
         "env": parts.env,
+        "commit": parts.commit,
+        "dirty": parts.dirty,
     });
     format!("{:x}", Sha256::digest(canonical.to_string().as_bytes()))
+}
+
+/// What the build key of one tested version is made from. `label` and `commit` are the version
+/// label pair of a unit.
+pub(crate) struct VersionKeyInput<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) commit: &'a str,
+    pub(crate) workspace_head: &'a str,
+    /// What the workspace holds beyond its HEAD, as the dirtiness check reports it.
+    pub(crate) workspace_dirty: bool,
+    pub(crate) tree: String,
+    pub(crate) target_triple: &'a str,
+    pub(crate) toolchain: &'a str,
+    pub(crate) profile: &'a str,
+    pub(crate) env: &'a BTreeMap<String, String>,
+}
+
+/// Build key of one tested version, shared by the build stage and the unit stage. A working copy
+/// build runs in the workspace, so it takes the workspace HEAD even when the tested head differs.
+/// It is dirty only when the workspace holds changes outside the non-compile paths.
+pub(crate) fn ebuild_version_key(input: VersionKeyInput) -> String {
+    let working_copy = input.label == "working-copy";
+    let commit = if working_copy {
+        input.workspace_head
+    } else {
+        input.commit
+    };
+    ebuild_key_digest(&BuildKeyParts {
+        tree: input.tree,
+        target_triple: input.target_triple.to_owned(),
+        toolchain: input.toolchain.to_owned(),
+        profile: input.profile.to_owned(),
+        env: input.env.clone(),
+        commit: commit.to_owned(),
+        dirty: working_copy && input.workspace_dirty,
+    })
 }
 
 /// Keeps the compile-affecting variables of `vars`.
@@ -248,6 +290,18 @@ pub(crate) fn ebuild_uncommitted_detail(root: &Path, head: &str) -> Option<Strin
         ));
     }
     Some(detail)
+}
+
+/// True when the worktree differs from HEAD outside the non-compile paths and the engine's own run
+/// output. A status that cannot be read counts as dirty.
+pub(crate) fn ebuild_workspace_is_dirty(root: &Path) -> bool {
+    let excludes: Vec<String> = std::iter::once(".dev/pipeline")
+        .chain(NON_COMPILE_PATHS)
+        .map(|path| format!(":(exclude){path}"))
+        .collect();
+    let mut args = vec!["status", "--porcelain", "--untracked-files=all", "--", "."];
+    args.extend(excludes.iter().map(String::as_str));
+    ebuild_git(root, None, &args).map_or(true, |text| !text.is_empty())
 }
 
 /// True when the worktree matches HEAD, leaving out the engine's own run output.
@@ -576,45 +630,50 @@ fn ebuild_declared_inputs(output: &str) -> String {
         .collect()
 }
 
+/// Builds the cargo command of one workspace build pass into `slot_dir`.
+///
+/// The primary pass is `cargo test --no-run`. The fallback pass is a keep-going `cargo build`
+/// of the test targets. Neither pass sets a job count, so cargo chooses it.
+fn ebuild_cargo_command(source_dir: &Path, slot_dir: &Path, primary: bool) -> Command {
+    let mut command = Command::new("cargo");
+    command.current_dir(source_dir);
+    if primary {
+        command.args([
+            "test",
+            "--workspace",
+            "--no-run",
+            "--no-fail-fast",
+            "--message-format=json",
+        ]);
+    } else {
+        command.args([
+            "build",
+            "--workspace",
+            "--tests",
+            "--keep-going",
+            "--message-format=json",
+        ]);
+    }
+    command
+        .arg("--target-dir")
+        .arg(slot_dir)
+        .env_remove("CARGO_TARGET_DIR");
+    for (name, value) in ebuild_tool_environment(source_dir) {
+        command.env(name, value);
+    }
+    command
+}
+
 /// Runs the one workspace `--no-run` build into `slot_dir` and writes the build record.
 fn ebuild_build_workspace(
     source_dir: &Path,
     slot_dir: &Path,
     key: &str,
-    jobs: u64,
     toolchain_before: &str,
 ) -> Result<(), BuildFailure> {
     let other = |text: String| BuildFailure::Other(text);
     let run_cargo = |primary: bool| -> Result<std::process::Output, BuildFailure> {
-        let mut command = Command::new("cargo");
-        command.current_dir(source_dir);
-        if primary {
-            command.args([
-                "test",
-                "--workspace",
-                "--no-run",
-                "--no-fail-fast",
-                "--message-format=json",
-                "--jobs",
-            ]);
-        } else {
-            command.args([
-                "build",
-                "--workspace",
-                "--tests",
-                "--keep-going",
-                "--message-format=json",
-                "--jobs",
-            ]);
-        }
-        command
-            .arg(jobs.to_string())
-            .arg("--target-dir")
-            .arg(slot_dir)
-            .env_remove("CARGO_TARGET_DIR");
-        for (name, value) in ebuild_tool_environment(source_dir) {
-            command.env(name, value);
-        }
+        let mut command = ebuild_cargo_command(source_dir, slot_dir, primary);
         let output = command.output();
         let line = std::iter::once(command.get_program())
             .chain(command.get_args())
@@ -1427,6 +1486,7 @@ pub(crate) fn ebuild_run_engine(
         .unwrap_or_else(|| root_head.clone());
     let working_copy = request.mode != RunMode::Task && !ebuild_worktree_is_clean(root);
     let env = ebuild_key_env(std::env::vars());
+    let workspace_dirty = ebuild_workspace_is_dirty(root);
     let mut versions: Vec<Version> = Vec::new();
     let mut version_of: BTreeMap<String, usize> = BTreeMap::new();
     let head_label = if working_copy {
@@ -1460,12 +1520,16 @@ pub(crate) fn ebuild_run_engine(
                 return outcome;
             }
         };
-        let key = ebuild_key_digest(&BuildKeyParts {
+        let key = ebuild_version_key(VersionKeyInput {
+            label: &label,
+            commit: &commit,
+            workspace_head: &root_head,
+            workspace_dirty,
             tree,
-            target_triple: before.host.clone(),
-            toolchain: before.digest.clone(),
-            profile: BUILD_PROFILE.to_owned(),
-            env: env.clone(),
+            target_triple: &before.host,
+            toolchain: &before.digest,
+            profile: BUILD_PROFILE,
+            env: &env,
         });
         let source_dir = if label == "working-copy" || (commit == root_head && !working_copy) {
             root.to_path_buf()
@@ -1499,12 +1563,11 @@ pub(crate) fn ebuild_run_engine(
             request.scope_dir,
             wait,
             &|_| {},
-            |index, slot_dir, budget| {
+            |index, slot_dir, _budget| {
                 ebuild_build_workspace(
                     &versions[index].source_dir,
                     slot_dir,
                     &versions[index].key,
-                    budget.cpu,
                     &before.digest,
                 )
             },
@@ -1934,7 +1997,83 @@ mod tests {
             toolchain: "toolchain-a".to_owned(),
             profile: "test".to_owned(),
             env: BTreeMap::new(),
+            commit: "commit-a".to_owned(),
+            dirty: false,
         }
+    }
+
+    /// The key that the shared function gives a version, and the key of the same parts with the
+    /// expected commit and dirty state.
+    fn build_key_of_version(label: &str, commit: &str, stamped: (&str, bool)) -> (String, String) {
+        let parts = build_key_parts();
+        let shared = ebuild_version_key(VersionKeyInput {
+            label,
+            commit,
+            workspace_head: "workspace-head",
+            workspace_dirty: true,
+            tree: parts.tree.clone(),
+            target_triple: &parts.target_triple,
+            toolchain: &parts.toolchain,
+            profile: &parts.profile,
+            env: &parts.env,
+        });
+        let expected = ebuild_key_digest(&BuildKeyParts {
+            commit: stamped.0.to_owned(),
+            dirty: stamped.1,
+            ..parts
+        });
+        (shared, expected)
+    }
+
+    #[test]
+    fn build_key_version_of_a_working_copy_takes_the_workspace_head_and_is_dirty() {
+        for tested_head in ["workspace-head", "another-head"] {
+            let (shared, expected) =
+                build_key_of_version("working-copy", tested_head, ("workspace-head", true));
+            assert_eq!(shared, expected, "{tested_head}");
+        }
+    }
+
+    #[test]
+    fn build_key_version_of_a_commit_takes_its_own_commit_and_is_clean() {
+        for commit in ["workspace-head", "another-head"] {
+            let (shared, expected) = build_key_of_version(commit, commit, (commit, false));
+            assert_eq!(shared, expected, "{commit}");
+        }
+    }
+
+    #[test]
+    fn build_key_dirty_only_for_changes_outside_the_non_compile_paths() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        build_key_git(root, &["init", "-q"]);
+        build_key_commit(
+            root,
+            &[
+                ("src/lib.rs", "pub const A: u8 = 1;\n"),
+                (".dev/state.md", "state\n"),
+            ],
+        );
+        assert!(!ebuild_workspace_is_dirty(root));
+        for path in [
+            ".dev/state.md",
+            ".dev/plans/new.md",
+            ".dev/research/r.md",
+            ".dev/mistake-register.md",
+            ".dev/verify/v.txt",
+            ".dev/pipeline/x/out.json",
+        ] {
+            let target = root.join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, "changed\n").unwrap();
+            assert!(!ebuild_workspace_is_dirty(root), "{path}");
+        }
+        std::fs::write(root.join(".dev/project.md"), "project\n").unwrap();
+        assert!(ebuild_workspace_is_dirty(root), "untracked compile input");
+        std::fs::remove_file(root.join(".dev/project.md")).unwrap();
+        assert!(!ebuild_workspace_is_dirty(root));
+        std::fs::write(root.join("src/lib.rs"), "pub const A: u8 = 2;\n").unwrap();
+        assert!(ebuild_workspace_is_dirty(root), "changed source");
     }
 
     fn build_key_git(root: &Path, args: &[&str]) -> String {
@@ -1986,7 +2125,7 @@ mod tests {
     }
 
     #[test]
-    fn build_key_differs_when_any_of_the_five_components_changes() {
+    fn build_key_differs_when_any_of_the_seven_components_changes() {
         let base = ebuild_key_digest(&build_key_parts());
         assert_eq!(base, ebuild_key_digest(&build_key_parts()));
         let mut keys = BTreeSet::new();
@@ -2002,7 +2141,11 @@ mod tests {
         let mut env = build_key_parts();
         env.env
             .insert("RUSTFLAGS".to_owned(), "-C debuginfo=0".to_owned());
-        for parts in [tree, triple, toolchain, profile, env] {
+        let mut commit = build_key_parts();
+        commit.commit = "commit-b".to_owned();
+        let mut dirty = build_key_parts();
+        dirty.dirty = true;
+        for parts in [tree, triple, toolchain, profile, env, commit, dirty] {
             assert!(
                 keys.insert(ebuild_key_digest(&parts)),
                 "component not in key"
@@ -2115,7 +2258,10 @@ mod tests {
             assert_eq!(dirs[number], from_old);
         }
         let wait = AtomicU64::new(0);
-        let _budget = RegressionBudget::engine_budget_acquire(&scope, &wait).unwrap();
+        let capacity =
+            super::super::test_run_capacity::test_run_unit_capacity(Some(2), Default::default());
+        let _budget =
+            RegressionBudget::engine_budget_acquire_with(&scope, &wait, capacity).unwrap();
         let locks = std::fs::read_dir(&scope)
             .unwrap()
             .filter_map(|entry| entry.ok())
@@ -2177,19 +2323,30 @@ mod tests {
             Err(_) => panic!("acquire failed"),
         };
         assert_eq!(acquired.built, [true]);
+        // The free-slot probe prefers slot 0, but on Unix a child process that another test
+        // forks may briefly share the slot 0 lock, so the probe may pick slot 1 instead.
+        let [built_slot] = acquired.slots[..] else {
+            panic!("one slot holds the build: {:?}", acquired.slots)
+        };
+        let mode = |slot: usize| {
+            if slot == built_slot {
+                "exclusive"
+            } else {
+                "shared"
+            }
+        };
         assert_eq!(
             *events.lock().unwrap(),
             [
-                "slot:0:shared",
-                "slot:1:shared",
-                "slot:0:exclusive",
-                "slot:1:shared",
-                "budget",
-                "slot:0:shared",
-                "slot:1:shared"
+                "slot:0:shared".to_owned(),
+                "slot:1:shared".to_owned(),
+                format!("slot:0:{}", mode(0)),
+                format!("slot:1:{}", mode(1)),
+                "budget".to_owned(),
+                "slot:0:shared".to_owned(),
+                "slot:1:shared".to_owned(),
             ]
         );
-        assert_eq!(acquired.slots, [0]);
         drop(acquired);
         let again =
             ebuild_acquire_slots(&slot_dirs, &keys, dir.path(), &wait, &|_| {}, |_, _, _| {
@@ -2246,10 +2403,13 @@ mod tests {
     fn build_key_listing_jobs_overlap_under_the_shared_scheduler() {
         let dir = TempDir::new().unwrap();
         let wait = AtomicU64::new(0);
-        let budget = RegressionBudget::engine_budget_acquire(dir.path(), &wait).unwrap();
-        if budget.cpu < 2 {
-            return;
-        }
+        let config = super::super::test_run_capacity::TestRunConfig {
+            unit_capacity: Some(2),
+            memory_mib: None,
+        };
+        let capacity = super::super::test_run_capacity::test_run_unit_capacity(None, config);
+        let budget =
+            RegressionBudget::engine_budget_acquire_with(dir.path(), &wait, capacity).unwrap();
         let jobs: Vec<JobSpec> = (0..3)
             .map(|n| (PathBuf::from("p"), PathBuf::from("."), vec![n.to_string()]))
             .collect();
@@ -2489,5 +2649,39 @@ mod tests {
             build_key_git(root, &["diff", "--cached", "--name-only"]),
             ""
         );
+    }
+
+    fn ebuild_cargo_args(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn ebuild_cargo_command_passes_slot_dir_and_no_jobs() {
+        let dir = TempDir::new().unwrap();
+        for primary in [true, false] {
+            let command = ebuild_cargo_command(dir.path(), dir.path(), primary);
+            let args = ebuild_cargo_args(&command);
+            let slot = dir.path().to_string_lossy().into_owned();
+            let at = args.iter().position(|arg| arg == "--target-dir").unwrap();
+            assert_eq!(args[at + 1], slot);
+            assert!(
+                !args.iter().any(|arg| arg.starts_with("--jobs")),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ebuild_cargo_command_uses_test_for_primary_and_build_for_fallback() {
+        let dir = TempDir::new().unwrap();
+        let primary = ebuild_cargo_args(&ebuild_cargo_command(dir.path(), dir.path(), true));
+        let fallback = ebuild_cargo_args(&ebuild_cargo_command(dir.path(), dir.path(), false));
+        assert_eq!(primary[0], "test");
+        assert!(primary.contains(&"--no-run".to_owned()));
+        assert_eq!(fallback[0], "build");
+        assert!(fallback.contains(&"--keep-going".to_owned()));
     }
 }

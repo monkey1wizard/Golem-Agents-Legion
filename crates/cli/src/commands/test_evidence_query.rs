@@ -234,15 +234,7 @@ fn query_cite_units(
     let Ok(tree) = tree else {
         return Err(unit_miss(units[0], MISS_NO_IDENTITY));
     };
-    let queried = QueriedTree {
-        commit: request.commit.to_owned(),
-        shared: query_shared_tree_oid(request.root, &tree).ok(),
-        tree,
-        platform: super::finalize_scope::read_toolchain_identity(request.root)
-            .ok()
-            .map(|identity| (identity.digest, identity.host)),
-        environment: evidence_environment(std::env::vars()),
-    };
+    let queried = query_tree_facts(request.root, request.commit, tree);
     let lookup_tree = TreeLookup::tree_lookup_at(request.root);
     let mut cited = Vec::new();
     for unit in units {
@@ -273,6 +265,134 @@ struct QueriedTree {
     shared: Option<String>,
     platform: Option<(String, String)>,
     environment: BTreeMap<String, String>,
+}
+
+/// The facts of `tree`, the tree of `commit`, and of this process.
+fn query_tree_facts(root: &Path, commit: &str, tree: String) -> QueriedTree {
+    QueriedTree {
+        commit: commit.to_owned(),
+        shared: query_shared_tree_oid(root, &tree).ok(),
+        tree,
+        platform: super::finalize_scope::read_toolchain_identity(root)
+            .ok()
+            .map(|identity| (identity.digest, identity.host)),
+        environment: evidence_environment(std::env::vars()),
+    }
+}
+
+/// Whether an earlier pass of one case still stands.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CaseReuse {
+    /// The citation of the shared index entry that serves the case.
+    Hit(Value),
+    /// The named reason of the miss.
+    Miss(&'static str),
+}
+
+/// The miss reason of a query that names no prompt, so it has no test runs to search.
+const MISS_NO_PLAN_SCOPE: &str = "no plan scope";
+
+/// For each package and case, takes the newest passed unit that ran it among the test runs of the
+/// scope of `prompt`, then asks the shared index whether that pass stands on the tree of `commit`.
+/// The result has one entry for each of `cases`, in their order, also for a repeated one. Each run
+/// record is read once for all of them. Without a prompt nothing is searched and all miss.
+pub(crate) fn query_case_reuse(
+    root: &Path,
+    prompt: Option<&Path>,
+    commit: &str,
+    cases: &[(String, String)],
+) -> Vec<CaseReuse> {
+    let all_missed = |reason| vec![CaseReuse::Miss(reason); cases.len()];
+    let Some(prompt) = prompt else {
+        return all_missed(MISS_NO_PLAN_SCOPE);
+    };
+    if cases.is_empty() {
+        return Vec::new();
+    }
+    let recorded = query_newest_case_passes(root, prompt, cases);
+    let Some(dir) = index_dir(root) else {
+        return all_missed(MISS_NO_RECORD);
+    };
+    let revision = format!("{commit}^{{tree}}");
+    let Ok(tree) = ebuild_git(root, None, &["rev-parse", &revision]) else {
+        return all_missed(MISS_NO_IDENTITY);
+    };
+    let queried = query_tree_facts(root, commit, tree);
+    let lookup_tree = TreeLookup::tree_lookup_at(root);
+    cases
+        .iter()
+        .map(|case| {
+            let Some(evidence) = recorded.get(case) else {
+                return CaseReuse::Miss(MISS_NO_RECORD);
+            };
+            let current = query_refresh_evidence(evidence, &queried);
+            let lookup =
+                |kind: &str, path: &str| lookup_tree.resolve_input_oid(&current, kind, path);
+            match index_query(&dir, &current, &lookup, PASSED) {
+                UnitQuery::Hit(citation) => CaseReuse::Hit(citation),
+                UnitQuery::Miss(reason) => CaseReuse::Miss(reason),
+            }
+        })
+        .collect()
+}
+
+/// The recorded evidence of the newest passed unit of each wanted package and case.
+fn query_newest_case_passes(
+    root: &Path,
+    prompt: &Path,
+    cases: &[(String, String)],
+) -> BTreeMap<(String, String), Value> {
+    let runs = super::test_engine::run_dir_for(root, Some(prompt), "");
+    let mut names: Vec<String> = std::fs::read_dir(&runs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("run-"))
+        .collect();
+    // A run id starts with its start time, so the newest one sorts last.
+    names.sort_unstable_by(|left, right| right.cmp(left));
+    let mut wanted: BTreeSet<&(String, String)> = cases.iter().collect();
+    let mut found = BTreeMap::new();
+    for name in names {
+        if wanted.is_empty() {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(runs.join(name).join("run.json")) else {
+            continue;
+        };
+        if !wanted.iter().any(|(_, case)| text.contains(case.as_str())) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let selection: Vec<SelectionUnit> = record["selection"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(SelectionUnit::from_json)
+            .collect();
+        for unit in query_record_units(&record) {
+            if unit["status"] != PASSED {
+                continue;
+            }
+            let id = unit["unit_id"].as_str().unwrap_or_default();
+            let owner = super::test_engine_selection::selection_previous_owner(&selection, id);
+            let package = selection
+                .iter()
+                .find(|entry| Some(entry.id.as_str()) == owner)
+                .and_then(|entry| entry.package.clone());
+            let (Some(package), Some(case)) = (package, unit["case"].as_str()) else {
+                continue;
+            };
+            let key = (package, case.to_owned());
+            if wanted.remove(&key) {
+                found.insert(key, unit["evidence"].clone());
+            }
+        }
+    }
+    found
 }
 
 /// The recorded evidence of a unit with every input that depends on the tested tree or on the

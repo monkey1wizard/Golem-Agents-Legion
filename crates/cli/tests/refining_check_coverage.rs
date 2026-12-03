@@ -143,7 +143,7 @@ fn documentation_project(paths: &[&str], commands: &[&str]) -> String {
     )
 }
 
-fn documentation_fixture() -> TempDir {
+fn refining_documentation_fixture() -> TempDir {
     let fixture = repo();
     std::fs::create_dir_all(fixture.path().join(".dev")).unwrap();
     std::fs::write(fixture.path().join("docs/guide.rst"), "Guide\n").unwrap();
@@ -177,7 +177,7 @@ fn documentation_fixture() -> TempDir {
 fn documentation_plan(path: &str, acceptance: &str, proof: &str) -> String {
     let id = tid(1);
     let rows = format!("| {} | documentation | inspect content | {id} |\n", tpid(1));
-    let tasks = format!("- [ ] {id} - Update content.\n  - **Verification Impact**: `{{\"contract_docs\":true,\"code_logic\":false,\"cli_surface\":false,\"cross_boundary\":false}}`\n  - **Files**: `{path}`\n  - **Acceptance**: `{acceptance}`\n");
+    let tasks = format!("- [ ] {id} - Update content.\n  - **Verification Impact**: `{{\"contract_docs\":true,\"code_logic\":false,\"cli_surface\":false,\"cross_boundary\":false}}`\n  - **Risk**: none\n  - **Files**: `{path}`\n  - **Acceptance**: `{acceptance}`\n");
     format!("{}\n## Verification Map\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {id} | contract-doc | `{proof}` | exit 0 | IMPLEMENTER | command output |\n", plan(&rows, &tasks))
 }
 
@@ -188,7 +188,7 @@ fn run_documentation_plan(repo: &Path, text: &str) -> (i32, String) {
 
 #[test]
 fn trusted_non_markdown_documentation_selects_commands_without_launching_them() {
-    let fixture = documentation_fixture();
+    let fixture = refining_documentation_fixture();
     let (code, receipt) = run_documentation_plan(
         fixture.path(),
         &documentation_plan(
@@ -212,7 +212,7 @@ fn trusted_non_markdown_documentation_selects_commands_without_launching_them() 
 
 #[test]
 fn documentation_command_conflicts_block_before_baseline_and_name_the_field() {
-    let fixture = documentation_fixture();
+    let fixture = refining_documentation_fixture();
     for (acceptance, proof, field) in [
         (
             "cargo test --workspace",
@@ -258,7 +258,7 @@ fn documentation_command_conflicts_block_before_baseline_and_name_the_field() {
 
 #[test]
 fn documentation_scope_cannot_be_widened_by_working_tree_or_branch_config() {
-    let fixture = documentation_fixture();
+    let fixture = refining_documentation_fixture();
     std::fs::write(
         fixture.path().join(".dev/project.md"),
         documentation_project(&["docs/", "README.md"], &["node check.mjs --required"]),
@@ -299,7 +299,7 @@ fn documentation_scope_cannot_be_widened_by_working_tree_or_branch_config() {
 #[test]
 fn integration_config_movement_and_missing_trusted_base_preserve_program_route() {
     for remove_main in [false, true] {
-        let fixture = documentation_fixture();
+        let fixture = refining_documentation_fixture();
         if remove_main {
             git_fixture(fixture.path(), &["branch", "-D", "main"]);
         } else {
@@ -343,7 +343,7 @@ fn integration_config_movement_and_missing_trusted_base_preserve_program_route()
 
 #[test]
 fn absent_declarations_and_behavior_tests_preserve_existing_verification() {
-    let fixture = documentation_fixture();
+    let fixture = refining_documentation_fixture();
     let text = documentation_plan(
         "docs/example.md",
         "cargo test --workspace",
@@ -393,7 +393,7 @@ fn absent_declarations_and_behavior_tests_preserve_existing_verification() {
 
 #[test]
 fn canonical_gate_unusable_files_fail_both_refining_scope_rows() {
-    let fixture = documentation_fixture();
+    let fixture = refining_documentation_fixture();
     let id = tid(1);
     let text = documentation_plan(
         "docs/example.md",
@@ -420,7 +420,7 @@ fn canonical_gate_unusable_files_fail_both_refining_scope_rows() {
 
 #[test]
 fn canonical_gate_description_spans_stay_out_of_refining_scope_rows() {
-    let fixture = documentation_fixture();
+    let fixture = refining_documentation_fixture();
     let rows = format!("| {} | grep | check | {} |\n", tpid(1), tid(1));
     // `crates/ghost/src/lib.rs` would demand a cargo selection and fail the
     // grep-only row if either scope row read it.
@@ -439,7 +439,7 @@ fn canonical_gate_description_spans_stay_out_of_refining_scope_rows() {
 
 #[test]
 fn canonical_gate_documentation_route_selects_only_plain_parser_paths() {
-    let fixture = documentation_fixture();
+    let fixture = refining_documentation_fixture();
     let command = "node check.mjs --required";
     let route = |path: &str| {
         let text = documentation_plan("docs/guide.rst", command, command)
@@ -462,7 +462,7 @@ fn canonical_gate_documentation_route_selects_only_plain_parser_paths() {
 
 #[test]
 fn behavior_proof_or_covering_row_preserves_program_verification() {
-    let fixture = documentation_fixture();
+    let fixture = refining_documentation_fixture();
     let text = documentation_plan(
         "docs/example.md",
         "cargo test --workspace",
@@ -500,7 +500,7 @@ fn behavior_proof_or_covering_row_preserves_program_verification() {
 
 #[test]
 fn documentation_prefixes_exclude_known_machine_contracts_and_program_paths() {
-    let fixture = documentation_fixture();
+    let fixture = refining_documentation_fixture();
     for path in [
         "docs/structure/map.ndjson",
         "docs/config.json",
@@ -529,7 +529,7 @@ fn documentation_prefixes_exclude_known_machine_contracts_and_program_paths() {
 
 #[test]
 fn exact_documentation_scope_and_multiple_commands_keep_the_complete_command_set() {
-    let fixture = documentation_fixture();
+    let fixture = refining_documentation_fixture();
     git_fixture(fixture.path(), &["checkout", "--quiet", "main"]);
     std::fs::write(
         fixture.path().join(".dev/project.md"),
@@ -600,7 +600,7 @@ fn exact_documentation_scope_and_multiple_commands_keep_the_complete_command_set
 
 #[test]
 fn main_requires_a_trusted_last_good_configuration() {
-    let fixture = documentation_fixture();
+    let fixture = refining_documentation_fixture();
     git_fixture(fixture.path(), &["checkout", "--quiet", "main"]);
     let text = documentation_plan(
         "docs/guide.rst",
@@ -632,7 +632,7 @@ fn legacy_and_invalid_documentation_configuration_keep_program_verification() {
         documentation_project(&["../docs/"], &["node check.mjs --required"]),
         documentation_project(&["docs/", "docs/"], &["node check.mjs --required"]),
     ] {
-        let fixture = documentation_fixture();
+        let fixture = refining_documentation_fixture();
         std::fs::write(fixture.path().join(".dev/project.md"), project).unwrap();
         let (code, receipt) = run_documentation_plan(fixture.path(), &documentation_plan("docs/guide.rst", "cargo test --workspace", "cargo test --workspace"));
         assert_eq!(code, 0, "{receipt}");
@@ -735,7 +735,7 @@ fn one_row_covering_several_tasks_passes_coverage() {
     let fixture = repo();
     let rows = format!("| {} | grep | check | {}, {} |\n", tpid(7), tid(1), tid(2));
     let tasks = format!(
-        "- [ ] {} - `docs/example.md` update.\n  - **Files**: `docs/example.md`\n- [ ] {} - `docs/glossary.md` update.\n  - **Files**: `docs/glossary.md`\n",
+        "- [ ] {} - `docs/example.md` update.\n  - **Risk**: none\n  - **Files**: `docs/example.md`\n- [ ] {} - `docs/glossary.md` update.\n  - **Risk**: none\n  - **Files**: `docs/glossary.md`\n",
         tid(1),
         tid(2)
     );
@@ -837,7 +837,7 @@ fn every_row_and_task_resolved_passes_coverage() {
         tid(2)
     );
     let tasks = format!(
-        "- [ ] {} - `docs/example.md` update.\n  - **Files**: `docs/example.md`\n- [ ] {} - `docs/glossary.md` update.\n  - **Files**: `docs/glossary.md`\n",
+        "- [ ] {} - `docs/example.md` update.\n  - **Risk**: none\n  - **Files**: `docs/example.md`\n- [ ] {} - `docs/glossary.md` update.\n  - **Risk**: none\n  - **Files**: `docs/glossary.md`\n",
         tid(1),
         tid(2)
     );
@@ -1150,7 +1150,7 @@ fn preconditions_concrete_backticked_command_passes() {
 
 fn rust_acceptance_plan_for(source: &str, command: &str) -> String {
     format!(
-        "# Plan\n\n## Test Plan\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {} | unit | check | {} |\n\n## Review Results\n### Engineering Review\nCLEAR\n\n<!-- ENG_REVIEW: CLEAR -->\n\n## Tasks\n- [ ] {} — update Rust source.\n  - **Files**: `{source}`\n  - **Acceptance**: `{command}`\n",
+        "# Plan\n\n## Test Plan\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {} | unit | check | {} |\n\n## Review Results\n### Engineering Review\nCLEAR\n\n<!-- ENG_REVIEW: CLEAR -->\n\n## Tasks\n- [ ] {} — update Rust source.\n  - **Risk**: none\n  - **Files**: `{source}`\n  - **Acceptance**: `{command}`\n",
         tpid(1),
         tid(1),
         tid(1)

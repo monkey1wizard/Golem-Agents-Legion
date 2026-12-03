@@ -53,13 +53,54 @@ fn relative_input(root: &Path, path: &Path) -> Result<String, String> {
         })
 }
 
+/// The existing files that `mod <name>;` can name when it is written in `file`, as paths
+/// relative to `root`. `file` is relative to `root` and `owns_directory` tells that `file` is a
+/// crate root or a `#[path]`-loaded file, which resolve children from their own directory like
+/// `mod.rs` does. With `path_attribute` only the file's own directory joined with that value is
+/// tried. Otherwise the candidates are `<name>.rs` and `<name>/mod.rs`, in this order, in the
+/// module directory. Every other file resolves children from the same-named subdirectory.
+pub(crate) fn submodule_candidates(
+    root: &Path,
+    file: &str,
+    owns_directory: bool,
+    name: &str,
+    path_attribute: Option<&str>,
+) -> Vec<String> {
+    let source = Path::new(file);
+    let directory = source.parent().unwrap_or_else(|| Path::new(""));
+    let candidates = if let Some(value) = path_attribute {
+        vec![directory.join(value)]
+    } else {
+        let module_directory =
+            if owns_directory || source.file_name().is_some_and(|n| n == "mod.rs") {
+                directory.to_path_buf()
+            } else {
+                source.with_extension("")
+            };
+        vec![
+            module_directory.join(format!("{name}.rs")),
+            module_directory.join(name).join("mod.rs"),
+        ]
+    };
+    candidates
+        .iter()
+        .map(|candidate| {
+            normalize_path(candidate)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .filter(|candidate| root.join(candidate).is_file())
+        .collect()
+}
+
 fn collect_target_inputs(
     root: &Path,
     source: &Path,
+    owns_directory: bool,
     inputs: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let relative = relative_input(root, source)?;
-    if !inputs.insert(relative) {
+    if !inputs.insert(relative.clone()) {
         return Ok(());
     }
     let text = std::fs::read_to_string(source)
@@ -72,31 +113,24 @@ fn collect_target_inputs(
     for capture in include.captures_iter(&text) {
         let path = normalize_path(&directory.join(&capture[2]));
         if &capture[1] == "include" && path.extension().is_some_and(|e| e == "rs") {
-            collect_target_inputs(root, &path, inputs)?;
+            collect_target_inputs(root, &path, false, inputs)?;
         } else {
             inputs.insert(relative_input(root, &path)?);
         }
     }
     let modules = regex::Regex::new(r#"(?s)(?:#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]\s*)?(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"#).expect("module regex");
     for capture in modules.captures_iter(&text) {
-        let path = if let Some(path) = capture.get(1) {
-            directory.join(path.as_str())
-        } else {
-            let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let module_directory = if matches!(stem, "lib" | "main" | "mod") {
-                directory.to_path_buf()
-            } else {
-                directory.join(stem)
-            };
-            let direct = module_directory.join(format!("{}.rs", &capture[2]));
-            if direct.is_file() {
-                direct
-            } else {
-                module_directory.join(&capture[2]).join("mod.rs")
-            }
-        };
-        if path.is_file() {
-            collect_target_inputs(root, &normalize_path(&path), inputs)?;
+        let attribute = capture.get(1).map(|path| path.as_str());
+        if let Some(value) = attribute {
+            // A `path` that leaves the repository must fail closed. The relative candidate
+            // path below would silently drop the leading `..`.
+            relative_input(root, &directory.join(value))?;
+        }
+        let child = submodule_candidates(root, &relative, owns_directory, &capture[2], attribute)
+            .into_iter()
+            .next();
+        if let Some(child) = child {
+            collect_target_inputs(root, &root.join(child), attribute.is_some(), inputs)?;
         }
     }
     Ok(())
@@ -199,7 +233,7 @@ pub(crate) fn cargo_impact_graph(
                     .as_str()
                     .ok_or("scope-gap: missing build source")?,
             );
-            collect_target_inputs(root, source, &mut package_inputs)?;
+            collect_target_inputs(root, source, true, &mut package_inputs)?;
         }
         for target in targets {
             let Some(kind) = target["kind"]
@@ -243,7 +277,7 @@ pub(crate) fn cargo_impact_graph(
             graph
                 .target_roots
                 .insert(target_key.clone(), relative_input(root, target_source)?);
-            collect_target_inputs(root, target_source, &mut inputs)?;
+            collect_target_inputs(root, target_source, true, &mut inputs)?;
             for input in inputs {
                 graph
                     .inputs
@@ -407,6 +441,15 @@ impl CargoImpactSelection {
     }
 }
 
+/// True for a path that selection treats as documentation: a root-level Markdown file, any file
+/// under docs/, or Markdown under .dev/ or .claude/.
+pub(crate) fn is_document_path(path: &str) -> bool {
+    let markdown = path.ends_with(".md");
+    (markdown && !path.contains('/'))
+        || path.starts_with("docs/")
+        || (markdown && (path.starts_with(".dev/") || path.starts_with(".claude/")))
+}
+
 /// The targets that the affected mode selects for `changes`.
 pub(crate) fn select_cargo_impact(
     base: &CargoImpactGraph,
@@ -521,12 +564,9 @@ pub(crate) fn select_cargo_impact_reaching(
                 continue;
             }
             // A path without a Cargo owner is documentation when it is a root-level
-            // Markdown file, any file under docs/, or Markdown under .dev/.
-            let root_markdown = !change.contains('/') && change.ends_with(".md");
-            if root_markdown
-                || change.starts_with("docs/")
-                || (change.ends_with(".md") && change.starts_with(".dev/"))
-            {
+            // Markdown file, any file under docs/, Markdown under .dev/, or Markdown
+            // under .claude/.
+            if is_document_path(change) {
                 selected.documents.push(change.clone());
                 continue;
             }
@@ -1246,6 +1286,46 @@ pub(crate) fn parse_acceptance(lines: &[String]) -> Result<Vec<CargoTestCommand>
 mod tests {
     use super::parse_acceptance;
 
+    #[test]
+    fn path_attribute_leaving_the_repository_fails_closed() {
+        // The first case has a file at the place that a dropped `..` would reach.
+        for vendor in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let root = dir.path();
+            for (path, text) in [
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+                ),
+                ("src/lib.rs", "#[path = \"../../vendor/x.rs\"]\nmod x;\n"),
+            ] {
+                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                std::fs::write(root.join(path), text).unwrap();
+            }
+            if vendor {
+                std::fs::create_dir_all(root.join("vendor")).unwrap();
+                std::fs::write(root.join("vendor/x.rs"), "").unwrap();
+            }
+            let path = |relative: &str| root.join(relative).to_string_lossy().into_owned();
+            let metadata = serde_json::json!({
+                "workspace_members": ["alpha-id"],
+                "packages": [{
+                    "id": "alpha-id", "name": "alpha", "version": "0.1.0", "edition": "2021",
+                    "manifest_path": path("Cargo.toml"), "dependencies": [], "features": {},
+                    "targets": [{
+                        "kind": ["lib"], "name": "alpha", "src_path": path("src/lib.rs"),
+                        "test": true
+                    }],
+                }],
+            });
+            let error = super::cargo_impact_graph(root, &metadata).unwrap_err();
+            assert!(
+                error.starts_with("scope-gap: external input outside repository"),
+                "vendor={vendor}: {error}"
+            );
+        }
+    }
+
     fn build_script_message(directory: &std::path::Path) -> serde_json::Value {
         serde_json::json!({"reason": "build-script-executed", "out_dir": directory.join("out")})
     }
@@ -1311,6 +1391,66 @@ mod tests {
                 .display()
                 .to_string()
         ));
+    }
+
+    /// The selection of one changed path that no Cargo target owns.
+    fn document_path_impact(path: &str) -> super::CargoImpactSelection {
+        let graph = super::CargoImpactGraph::default();
+        super::select_cargo_impact(&graph, &graph, &[path.to_owned()])
+    }
+
+    #[test]
+    fn document_path_claude_markdown_is_documentation() {
+        for path in [
+            ".claude/skills/demo/SKILL.md",
+            ".claude/rules/demo.md",
+            ".claude/CLAUDE.md",
+        ] {
+            assert!(super::is_document_path(path), "{path}");
+            let selected = document_path_impact(path);
+            assert_eq!(selected.documents, [path]);
+            assert!(selected.issues.is_empty(), "{:?}", selected.issues);
+        }
+    }
+
+    #[test]
+    fn document_path_claude_file_other_than_markdown_stays_unclassified() {
+        for path in [".claude/settings.json", ".claude/skills/demo/run.sh"] {
+            assert!(!super::is_document_path(path), "{path}");
+            let selected = document_path_impact(path);
+            assert!(selected.documents.is_empty(), "{:?}", selected.documents);
+            assert!(
+                selected
+                    .issues
+                    .contains(&format!("unclassified-path: {path}")),
+                "{:?}",
+                selected.issues
+            );
+        }
+    }
+
+    #[test]
+    fn document_path_earlier_classes_are_unchanged() {
+        for path in [
+            "README.md",
+            "AGENTS.md",
+            "docs/guide.rst",
+            "docs/images/flow.png",
+            ".dev/state.md",
+            ".dev/plans/demo.md",
+        ] {
+            assert!(super::is_document_path(path), "{path}");
+        }
+        for path in [
+            "build.sh",
+            "notes/guide.md",
+            "docs-other/guide.md",
+            ".dev/verify/result.json",
+            "nested/.claude/guide.md",
+            ".claude-other/guide.md",
+        ] {
+            assert!(!super::is_document_path(path), "{path}");
+        }
     }
 
     #[test]

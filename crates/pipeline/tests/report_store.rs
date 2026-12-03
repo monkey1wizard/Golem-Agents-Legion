@@ -683,3 +683,80 @@ fn uncommitted_capture_is_a_saved_gap_and_never_repaired_by_freeze() {
     frozen.verify(dir.path()).unwrap();
     assert_eq!(fs::read(path).unwrap(), b"uncommitted");
 }
+
+#[test]
+fn report_cutoff_keeps_the_source_set_after_late_appends() {
+    use pipeline::report::{freeze_inputs_at, EvidenceMembership};
+    use pipeline::usage::{SnapshotEvidence, UsageStore};
+    const CUTOFF: u64 = 100;
+    let dir = tempfile::tempdir().unwrap();
+    let store = EvidenceStore::open(dir.path()).unwrap();
+    let usage = UsageStore::open(dir.path()).unwrap();
+    // Publishes one run record, one linked entry record and one correction.
+    let publish_evidence = |suffix: &str, recorded_at_unix_ms: u64| {
+        for (scope, kind) in [
+            ("run-1", "run"),
+            ("entry-one", "operation-begin"),
+            ("entry-two", "correction"),
+        ] {
+            let mut record = event(kind);
+            record.run_id = scope.into();
+            record.event_id = format!("{kind}-{suffix}");
+            record.operation_id = format!("{kind}-{suffix}");
+            record.source_kind = kind.into();
+            record.recorded_at_unix_ms = recorded_at_unix_ms;
+            record.content = serde_json::json!({"run_id": "run-1"});
+            store.publish(&record).unwrap();
+        }
+    };
+    let publish_usage = |snapshot_id: &str, cutoff_unix_ms: u64| {
+        usage
+            .publish(&SnapshotEvidence {
+                schema_version: 1,
+                snapshot_id: snapshot_id.into(),
+                run_id: "run-1".into(),
+                cutoff_unix_ms,
+                observations: vec![],
+                intervals: vec![],
+            })
+            .unwrap();
+    };
+    publish_evidence("kept", CUTOFF);
+    publish_usage("usage-kept", CUTOFF);
+
+    let before = freeze_inputs_at(dir.path(), "run-1", CUTOFF).unwrap();
+    assert_eq!(before.cutoff_unix_ms, CUTOFF);
+    let members = |frozen: &pipeline::report::FrozenInputs| {
+        let mut members: Vec<_> = frozen
+            .scoped_evidence
+            .iter()
+            .map(|entry| (entry.event_id.clone(), entry.membership.clone()))
+            .collect();
+        members.sort();
+        members
+    };
+    assert_eq!(
+        members(&before),
+        [
+            ("correction-kept".to_owned(), EvidenceMembership::Context),
+            ("operation-begin-kept".to_owned(), EvidenceMembership::Run),
+            ("run-kept".to_owned(), EvidenceMembership::Run),
+        ]
+    );
+    assert_eq!(
+        before.usage_evidence_ids.keys().collect::<Vec<_>>(),
+        ["usage-kept"]
+    );
+
+    publish_evidence("late", CUTOFF + 1);
+    publish_usage("usage-late", CUTOFF + 1);
+
+    let after = freeze_inputs_at(dir.path(), "run-1", CUTOFF).unwrap();
+    assert_eq!(after, before);
+    after.verify(dir.path()).unwrap();
+
+    let current = freeze_inputs(dir.path(), "run-1").unwrap();
+    assert!(current.cutoff_unix_ms > CUTOFF + 1);
+    assert_eq!(current.scoped_evidence.len(), 6);
+    assert_eq!(current.usage_evidence_ids.len(), 2);
+}

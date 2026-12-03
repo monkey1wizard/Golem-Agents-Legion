@@ -249,6 +249,7 @@ fn state() -> HostAttemptState {
         snapshot_sha256: Some("e".repeat(64)),
         worktree_status_sha256: Some("f".repeat(64)),
         worktree_diff_sha256: Some("0".repeat(64)),
+        receipt_format: None,
     }
 }
 

@@ -124,6 +124,7 @@ Compression contract for the generated prompt:
 - Compress by meaning, not by omission: remove human-oriented filler, repeated rationale, and prose that is not needed for execution.
 - Preserve the parser anchors consumed by pipeline/finalize tooling: `## Status`, `Current Task:`, `## Tasks`, at least one `- [ ] T-NN`, `## Test Results`, `## Review Results`, and the four review subsections. **Every `## Requirements` entry keeps its source-plan checkbox prefix — `- [ ] R<n> — ` or `- [x] R<n> — `, verbatim.** `finalize-check`'s `finalize-review-shape` row counts `## Requirements` entries with the regex `^- \[[ xX]\] R\d+ — `; a compressed entry that drops the leading `- [ ]` (e.g. `- R1 — ...`) is invisible to that count and silently desyncs the Finalize Review table's expected row count from the real requirement count at finalize time. This is a compression-immune anchor, not filler — do not strip it even when trimming Requirements prose for length.
 - Preserve each task's `**Verification Impact**` JSON object and copy the source `## Verification Map` rows. Keep exactly the Boolean keys `contract_docs`, `code_logic`, `cli_surface`, and `cross_boundary`, with at least one true value. Their required layers are `contract-doc`, `unit`, `cli`, and `integration` respectively.
+- Carry each task's `**Risk**` line verbatim from the source plan. Do not add, change, or infer a value.
 - The embedded template in this SKILL is the source of truth; any external `templates/plan-prompt.md` copy is documentation only.
 
 ### Prompt Creation Rules

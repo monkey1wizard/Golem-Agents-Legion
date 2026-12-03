@@ -13,7 +13,10 @@ use super::cargo_test_commands::{
     self as cargo_tests, CargoImpactGraph, CargoImpactSelection, CargoTestCommand, CargoTestTarget,
     SelectionUnit, UnitKind,
 };
-use super::test_engine::{testrun_git_command, Issue, IssueKind, Note, NoteKind, RunMode};
+use super::test_engine::{
+    plan_scope_key, testrun_git_command, Issue, IssueKind, Note, NoteKind, RunMode,
+};
+use pipeline::task_spec::claims_table::{scan_claims, ClaimProof, ClaimScan};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -1457,14 +1460,21 @@ fn full_test_name(module_path: &str, def: &FnDef) -> String {
 }
 
 /// Module path of every source file reachable from one target root, following `mod x;`
-/// declarations and `#[path]` attributes the way that target resolves them.
-fn module_map(root: &Path, root_relative: &str) -> BTreeMap<String, String> {
+/// declarations and `#[path]` attributes the way that target resolves them. `owns_directory` is
+/// true when `root_relative` is a crate root, which resolves children from its own directory.
+fn module_map(root: &Path, root_relative: &str, owns_directory: bool) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    walk_modules(root, root_relative, "", &mut map);
+    walk_modules(root, root_relative, owns_directory, "", &mut map);
     map
 }
 
-fn walk_modules(root: &Path, relative: &str, module: &str, map: &mut BTreeMap<String, String>) {
+fn walk_modules(
+    root: &Path,
+    relative: &str,
+    owns_directory: bool,
+    module: &str,
+    map: &mut BTreeMap<String, String>,
+) {
     if map.contains_key(relative) {
         return;
     }
@@ -1477,37 +1487,22 @@ fn walk_modules(root: &Path, relative: &str, module: &str, map: &mut BTreeMap<St
         &CELL,
         r#"(?s)(?:#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]\s*)?(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"#,
     );
-    let source = Path::new(relative);
-    let directory = source.parent().unwrap_or_else(|| Path::new(""));
-    let stem = source
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("");
     for capture in declaration.captures_iter(&text) {
-        let child = if let Some(path) = capture.get(1) {
-            normalize_relative(&directory.join(path.as_str()))
-        } else {
-            let module_directory = if matches!(stem, "lib" | "main" | "mod") {
-                directory.to_path_buf()
-            } else {
-                directory.join(stem)
-            };
-            let direct = normalize_relative(&module_directory.join(format!("{}.rs", &capture[2])));
-            if root.join(&direct).is_file() {
-                direct
-            } else {
-                normalize_relative(&module_directory.join(&capture[2]).join("mod.rs"))
-            }
+        let attribute = capture.get(1).map(|path| path.as_str());
+        let name = &capture[2];
+        let Some(child) =
+            cargo_tests::submodule_candidates(root, relative, owns_directory, name, attribute)
+                .into_iter()
+                .next()
+        else {
+            continue;
         };
-        if root.join(&child).is_file() {
-            let name = &capture[2];
-            let child_module = if module.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{module}::{name}")
-            };
-            walk_modules(root, &child, &child_module, map);
-        }
+        let child_module = if module.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{module}::{name}")
+        };
+        walk_modules(root, &child, attribute.is_some(), &child_module, map);
     }
 }
 
@@ -2927,7 +2922,11 @@ fn selection_private_family(
             moved.insert(normalize_relative(&directory.join(&capture[1])));
         }
     }
-    let children = module_map(root, file);
+    let owns_directory = graph
+        .target_roots
+        .values()
+        .any(|target_root| target_root == file);
+    let children = module_map(root, file, owns_directory);
     let mut pending: Vec<(String, Option<&String>)> = children
         .iter()
         .map(|(child, module)| (child.clone(), Some(module)))
@@ -3195,7 +3194,7 @@ fn selection_scan_pass(
                 graph
                     .target_roots
                     .get(target)
-                    .map(|target_root| module_map(root, target_root))
+                    .map(|target_root| module_map(root, target_root, true))
                     .unwrap_or_default()
             });
         }
@@ -4057,10 +4056,14 @@ fn head_graph(root: &Path) -> Result<CargoImpactGraph, String> {
 
 /// Reads the base graph from a detached checkout that is removed before returning.
 fn selection_base_graph(root: &Path, base: &str) -> Result<CargoImpactGraph, String> {
+    // Two selections of one process can start in the same millisecond, so a counter keeps the
+    // names apart.
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let checkout = std::env::temp_dir().join(format!(
-        "gal-selection-base-{}-{}",
+        "gal-selection-base-{}-{}-{}",
         std::process::id(),
-        super::test_engine::utc_rfc3339(std::time::SystemTime::now()).replace(':', "-")
+        super::test_engine::utc_rfc3339(std::time::SystemTime::now()).replace(':', "-"),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let checkout_text = checkout.to_string_lossy().into_owned();
     selection_git_text(
@@ -4296,10 +4299,240 @@ pub(crate) fn selection_build_inputs_reclassify(
     cargo_tests::number_units(&mut selection.units);
 }
 
+/// The Task Base Commit that the `## Status` section of the prompt `body` names.
+pub(crate) fn selection_prompt_base(body: &str) -> Option<String> {
+    status_field(body, "Task Base Commit:")
+}
+
+/// The claims table of the plan of `prompt`, as a path of the repository.
+pub(crate) fn selection_claims_path(prompt: &Path) -> String {
+    format!(".dev/plans/{}.claims.md", plan_scope_key(prompt))
+}
+
+/// The text of the file `path` at the commit `head`, or none when that commit has no such file.
+pub(crate) fn selection_claims_file(
+    root: &Path,
+    head: &str,
+    path: &str,
+) -> Result<Option<String>, String> {
+    let head = revision_arg(head)?;
+    let spec = format!(":(top,literal){path}");
+    let listed = git_bytes(root, &["ls-tree", "--full-tree", head, "--", &spec])?;
+    if !listed.windows(6).any(|part| part == b" blob ") {
+        return Ok(None);
+    }
+    let content = git_bytes(root, &["show", &format!("{head}:{path}")])?;
+    Ok(Some(String::from_utf8_lossy(&content).into_owned()))
+}
+
+/// The rows and errors of every claims table of one commit.
+pub(crate) struct ClaimsTables {
+    /// True when the plan of the prompt has a table among them.
+    pub(crate) own: bool,
+    /// None of the rows when no plan has a table.
+    pub(crate) scan: ClaimScan,
+}
+
+/// Reads every `.dev/plans/*.claims.md` of the commit `head`, because a branch that integrates
+/// several plans registers each changed document line in the table of its plan. An error of another
+/// table names that table, and an ID that two tables use is an error.
+pub(crate) fn selection_claims_tables(
+    root: &Path,
+    head: &str,
+    prompt: &Path,
+) -> Result<ClaimsTables, String> {
+    let own_path = selection_claims_path(prompt);
+    let revision = revision_arg(head)?;
+    let listed = git_bytes(
+        root,
+        &[
+            "ls-tree",
+            "--full-tree",
+            "--name-only",
+            "-z",
+            revision,
+            "--",
+            ":(top,literal).dev/plans/",
+        ],
+    )?;
+    let mut tables = ClaimsTables {
+        own: false,
+        scan: ClaimScan::default(),
+    };
+    let mut owners: BTreeMap<String, String> = BTreeMap::new();
+    for path in String::from_utf8_lossy(&listed)
+        .split('\0')
+        .filter(|path| path.ends_with(".claims.md"))
+    {
+        let Some(text) = selection_claims_file(root, head, path)? else {
+            continue;
+        };
+        let own = path == own_path;
+        tables.own |= own;
+        let scan = scan_claims(&text);
+        tables
+            .scan
+            .errors
+            .extend(scan.errors.into_iter().map(|error| {
+                if own {
+                    error
+                } else {
+                    format!("{path}: {error}")
+                }
+            }));
+        for row in &scan.rows {
+            // A repeat inside one table is already an error of that table.
+            if let Some(first) = owners.get(&row.id).filter(|first| *first != path) {
+                tables
+                    .scan
+                    .errors
+                    .push(format!("duplicate ID `{}` in {first} and {path}", row.id));
+            }
+            owners
+                .entry(row.id.clone())
+                .or_insert_with(|| path.to_owned());
+        }
+        tables.scan.rows.extend(scan.rows);
+    }
+    Ok(tables)
+}
+
+/// True for a document whose changed lines the claims table has to register.
+fn selection_claims_covers(path: &str) -> bool {
+    path == "README.md"
+        || (path.starts_with("docs/") && !path.starts_with("docs/i18n/") && path.ends_with(".md"))
+}
+
+/// The new or changed line numbers of each covered document between `base` and `head`.
+pub(crate) fn selection_claims_changed_lines(
+    root: &Path,
+    base: &str,
+    head: &str,
+) -> Result<BTreeMap<String, BTreeSet<usize>>, String> {
+    let mut changed = BTreeMap::new();
+    for change in selection_changed_paths(root, base, head)? {
+        if !selection_claims_covers(&change.path) || change.new_mode.trim_matches('0').is_empty() {
+            continue;
+        }
+        let spec = format!(":(top,literal){}", change.path);
+        let mut args = vec!["diff", "-U0", "--text", "--inter-hunk-context=0"];
+        args.extend(SELECTION_DIFF_FLAGS);
+        args.extend([base, head, "--", spec.as_str()]);
+        let patch = git_bytes(root, &args)?;
+        let mut lines = BTreeSet::new();
+        for header in String::from_utf8_lossy(&patch)
+            .lines()
+            .filter(|line| line.starts_with("@@ "))
+        {
+            let added = header
+                .split(' ')
+                .nth(2)
+                .and_then(|range| range.strip_prefix('+'))
+                .and_then(|range| {
+                    let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+                    Some((start.parse::<usize>().ok()?, count.parse::<usize>().ok()?))
+                });
+            let Some((start, count)) = added else {
+                return Err(format!(
+                    "git diff gave an unknown hunk header for {}: {header}",
+                    change.path
+                ));
+            };
+            lines.extend(start..start + count);
+        }
+        changed.insert(change.path, lines);
+    }
+    Ok(changed)
+}
+
+/// True when `unit` already runs the exact case `case` of the target that `selector` names.
+fn selection_claims_runs(unit: &SelectionUnit, package: &str, selector: &str, case: &str) -> bool {
+    unit.kind == UnitKind::Test
+        && unit.package.as_deref() == Some(package)
+        && unit.selector == selector
+        && !unit
+            .harness
+            .iter()
+            .any(|flag| flag == "--skip" || flag == "--ignored")
+        && unit
+            .filter
+            .as_deref()
+            .is_none_or(|filter| filter == case || (!unit.exact() && case.contains(filter)))
+}
+
+/// Adds one unit for each test that a claims table of `head` cites and that has no valid
+/// reuse on `head`. This is the only widening of a selection for the claims check. A case that no
+/// target of its package holds adds nothing, and the check reports it as nonexistent.
+pub(crate) fn selection_claims_extend(
+    root: &Path,
+    prompt: Option<&Path>,
+    head: &str,
+    selection: &mut Selection,
+) {
+    let Some(prompt) = prompt else {
+        return;
+    };
+    // The check itself reports a table that cannot be read.
+    let Ok(tables) = selection_claims_tables(root, head, prompt) else {
+        return;
+    };
+    let cited: BTreeSet<(String, String)> = tables
+        .scan
+        .rows
+        .into_iter()
+        .filter_map(|row| match row.proof {
+            ClaimProof::Test { package, case } if !case.starts_with('-') => Some((package, case)),
+            _ => None,
+        })
+        .collect();
+    let cited: Vec<(String, String)> = cited.into_iter().collect();
+    let reuse = super::test_evidence_query::query_case_reuse(root, Some(prompt), head, &cited);
+    let missed: Vec<(String, String)> = cited
+        .into_iter()
+        .zip(reuse)
+        .filter(|(_, reuse)| matches!(reuse, super::test_evidence_query::CaseReuse::Miss(_)))
+        .map(|(cited, _)| cited)
+        .collect();
+    if missed.is_empty() {
+        return;
+    }
+    let graph = match head_graph(root) {
+        Ok(graph) => graph,
+        Err(error) => {
+            selection.issues.push(gap(format!("claims table: {error}")));
+            return;
+        }
+    };
+    let harness = ["--exact".to_owned()];
+    let before = selection.units.len();
+    for (package, case) in missed {
+        for target in graph.targets.iter().filter(|t| t.package == package) {
+            let selector = cargo_tests::target_selector(target);
+            if !filter_exists(root, &graph, target, &case, true)
+                || selection
+                    .units
+                    .iter()
+                    .any(|unit| selection_claims_runs(unit, &package, &selector, &case))
+            {
+                continue;
+            }
+            selection.units.push(SelectionUnit::test(
+                &package,
+                &selector,
+                Some(&case),
+                &harness,
+                &[],
+                &format!("claims-added case without valid reuse: {case}"),
+            ));
+        }
+    }
+    if selection.units.len() > before {
+        cargo_tests::number_units(&mut selection.units);
+    }
+}
+
 fn looks_like_document(path: &str) -> bool {
-    (!path.contains('/') && path.ends_with(".md"))
-        || path.starts_with("docs/")
-        || (path.ends_with(".md") && path.starts_with(".dev/"))
+    cargo_tests::is_document_path(path)
 }
 
 const SELECTION_DOC_UNITS_UNMATCHED: &str =
@@ -4535,8 +4768,9 @@ pub(crate) fn doc_units<'a>(
 /// changed inputs select by Cargo target, and documentation paths add trusted commands.
 /// `selected_earlier` says that the caller already selected a unit, such as a declared or a
 /// baseline one. `candidates` goes to `select_from_changes`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn select_code_changes(
+fn select_code_changes(
     root: &Path,
     graph: &CargoImpactGraph,
     base: &str,
@@ -4545,15 +4779,47 @@ pub(crate) fn select_code_changes(
     declared: &[CargoTestCommand],
     selected_earlier: bool,
     candidates: bool,
+    narrow: bool,
 ) -> Selection {
+    selection_code_beside_claims(
+        root,
+        graph,
+        (base, head),
+        body,
+        declared,
+        selected_earlier,
+        candidates,
+        narrow,
+        None,
+    )
+}
+
+/// `select_code_changes` for the diff `range`, leaving out the claims table path `claims`. The
+/// claims check reads that file, so its change selects nothing and leaves no gap.
+#[allow(clippy::too_many_arguments)]
+fn selection_code_beside_claims(
+    root: &Path,
+    graph: &CargoImpactGraph,
+    range: (&str, &str),
+    body: &str,
+    declared: &[CargoTestCommand],
+    selected_earlier: bool,
+    candidates: bool,
+    narrow: bool,
+    claims: Option<&str>,
+) -> Selection {
+    // `narrow` keeps a path that no Rust file reads out of the package widening. Only the task
+    // mode and the fix loop of a task set it.
+    let (base, head) = range;
     let mut selection = Selection::default();
-    let changed = match selection_changed_paths(root, base, head) {
+    let mut changed = match selection_changed_paths(root, base, head) {
         Ok(changed) => changed,
         Err(error) => {
             selection.issues.push(gap(error));
             return selection;
         }
     };
+    changed.retain(|change| Some(change.path.as_str()) != claims);
     let changes: Vec<String> = changed.iter().map(|change| change.path.clone()).collect();
     let mut parsed = Vec::new();
     let mut read_base_graph = None;
@@ -4606,23 +4872,18 @@ pub(crate) fn select_code_changes(
             selection_base_graph(root, base)
         };
         match base_graph {
-            Ok(base_graph) => {
-                // Only the task and failures modes come here, so no binary brings test targets.
-                let impact =
-                    cargo_tests::select_cargo_impact_reaching(&base_graph, graph, &others, false);
-                selection
-                    .issues
-                    .extend(impact.issues.iter().map(|text| issue_from_text(text)));
-                let units = cargo_tests::target_units(&impact, declared);
-                selection_ledger_impact(
-                    &mut selection.ledger,
-                    &base_graph,
-                    graph,
+            Ok(base_graph) if narrow => {
+                selection_narrow_others(
+                    &mut selection,
+                    (root, graph, &base_graph),
                     &others,
-                    &units,
-                    false,
+                    declared,
+                    candidates,
                 );
-                selection.units.extend(units);
+                read_base_graph = (!documents_only).then_some(base_graph);
+            }
+            Ok(base_graph) => {
+                selection_impact_others(&mut selection, (graph, &base_graph), &others, declared);
                 read_base_graph = (!documents_only).then_some(base_graph);
             }
             Err(error) => selection.issues.push(gap(error)),
@@ -4646,6 +4907,421 @@ pub(crate) fn select_code_changes(
         hunk_checks: true,
     });
     selection
+}
+
+/// A path that Cargo or the toolchain reads, which no Rust file reads by a literal path.
+fn selection_toolchain_path(path: &str) -> bool {
+    matches!(
+        path,
+        "Cargo.toml" | "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml"
+    ) || path.starts_with(".cargo/")
+}
+
+/// Every literal `include_str!`, `include_bytes!` and `include!` of a Rust input of `graph`, by
+/// the included path. A site is the reading file, its 1-based line and the text of that line. A
+/// macro that a comment hides counts for nothing. One inside a string counts, as it does in the
+/// impact graph, so a test fixture only over-selects.
+fn selection_read_sites(
+    root: &Path,
+    graph: &CargoImpactGraph,
+) -> BTreeMap<String, Vec<(String, usize, String)>> {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    let include = regex_once(
+        &CELL,
+        r#"\b(?:include_str|include_bytes|include)!\s*[(\[{]\s*"([^"]+)""#,
+    );
+    let mut sites: BTreeMap<String, Vec<(String, usize, String)>> = BTreeMap::new();
+    for file in graph.inputs.keys().filter(|path| path.ends_with(".rs")) {
+        let Ok(text) = std::fs::read_to_string(root.join(file)) else {
+            continue;
+        };
+        let masked = selection_mask(&text, true);
+        let directory = Path::new(file).parent().unwrap_or_else(|| Path::new(""));
+        let lines: Vec<&str> = text.lines().collect();
+        for capture in include.captures_iter(&masked) {
+            let (Some(whole), Some(path)) = (capture.get(0), capture.get(1)) else {
+                continue;
+            };
+            let line = masked[..whole.start()].matches('\n').count() + 1;
+            sites
+                .entry(normalize_relative(&directory.join(path.as_str())))
+                .or_default()
+                .push((
+                    file.clone(),
+                    line,
+                    lines.get(line - 1).copied().unwrap_or("").to_owned(),
+                ));
+        }
+    }
+    sites
+}
+
+/// A module-level `const` or `static` item that holds an include macro.
+struct SelectionConstItem {
+    name: String,
+    /// True for any `pub` form, so a user can sit outside the file.
+    public: bool,
+    /// The 1-based first and last line of the item.
+    first: usize,
+    last: usize,
+}
+
+/// The module-level `const` or `static` item that the include macro on `line` of `file` sits in.
+/// `None` when the macro is in a function, an `impl`, an attribute or another kind of item.
+fn selection_const_reader(root: &Path, file: &str, line: usize) -> Option<SelectionConstItem> {
+    static INCLUDE: OnceLock<Regex> = OnceLock::new();
+    static HEAD: OnceLock<Regex> = OnceLock::new();
+    static MODULE: OnceLock<Regex> = OnceLock::new();
+    let include = regex_once(&INCLUDE, r"\b(?:include_str|include_bytes|include)\s*!");
+    let head = regex_once(
+        &HEAD,
+        r"^(pub(?:\s*\([^()]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?((?:r#)?\w+)",
+    );
+    let module = regex_once(&MODULE, r"\bmod\s+(?:r#)?\w+$");
+    let masked = mask_source(&std::fs::read_to_string(root.join(file)).ok()?);
+    let line_start: usize = masked
+        .split_inclusive('\n')
+        .take(line.checked_sub(1)?)
+        .map(str::len)
+        .sum();
+    let at = line_start + include.find(masked[line_start..].lines().next()?)?.start();
+    // The item starts after the last `;` or `}` at the brace level of the macro, or after the `{`
+    // that opens the level. Only `mod` blocks may surround a module-level item.
+    let bytes = masked.as_bytes();
+    let mut stack: Vec<(u8, bool)> = Vec::new();
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate().take(at) {
+        match byte {
+            b'{' => {
+                stack.push((b'{', module.is_match(masked[..index].trim_end())));
+                start = index + 1;
+            }
+            b'(' | b'[' => stack.push((*byte, false)),
+            b')' | b']' => {
+                stack.pop();
+            }
+            b'}' => {
+                stack.pop();
+                start = index + 1;
+            }
+            b';' if stack.last().is_none_or(|(open, _)| *open == b'{') => start = index + 1,
+            _ => {}
+        }
+    }
+    if stack.iter().any(|(open, module)| *open == b'{' && !module) {
+        return None;
+    }
+    // The item ends at the next `;` outside brackets, or where the level closes.
+    let mut depth = 0_i32;
+    let mut end = masked.len();
+    for (index, byte) in bytes.iter().enumerate().skip(at) {
+        match byte {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    end = index;
+                    break;
+                }
+            }
+            b';' if depth == 0 => {
+                end = index + 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+    // Outer attributes come off the front. A macro inside one of them reads for the item, not
+    // for a value.
+    let mut body = start;
+    loop {
+        let rest = masked[body..].trim_start();
+        body = masked.len() - rest.len();
+        if !rest.starts_with("#[") {
+            break;
+        }
+        let mut depth = 0_i32;
+        let close = rest.bytes().enumerate().find_map(|(index, byte)| {
+            match byte {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            (byte == b']' && depth == 0).then_some(index)
+        })?;
+        body += close + 1;
+    }
+    if at < body || end < body {
+        return None;
+    }
+    let capture = head.captures(&masked[body..end])?;
+    let lines_before = |offset: usize| masked[..offset].matches('\n').count() + 1;
+    Some(SelectionConstItem {
+        name: capture[2].to_owned(),
+        public: capture.get(1).is_some(),
+        first: lines_before(body),
+        last: lines_before(end.saturating_sub(1).max(body)),
+    })
+}
+
+/// The users of a const as `(file, line, text)` and whether that list is complete.
+type SelectionConstUsers = (Vec<(String, usize, String)>, bool);
+
+/// The 1-based lines of the functions, and of the module-level code, that use the name of `item`,
+/// with the text of each line, and whether that list is complete. A use outside every function is
+/// no user that a test can follow, so it makes the list incomplete. `None` when the source scan
+/// cannot list the users at all: a file outside the module map, a file that another file includes
+/// as text, or an include with no literal path.
+fn selection_const_users(
+    root: &Path,
+    graph: &CargoImpactGraph,
+    file: &str,
+    item: &SelectionConstItem,
+) -> Option<SelectionConstUsers> {
+    let owners: Vec<&CargoTestTarget> = graph
+        .inputs
+        .get(file)?
+        .iter()
+        .filter(|target| graph.targets.contains(*target))
+        .collect();
+    if owners.is_empty() {
+        return None;
+    }
+    let mut packages = BTreeSet::new();
+    for owner in owners {
+        packages.insert(owner.package.clone());
+        if item.public {
+            if let Some(dependents) = graph.reverse.get(&owner.package) {
+                packages.extend(dependents.iter().cloned());
+            }
+        }
+    }
+    let (sources, source_targets) = load_sources(root, graph, &packages);
+    if selection_dynamic_include(&sources).is_some() {
+        return None;
+    }
+    let mut maps: BTreeMap<CargoTestTarget, BTreeMap<String, String>> = BTreeMap::new();
+    for target in source_targets.values().flatten() {
+        maps.entry(target.clone()).or_insert_with(|| {
+            graph
+                .target_roots
+                .get(target)
+                .map(|target_root| module_map(root, target_root, true))
+                .unwrap_or_default()
+        });
+    }
+    let family = if item.public {
+        None
+    } else {
+        Some(selection_private_family(
+            root,
+            graph,
+            file,
+            &sources,
+            &source_targets,
+            &maps,
+        )?)
+    };
+    let word = Regex::new(&format!(r"\b{}\b", regex::escape(&item.name))).ok()?;
+    let mut users = Vec::new();
+    let mut complete = true;
+    for (path, source) in &sources {
+        if family.as_ref().is_some_and(|family| !family.contains(path)) {
+            continue;
+        }
+        let lines: Vec<String> = std::fs::read_to_string(root.join(path))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        for line in selection_name_uses(source, &word, |_| false, |_, _| false) {
+            if path == file && (item.first..=item.last).contains(&line) {
+                continue;
+            }
+            if selection_enclosing(&source.parsed.defs, line).is_empty() {
+                // A static that a closure fills, an alias, a re-export or a macro body.
+                complete = false;
+                continue;
+            }
+            let text = lines.get(line - 1).cloned().unwrap_or_default();
+            users.push((path.clone(), line, text));
+        }
+    }
+    Some((users, complete))
+}
+
+/// True when `line` of `file` is inside a function body.
+fn selection_in_function(root: &Path, file: &str, line: usize) -> bool {
+    std::fs::read_to_string(root.join(file))
+        .is_ok_and(|text| !selection_enclosing(&parse_source(&text).defs, line).is_empty())
+}
+
+/// The units, issues and ledger entries that the impact selection of `paths` gives, which widens
+/// to the owner targets of each path. Only the task and failures modes come here, so no binary
+/// brings test targets.
+fn selection_impact_others(
+    selection: &mut Selection,
+    graphs: (&CargoImpactGraph, &CargoImpactGraph),
+    paths: &[String],
+    declared: &[CargoTestCommand],
+) {
+    let (graph, base_graph) = graphs;
+    let impact = cargo_tests::select_cargo_impact_reaching(base_graph, graph, paths, false);
+    selection
+        .issues
+        .extend(impact.issues.iter().map(|text| issue_from_text(text)));
+    let units = cargo_tests::target_units(&impact, declared);
+    selection_ledger_impact(
+        &mut selection.ledger,
+        base_graph,
+        graph,
+        paths,
+        &units,
+        false,
+    );
+    selection.units.extend(units);
+}
+
+/// The task mode and fix loop selection for the changed paths that no Rust source change
+/// explains. A Rust path keeps the impact selection, such as a deleted module that selects its
+/// owner target. Any other path that a Rust file includes selects the tests of the functions
+/// that read it. A path that no test can be named for waits for the first finalize round.
+fn selection_narrow_others(
+    selection: &mut Selection,
+    graphs: (&Path, &CargoImpactGraph, &CargoImpactGraph),
+    others: &[String],
+    declared: &[CargoTestCommand],
+    candidates: bool,
+) {
+    let (root, graph, base_graph) = graphs;
+    let (rust, others): (Vec<String>, Vec<String>) = others
+        .iter()
+        .cloned()
+        .partition(|path| path.ends_with(".rs"));
+    if !rust.is_empty() {
+        selection_impact_others(selection, (graph, base_graph), &rust, declared);
+    }
+    let sites = if others.is_empty() {
+        BTreeMap::new()
+    } else {
+        selection_read_sites(root, graph)
+    };
+    let mut unowned = Vec::new();
+    for path in &others {
+        let key = selection_path_key(path);
+        let owned = graph.inputs.contains_key(path) || base_graph.inputs.contains_key(path);
+        let deferred = if selection_toolchain_path(path) {
+            true
+        } else if let Some(readers) = sites.get(path) {
+            // One line added at each read site makes the reading function the changed one. A const
+            // or static that reads the path hands over to the functions that use its name.
+            let mut reads: Vec<(String, usize, String)> = Vec::new();
+            let mut unlisted = false;
+            let mut const_files: BTreeSet<&str> = BTreeSet::new();
+            for (file, line, text) in readers {
+                let item = selection_const_reader(root, file, *line);
+                let Some(item) = item else {
+                    // A site outside every function that is no plain const or static, such as
+                    // a `#![doc]` attribute or a const with a brace in its value, waits for the
+                    // first finalize round, beside the units that the module-level rule gets.
+                    unlisted |= !selection_in_function(root, file, *line);
+                    reads.push((file.clone(), *line, text.clone()));
+                    continue;
+                };
+                const_files.insert(file.as_str());
+                match selection_const_users(root, graph, file, &item) {
+                    Some((users, complete)) => {
+                        reads.extend(users);
+                        unlisted |= !complete;
+                    }
+                    None => unlisted = true,
+                }
+            }
+            let changes: Vec<FileChange> = reads
+                .iter()
+                .flat_map(|(file, line, text)| {
+                    parse_diff(&format!(
+                        "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -{line},0 +{line} @@\n+{text}\n"
+                    ))
+                })
+                .collect();
+            let (mut units, issues, ledger, notes) =
+                select_from_changes(root, graph, &changes, declared, candidates);
+            // A reader that no selected test covers is open in the ledger of these changes. The
+            // path then waits for the first finalize round, beside the units that it did get.
+            let mut partial =
+                units.is_empty() || unlisted || !ledger.selection_ledger_open().is_empty();
+            if units.is_empty() {
+                // A const of an integration test target that no function uses is read by that
+                // whole target, so the target runs.
+                for (target, target_root) in &graph.target_roots {
+                    if target.kind == "test" && const_files.contains(target_root.as_str()) {
+                        units.push(SelectionUnit::test(
+                            &target.package,
+                            &cargo_tests::target_selector(target),
+                            None,
+                            &[],
+                            &[],
+                            &format!("{path} is read by a const of this test target"),
+                        ));
+                    }
+                }
+                partial =
+                    units.is_empty() || unlisted || !ledger.selection_ledger_open().is_empty();
+            }
+            for unit in &units {
+                selection.ledger.selection_ledger_unit(&key, &unit.command);
+            }
+            selection.units.extend(units);
+            selection.issues.extend(issues);
+            selection.notes.extend(notes);
+            partial
+        } else if looks_like_document(path) {
+            // A document without a reader gets only its documentation units.
+            if !owned {
+                unowned.push(path.clone());
+            }
+            false
+        } else if owned {
+            true
+        } else {
+            unowned.push(path.clone());
+            false
+        };
+        if deferred {
+            selection.ledger.selection_ledger_noted(&key);
+            selection_note_no_tests(
+                &mut selection.notes,
+                path,
+                &format!(
+                    "finalize: {path} has no test to run in the task mode, the first finalize round selects it"
+                ),
+            );
+        }
+    }
+    if !unowned.is_empty() {
+        let impact = cargo_tests::select_cargo_impact_reaching(base_graph, graph, &unowned, false);
+        // The ledger records each of their issues, so that it gives such a path no note of its
+        // own and the build script pass can take the issue back.
+        selection_ledger_impact(
+            &mut selection.ledger,
+            base_graph,
+            graph,
+            &unowned,
+            &[],
+            false,
+        );
+        // The unowned paths alone select no target. The gap that says so only helps when no
+        // other path outside the Rust source changes was handled.
+        let others_handled = others.len() > unowned.len() || !rust.is_empty();
+        selection.issues.extend(
+            impact
+                .issues
+                .iter()
+                .filter(|text| !(others_handled && text.ends_with(SELECTION_EMPTY_AFTER_REMOVALS)))
+                .map(|text| issue_from_text(text)),
+        );
+    }
 }
 
 /// Every target of the head graph when `trigger` fired, else the required targets.
@@ -4685,8 +5361,6 @@ pub(crate) struct SelectionPrevious {
     pub(crate) issues: Vec<Issue>,
     /// Paths of earlier issues, which the ledger of this run decides again.
     carried: BTreeSet<String>,
-    /// Where the diff of this run starts, when the earlier selection may be incomplete.
-    selection_base: Option<String>,
     /// True when an earlier issue names no unit, so only a head build can decide it again.
     build_head: bool,
 }
@@ -4765,24 +5439,20 @@ fn selection_previous_decide(
         }
     }
     let mut reported: BTreeMap<&str, Vec<SelectionPreviousIssue>> = BTreeMap::new();
-    // A run that stopped before its selection decided no change of its diff.
-    let mut incomplete = record["stages"]
-        .as_array()
-        .is_some_and(|stages| stages.iter().all(|stage| stage["name"] != "selection"));
     for issue in list("issues") {
         let kind = issue["kind"].as_str().unwrap_or_default();
         let id = issue["unit_id"].as_str().filter(|id| !id.is_empty());
         let path = issue["path"]
             .as_str()
             .and_then(|path| selection_previous_path(root, path));
+        // Every run checks the claims table again, so the earlier failure selects nothing and
+        // asks for no build.
+        if kind == "claims-table" {
+            continue;
+        }
         // A gap can carry the id of a unit of a still earlier record, so its id maps to nothing.
         if matches!(kind, "scope-gap" | "unclassified-path") {
-            match path {
-                Some(path) => {
-                    found.carried.insert(path);
-                }
-                None => incomplete |= id.is_none(),
-            }
+            found.carried.extend(path);
             continue;
         }
         if issue["unit_id"].is_null() {
@@ -4837,10 +5507,69 @@ fn selection_previous_decide(
             shared || ran.is_empty(),
         ));
     }
-    if incomplete {
-        selection_previous_base(root, &record, base, &mut found);
-    }
     found
+}
+
+/// True when the run of `record` stopped before its selection decided the change of its diff: it
+/// has stages and none is the selection, or a scope gap or an unclassified path names no unit and no
+/// file of the repository. A record without a stages field counts as complete.
+pub(crate) fn previous_record_incomplete(root: &Path, record: &serde_json::Value) -> bool {
+    let no_selection_stage = record["stages"]
+        .as_array()
+        .is_some_and(|stages| stages.iter().all(|stage| stage["name"] != "selection"));
+    no_selection_stage
+        || record["issues"].as_array().is_some_and(|issues| {
+            issues.iter().any(|issue| {
+                matches!(
+                    issue["kind"].as_str(),
+                    Some("scope-gap" | "unclassified-path")
+                ) && issue["unit_id"].as_str().is_none_or(str::is_empty)
+                    && issue["path"]
+                        .as_str()
+                        .and_then(|path| selection_previous_path(root, path))
+                        .is_none()
+            })
+        })
+}
+
+/// Why the head of a previous record cannot start a failures run.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PreviousHeadError {
+    /// The record cannot be read, or it is no JSON object. Holds the reason.
+    Unreadable(String),
+    /// The record has no head.
+    NoHead,
+    /// The earlier run stopped before its selection, so its failures are not all known.
+    Incomplete,
+}
+
+/// The head that the record `previous` ended at, the only start that a failures run can have.
+/// The path rule is that of `previous_failures`.
+pub(crate) fn previous_record_head(
+    root: &Path,
+    previous: &Path,
+    prompt: Option<&Path>,
+) -> Result<String, PreviousHeadError> {
+    let mut issues = Vec::new();
+    let Some(record) = selection_previous_record(root, previous, prompt, &mut issues) else {
+        let reason = issues
+            .first()
+            .and_then(|issue| issue.detail.clone())
+            .unwrap_or_else(|| "the record cannot be read".to_owned());
+        return Err(PreviousHeadError::Unreadable(reason));
+    };
+    if !record.is_object() {
+        return Err(PreviousHeadError::Unreadable(
+            "the record is not a JSON object".to_owned(),
+        ));
+    }
+    let Some(head) = record["head"].as_str().filter(|head| !head.is_empty()) else {
+        return Err(PreviousHeadError::NoHead);
+    };
+    if previous_record_incomplete(root, &record) {
+        return Err(PreviousHeadError::Incomplete);
+    }
+    Ok(head.to_owned())
 }
 
 /// The record file that `previous` names, when it is one that a run can have written. A record of
@@ -4942,7 +5671,10 @@ fn selection_listing_id(id: &str) -> bool {
 
 /// The id of the entry that `id` names. A split case unit or an expanded baseline part carries
 /// one or more trailing `-<digits>` suffixes on the id of the original selection unit.
-fn selection_previous_owner<'a>(entries: &'a [SelectionUnit], id: &str) -> Option<&'a str> {
+pub(crate) fn selection_previous_owner<'a>(
+    entries: &'a [SelectionUnit],
+    id: &str,
+) -> Option<&'a str> {
     let mut stem = id;
     loop {
         if let Some(entry) = entries.iter().find(|entry| entry.id == stem) {
@@ -5067,49 +5799,6 @@ fn selection_previous_path(root: &Path, path: &str) -> Option<String> {
         })
         .collect::<Option<Vec<_>>>()?;
     (!parts.is_empty() && !root.join(relative).is_dir()).then(|| parts.join("/"))
-}
-
-/// Sets where the diff starts when the earlier selection may be incomplete: at the selection
-/// base of `record`, or at its base when it has none. A `base` that already reaches further back
-/// stays.
-fn selection_previous_base(
-    root: &Path,
-    record: &serde_json::Value,
-    base: Option<&str>,
-    found: &mut SelectionPrevious,
-) {
-    let field = if record["selection_base"].is_null() {
-        "base"
-    } else {
-        "selection_base"
-    };
-    let recorded = &record[field];
-    if recorded.is_null() {
-        found.issues.push(gap(
-            "ledger: the previous record may have an incomplete selection and has neither \
-             selection_base nor base, so the diff starts at --base",
-        ));
-        return;
-    }
-    // Only a full id names the same commit in a later run.
-    let commit = recorded
-        .as_str()
-        .filter(|text| text.len() >= 40 && text.bytes().all(|b| b.is_ascii_hexdigit()))
-        .and_then(|text| selection_commit(root, text));
-    let Some(commit) = commit else {
-        found.issues.push(gap(format!(
-            "ledger: the {field} {recorded} of the previous record is no commit of this \
-             repository, so the diff starts at --base"
-        )));
-        return;
-    };
-    let newer = base.is_some_and(|base| {
-        base != commit
-            && selection_git_text(root, &["merge-base", "--is-ancestor", base, &commit]).is_ok()
-    });
-    if !newer {
-        found.selection_base = Some(commit);
-    }
 }
 
 /// The full id of the commit that `revision` names.
@@ -5311,35 +6000,37 @@ fn filter_exists(
             name.contains(filter)
         }
     };
-    module_map(root, target_root).iter().any(|(file, module)| {
-        let Ok(text) = std::fs::read_to_string(root.join(file)) else {
-            return false;
-        };
-        let parsed = parse_source(&text);
-        let defined = parsed.defs.iter().any(|def| {
-            let name = full_test_name(module, def);
-            // An attribute such as `rstest` generates cases below the function name.
-            let generated = def.marks.other && !def.is_test;
-            ((def.is_test || generated) && matches(&name))
-                || (generated && filter.starts_with(&format!("{name}::")))
-        });
-        defined
-            || parsed
-                .macros
-                .iter()
-                .filter(|range| range.invocation)
-                .flat_map(|range| &parsed.masked[range.start - 1..range.end])
-                .flat_map(|line| line.split(|ch: char| !is_identifier_char(ch)))
-                .filter(|word| !word.is_empty())
-                .any(|word| {
-                    let name = if module.is_empty() {
-                        word.to_owned()
-                    } else {
-                        format!("{module}::{word}")
-                    };
-                    matches(&name)
-                })
-    })
+    module_map(root, target_root, true)
+        .iter()
+        .any(|(file, module)| {
+            let Ok(text) = std::fs::read_to_string(root.join(file)) else {
+                return false;
+            };
+            let parsed = parse_source(&text);
+            let defined = parsed.defs.iter().any(|def| {
+                let name = full_test_name(module, def);
+                // An attribute such as `rstest` generates cases below the function name.
+                let generated = def.marks.other && !def.is_test;
+                ((def.is_test || generated) && matches(&name))
+                    || (generated && filter.starts_with(&format!("{name}::")))
+            });
+            defined
+                || parsed
+                    .macros
+                    .iter()
+                    .filter(|range| range.invocation)
+                    .flat_map(|range| &parsed.masked[range.start - 1..range.end])
+                    .flat_map(|line| line.split(|ch: char| !is_identifier_char(ch)))
+                    .filter(|word| !word.is_empty())
+                    .any(|word| {
+                        let name = if module.is_empty() {
+                            word.to_owned()
+                        } else {
+                            format!("{module}::{word}")
+                        };
+                        matches(&name)
+                    })
+        })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5528,20 +6219,8 @@ fn selection_certain_test(root: &Path, head: &str, target_root: &str, filter: &s
                 ';' => {
                     // A declaration inside another block resolves to another directory.
                     if let Some(name) = declared.filter(|_| open.is_empty()) {
-                        let source = Path::new(&file);
-                        let directory = if is_root || source.ends_with("mod.rs") {
-                            source.parent().map(Path::to_path_buf).unwrap_or_default()
-                        } else {
-                            source.with_extension("")
-                        };
-                        let children: Vec<String> = [
-                            directory.join(format!("{name}.rs")),
-                            directory.join(name).join("mod.rs"),
-                        ]
-                        .iter()
-                        .map(|child| normalize_relative(child))
-                        .filter(|child| root.join(child).is_file())
-                        .collect();
+                        let children =
+                            cargo_tests::submodule_candidates(root, &file, is_root, name, None);
                         if let [child] = children.as_slice() {
                             let mut inner = path.clone();
                             inner.push(name.to_owned());
@@ -5593,14 +6272,73 @@ fn selection_merge_declared(
             None => index += 1,
         }
     }
+    // The reverse case: a declared filter that already runs an exact unit of the diff selection.
+    let mut index = 0;
+    while index < units.len() {
+        let joined = units
+            .iter()
+            .position(|declared| selection_declared_runs_exact(declared, &units[index]));
+        match joined {
+            Some(declared) => {
+                let exact = units.remove(index);
+                let declared = if declared > index {
+                    declared - 1
+                } else {
+                    declared
+                };
+                units[declared].reason = format!("{}; {}", units[declared].reason, exact.reason);
+            }
+            None => index += 1,
+        }
+    }
     units
+}
+
+/// True when the declared Acceptance filter unit `declared` runs the case of the exact unit
+/// `exact`, built the same way, so that `exact` would run that case a second time.
+fn selection_declared_runs_exact(declared: &SelectionUnit, exact: &SelectionUnit) -> bool {
+    let without_exact = |unit: &SelectionUnit| -> Vec<String> {
+        unit.harness
+            .iter()
+            .filter(|arg| arg.as_str() != "--exact")
+            .cloned()
+            .collect()
+    };
+    declared.reason.starts_with(cargo_tests::DECLARED_ACCEPTANCE_REASON)
+        && declared.kind == UnitKind::Test
+        && !declared.exact()
+        && !declared.ignored()
+        && exact.kind == UnitKind::Test
+        && !exact.reason.starts_with(cargo_tests::DECLARED_ACCEPTANCE_REASON)
+        // A previous failure unit keeps its link to the evidence of its failure.
+        && !exact.reason.starts_with(SELECTION_PREVIOUS_REASON)
+        && exact.exact()
+        && !exact.ignored()
+        && exact.package == declared.package
+        && exact.selector == declared.selector
+        && without_exact(exact) == without_exact(declared)
+        && selection_build_part(exact) == selection_build_part(declared)
+        && declared
+            .filter
+            .as_deref()
+            .zip(exact.filter.as_deref())
+            .is_some_and(|(filter, case)| case.contains(filter))
 }
 
 /// Builds the selection set for one request. Every problem is returned, not only the first.
 pub(crate) fn run_selection(request: &SelectionRequest) -> Selection {
+    run_selection_with_claims(request, &[])
+}
+
+/// `run_selection` for a branch with several plans. The affected route also leaves out the claims
+/// tables in `extra_claims`, which are repository paths, like the one of the request prompt.
+pub(crate) fn run_selection_with_claims(
+    request: &SelectionRequest,
+    extra_claims: &[PathBuf],
+) -> Selection {
     let selection = match request.mode {
         RunMode::Task => select_task_mode(request),
-        RunMode::Affected => select_affected(request),
+        RunMode::Affected => select_affected(request, extra_claims),
         RunMode::Failures => select_failures(request),
     };
     let mut selection = selection_finish(request, selection);
@@ -5713,15 +6451,16 @@ fn select_task_mode(request: &SelectionRequest) -> Selection {
     match head_graph(request.root) {
         Ok(graph) => {
             let selected_earlier = !selection.units.is_empty();
-            let code = select_code_changes(
+            let code = selection_code_beside_claims(
                 request.root,
                 &graph,
-                &base,
-                head,
+                (&base, head),
                 &body,
                 &declared,
                 selected_earlier,
                 false,
+                true,
+                request.prompt.map(selection_claims_path).as_deref(),
             );
             selection.selection_absorb(code);
         }
@@ -5730,7 +6469,7 @@ fn select_task_mode(request: &SelectionRequest) -> Selection {
     selection
 }
 
-fn select_affected(request: &SelectionRequest) -> Selection {
+fn select_affected(request: &SelectionRequest, extra_claims: &[PathBuf]) -> Selection {
     let mut selection = Selection::default();
     let (Some(base), Some(head)) = (request.base, request.head) else {
         selection
@@ -5738,15 +6477,23 @@ fn select_affected(request: &SelectionRequest) -> Selection {
             .push(gap("affected mode requires base and head"));
         return selection;
     };
-    let changed = match selection_changed_paths(request.root, base, head) {
+    let mut changed = match selection_changed_paths(request.root, base, head) {
         Ok(changed) => changed,
         Err(error) => {
             selection.issues.push(gap(error));
             return selection;
         }
     };
+    selection.changed = changed.iter().map(|change| change.path.clone()).collect();
+    // The claims check reads the claims table of the plan, so its change selects nothing.
+    let claims = request.prompt.map(selection_claims_path);
+    changed.retain(|change| {
+        Some(&change.path) != claims.as_ref()
+            && !extra_claims
+                .iter()
+                .any(|claims| claims.as_path() == Path::new(&change.path))
+    });
     let changes: Vec<String> = changed.iter().map(|change| change.path.clone()).collect();
-    selection.changed.clone_from(&changes);
     selection_unreadable_extend(&mut selection, request.root, base, head);
     let graph = match head_graph(request.root) {
         Ok(graph) => graph,
@@ -5887,27 +6634,15 @@ fn selection_failures_of(
     candidates: bool,
 ) -> Selection {
     let mut selection = Selection::default();
-    let widened = found.selection_base.filter(|base| base != requested);
-    let base = widened.as_deref().unwrap_or(requested);
+    let base = requested;
     selection.selection_base = Some(base.to_owned());
     selection.build_head = found.build_head;
     let nothing_failed = found.reruns.is_empty()
         && found.issues.is_empty()
         && found.carried.is_empty()
-        && !found.build_head
-        && widened.is_none();
+        && !found.build_head;
     selection.issues.extend(found.issues);
-    let mut carried = found.carried;
-    // A wider diff does not list a path that the fix returned to its content at the wider base.
-    // A diff that cannot be listed is reported by the selection below.
-    if widened.is_some() {
-        if let (Ok(fix), Ok(wide)) = (
-            changed_paths(request.root, requested, head),
-            changed_paths(request.root, base, head),
-        ) {
-            carried.extend(fix.into_iter().filter(|path| !wide.contains(path)));
-        }
-    }
+    let carried = found.carried;
     selection_unreadable_extend(&mut selection, request.root, base, head);
     let graph = match head_graph(request.root) {
         Ok(graph) => graph,
@@ -5959,16 +6694,17 @@ fn selection_failures_of(
         }
     }
     let selected_earlier = !selection.units.is_empty();
-    let fix = select_code_changes(
+    let fix = selection_code_beside_claims(
         request.root,
         &graph,
-        base,
-        head,
+        (base, head),
         &body,
         // A declared command can run only some cases of a target, so it covers none here.
         &[],
         selected_earlier,
         candidates,
+        request.task.is_some(),
+        request.prompt.map(selection_claims_path).as_deref(),
     );
     if candidates {
         // Only the first unit of a command stays, so it takes the reasons of the fix diff too.
@@ -6182,6 +6918,1047 @@ mod tests {
             .iter()
             .map(|unit| unit.filter.clone().unwrap_or_default())
             .collect()
+    }
+
+    const SELECTION_NARROW_MANIFEST: &str =
+        "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[workspace]\n";
+
+    /// A reader of the template, a caller of the reader and a module that has nothing to do
+    /// with it, each with one test.
+    fn selection_narrow_files(template_include: &str) -> Vec<(String, String)> {
+        let reader = format!(
+            "pub(crate) {}",
+            selection_case_fn("a_reader", &format!("    {template_include}\n"))
+        );
+        let caller = format!(
+            "{}{}",
+            selection_open_fn("b_caller", "    crate::a::a_reader().len() as u32\n"),
+            selection_case_module(&[("#[test]", "b_case")])
+        );
+        let other = format!(
+            "{}{}",
+            selection_open_fn("c_value", "    3\n"),
+            selection_case_module(&[("#[test]", "c_case")])
+        );
+        let reader = format!(
+            "{reader}{}",
+            selection_case_module(&[("#[test]", "a_case")])
+        );
+        [
+            ("Cargo.toml", SELECTION_NARROW_MANIFEST),
+            ("src/lib.rs", "mod a;\nmod b;\nmod c;\n"),
+            ("src/a.rs", reader.as_str()),
+            ("src/b.rs", caller.as_str()),
+            ("src/c.rs", other.as_str()),
+            ("templates/t.txt", "one\n"),
+        ]
+        .map(|(path, text)| (path.to_owned(), text.to_owned()))
+        .to_vec()
+    }
+
+    /// A repository with `base_files` in its first commit and `edits` in its second, where an
+    /// edit of `None` removes the file. Returns it with the graph of the head, the base and the
+    /// head.
+    fn selection_narrow_repo(
+        base_files: &[(String, String)],
+        edits: &[(&str, Option<&str>)],
+    ) -> (TempDir, CargoImpactGraph, String, String) {
+        let (_holder, config) = selection_ledger_config();
+        let repo = TempDir::new().unwrap();
+        let root = repo.path();
+        for (path, text) in base_files {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+        selection_ledger_git(root, &config, &["init", "-q"]);
+        selection_ledger_git(root, &config, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        selection_ledger_git(root, &config, &["add", "-A"]);
+        let base = selection_ledger_commit(root, &config);
+        // The trusted documentation config comes from `main`, so the edits go on a branch.
+        selection_ledger_git(root, &config, &["checkout", "-q", "-b", "feature"]);
+        for (path, text) in edits {
+            let full = root.join(path);
+            match text {
+                Some(text) => {
+                    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                    std::fs::write(full, text).unwrap();
+                }
+                None => std::fs::remove_file(full).unwrap(),
+            }
+        }
+        selection_ledger_git(root, &config, &["add", "-A"]);
+        let head = selection_ledger_commit(root, &config);
+        let graph = head_graph(root).unwrap();
+        (repo, graph, base, head)
+    }
+
+    fn selection_narrow(
+        repo: &TempDir,
+        graph: &CargoImpactGraph,
+        range: (&str, &str),
+    ) -> Selection {
+        select_code_changes(
+            repo.path(),
+            graph,
+            range.0,
+            range.1,
+            "",
+            &[],
+            false,
+            false,
+            true,
+        )
+    }
+
+    fn selection_finalize_notes(selection: &Selection) -> Vec<&str> {
+        selection
+            .notes
+            .iter()
+            .filter(|note| note.detail.starts_with("finalize:"))
+            .map(|note| note.path.as_str())
+            .collect()
+    }
+
+    // The fixtures below escape the `!` of an include macro in their source literals. A
+    // literal that spells the macro name, the `!`, the parenthesis and then an escaped quote
+    // reads as a dynamic include of this file, and the impact selection then cannot classify
+    // any path without a Cargo owner.
+
+    #[test]
+    fn selection_narrow_reader_function_only() {
+        let (repo, graph, base, head) = selection_narrow_repo(
+            &selection_narrow_files("include_str\x21(\"../templates/t.txt\")"),
+            &[("templates/t.txt", Some("two\n"))],
+        );
+        let selection = selection_narrow(&repo, &graph, (&base, &head));
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        assert_eq!(filters(&selection.units), ["a::", "b::"], "{selection:?}");
+        assert!(selection.units.iter().all(|unit| unit.selector == "--lib"));
+        assert!(
+            selection_finalize_notes(&selection).is_empty(),
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_included_path_has_no_ledger_note() {
+        let (repo, graph, base, head) = selection_narrow_repo(
+            &selection_narrow_files("include_str\x21(\"../templates/t.txt\")"),
+            &[("templates/t.txt", Some("two\n"))],
+        );
+        let selection = selection_narrow(&repo, &graph, (&base, &head));
+        let key = selection_path_key("templates/t.txt");
+        // The path is closed by the units of its readers, not by a note and not by the package.
+        assert_eq!(filters(&selection.units), ["a::", "b::"], "{selection:?}");
+        assert!(
+            selection
+                .ledger
+                .selection_ledger_disposed("templates/t.txt"),
+            "{selection:?}"
+        );
+        assert!(
+            !selection.ledger.selection_ledger_open().contains(&key),
+            "{selection:?}"
+        );
+        assert!(selection.notes.is_empty(), "{:?}", selection.notes);
+    }
+
+    #[test]
+    fn selection_narrow_commented_include_is_no_reader() {
+        // The graph still counts the include as an input, but no function reads the file.
+        let (repo, graph, base, head) = selection_narrow_repo(
+            &selection_narrow_files("// include_str\x21(\"../templates/t.txt\")\n    \"x\""),
+            &[("templates/t.txt", Some("two\n"))],
+        );
+        assert!(graph.inputs.contains_key("templates/t.txt"));
+        let selection = selection_narrow(&repo, &graph, (&base, &head));
+        assert!(selection.units.is_empty(), "{selection:?}");
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        assert_eq!(
+            selection_finalize_notes(&selection),
+            ["templates/t.txt"],
+            "{selection:?}"
+        );
+        let detail = &selection.notes[0].detail;
+        assert!(
+            detail.contains("the first finalize round selects it"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_failures_with_task_matches_task() {
+        let (repo, graph, base, head) = selection_narrow_repo(
+            &selection_narrow_files("include_str\x21(\"../templates/t.txt\")"),
+            &[("templates/t.txt", Some("two\n"))],
+        );
+        let task = selection_narrow(&repo, &graph, (&base, &head));
+        let request = |task| SelectionRequest {
+            root: repo.path(),
+            mode: RunMode::Failures,
+            prompt: None,
+            task,
+            base: Some(&base),
+            head: Some(&head),
+            previous: None,
+        };
+        let with_task = selection_failures_of(
+            &request(Some("alpha")),
+            &base,
+            &head,
+            SelectionPrevious::default(),
+            false,
+        );
+        // Without a prompt the only issue is the missing task block, which this check ignores.
+        assert!(
+            with_task.issues.iter().all(|issue| issue
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.ends_with("has no block in the prompt"))),
+            "{with_task:?}"
+        );
+        assert_eq!(
+            selection_commands_of(&with_task.units),
+            selection_commands_of(&task.units)
+        );
+        assert_eq!(filters(&with_task.units), ["a::", "b::"]);
+    }
+
+    #[test]
+    fn selection_narrow_cargo_lock_deferred() {
+        // The graph is read before the toolchain files exist, so cargo does not see them.
+        let (_holder, config) = selection_ledger_config();
+        let repo = TempDir::new().unwrap();
+        let root = repo.path();
+        let write = |path: &str, text: &str| {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        for (path, text) in selection_narrow_files("include_str\x21(\"../templates/t.txt\")") {
+            write(&path, &text);
+        }
+        selection_ledger_git(root, &config, &["init", "-q"]);
+        selection_ledger_git(root, &config, &["add", "-A"]);
+        let base = selection_ledger_commit(root, &config);
+        let graph = head_graph(root).unwrap();
+        let paths = [
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+        ];
+        write(
+            "Cargo.toml",
+            &format!("{SELECTION_NARROW_MANIFEST}# edit\n"),
+        );
+        for path in &paths[1..] {
+            write(path, "# edit\n");
+        }
+        selection_ledger_git(root, &config, &["add", "-A"]);
+        let head = selection_ledger_commit(root, &config);
+        let selection = selection_narrow(&repo, &graph, (&base, &head));
+        assert!(selection.units.is_empty(), "{selection:?}");
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        for path in paths {
+            let notes: Vec<&Note> = selection
+                .notes
+                .iter()
+                .filter(|note| note.path == path)
+                .collect();
+            assert_eq!(notes.len(), 1, "{path}: {selection:?}");
+            assert_eq!(notes[0].kind, NoteKind::NoTests, "{path}");
+            assert!(notes[0].detail.starts_with("finalize:"), "{path}");
+            assert!(notes[0].detail.contains(path), "{path}");
+        }
+        assert!(
+            selection.ledger.selection_ledger_open().is_empty(),
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_mixed_unowned_path_has_one_issue() {
+        let (repo, graph, base, head) = selection_narrow_repo(
+            &selection_narrow_files("include_str\x21(\"../templates/t.txt\")"),
+            &[
+                ("templates/t.txt", Some("two\n")),
+                ("scripts/run.sh", Some("echo hi\n")),
+            ],
+        );
+        let selection = selection_narrow(&repo, &graph, (&base, &head));
+        assert_eq!(filters(&selection.units), ["a::", "b::"], "{selection:?}");
+        let rows: Vec<_> = selection_issue_rows(&selection.issues)
+            .into_iter()
+            .map(|row| (row.0, row.1))
+            .collect();
+        assert_eq!(
+            rows,
+            [(
+                IssueKind::UnclassifiedPath,
+                Some("scripts/run.sh".to_owned())
+            )],
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_partial_reader_coverage_defers_the_path() {
+        // `a_reader` has a test and `d_untested` has neither a test nor a tested caller.
+        let mut files = selection_narrow_files("include_str\x21(\"../templates/t.txt\")");
+        for file in &mut files {
+            if file.0 == "src/lib.rs" {
+                file.1 = "mod a;\nmod b;\nmod c;\nmod d;\n".to_owned();
+            }
+        }
+        files.push((
+            "src/d.rs".to_owned(),
+            selection_open_fn(
+                "d_untested",
+                "    include_str\x21(\"../templates/t.txt\").len() as u32\n",
+            ),
+        ));
+        let (repo, graph, base, head) =
+            selection_narrow_repo(&files, &[("templates/t.txt", Some("two\n"))]);
+        let selection = selection_narrow(&repo, &graph, (&base, &head));
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        // The tested reader keeps its units, and the path still waits for the first finalize
+        // round, with one note, because one reader has no test.
+        assert_eq!(filters(&selection.units), ["a::", "b::"], "{selection:?}");
+        assert_eq!(
+            selection_finalize_notes(&selection),
+            ["templates/t.txt"],
+            "{selection:?}"
+        );
+    }
+
+    /// A package of module `a` with `a_source`, a module `b` that has one test, and the template.
+    fn selection_const_files(a_source: &str) -> Vec<(String, String)> {
+        let other = format!(
+            "{}{}",
+            selection_open_fn("b_value", "    3\n"),
+            selection_case_module(&[("#[test]", "b_case")])
+        );
+        [
+            ("Cargo.toml", SELECTION_NARROW_MANIFEST),
+            ("src/lib.rs", "mod a;\nmod b;\n"),
+            ("src/a.rs", a_source),
+            ("src/b.rs", other.as_str()),
+            ("templates/t.txt", "one\n"),
+        ]
+        .map(|(path, text)| (path.to_owned(), text.to_owned()))
+        .to_vec()
+    }
+
+    /// A test of `b` that uses the const `T` of module `a`.
+    const SELECTION_CONST_USER_TEST: &str = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn b_case() {\n        assert!(!crate::a::T.is_empty());\n    }\n}\n";
+
+    /// The files of `selection_const_files` with `b_source` as module `b`.
+    fn selection_const_pair(a_source: &str, b_source: &str) -> Vec<(String, String)> {
+        let mut files = selection_const_files(a_source);
+        for file in &mut files {
+            if file.0 == "src/b.rs" {
+                file.1 = b_source.to_owned();
+            }
+        }
+        files
+    }
+
+    fn selection_const_run(files: &[(String, String)]) -> (Selection, CargoImpactGraph) {
+        let (repo, graph, base, head) =
+            selection_narrow_repo(files, &[("templates/t.txt", Some("two\n"))]);
+        (selection_narrow(&repo, &graph, (&base, &head)), graph)
+    }
+
+    #[test]
+    fn selection_const_item_of_a_macro_in_each_position() {
+        let item = |text: &str, line: usize| {
+            let dir = TempDir::new().unwrap();
+            std::fs::write(dir.path().join("x.rs"), text).unwrap();
+            selection_const_reader(dir.path(), "x.rs", line)
+                .map(|item| (item.name, item.public, item.first, item.last))
+        };
+        let read = "include_str\x21(\"t\")";
+        assert_eq!(
+            item(&format!("const T: &str = {read};\n"), 1),
+            Some(("T".to_owned(), false, 1, 1))
+        );
+        assert_eq!(
+            item(
+                &format!("#[allow(x)]\npub static mut S: &str =\n    {read};\n"),
+                3
+            ),
+            Some(("S".to_owned(), true, 2, 3))
+        );
+        assert_eq!(
+            item(&format!("mod m {{\n    const T: &str = {read};\n}}\n"), 2),
+            Some(("T".to_owned(), false, 2, 2))
+        );
+        // A function, an `impl` block, an attribute and a value of another item are no reader.
+        assert_eq!(
+            item(&format!("fn f() {{\n    let t = {read};\n}}\n"), 2),
+            None
+        );
+        assert_eq!(
+            item(&format!("impl X {{\n    const T: &str = {read};\n}}\n"), 2),
+            None
+        );
+        assert_eq!(item(&format!("#![doc = {read}]\n"), 1), None);
+        assert_eq!(
+            item(&format!("#[doc = {read}]\nconst T: u8 = 1;\n"), 1),
+            None
+        );
+        assert_eq!(
+            item(
+                &format!("fn f(a: &str) {{}}\nstatic X: &str = {read};\n"),
+                2
+            )
+            .map(|i| i.0),
+            Some("X".to_owned())
+        );
+    }
+
+    #[test]
+    fn selection_narrow_const_used_by_test() {
+        // Module `a` holds the const and no test, so only the user in `b` can select a test.
+        let (selection, _) = selection_const_run(&selection_const_pair(
+            "pub(crate) const T: &str = include_str\x21(\"../templates/t.txt\");\n",
+            SELECTION_CONST_USER_TEST,
+        ));
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        assert_eq!(filters(&selection.units), ["b::"], "{selection:?}");
+        assert!(
+            selection_finalize_notes(&selection).is_empty(),
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_const_used_by_helper() {
+        // The helper in `b` uses the const of `a`, which has no test. Module `c` calls the helper.
+        let b = format!(
+            "{}{}",
+            selection_open_fn("b_helper", "    crate::a::T.len() as u32\n"),
+            selection_case_module(&[("#[test]", "b_case")])
+        );
+        let c = format!(
+            "{}{}",
+            selection_open_fn("c_value", "    crate::b::b_helper()\n"),
+            selection_case_module(&[("#[test]", "c_case")])
+        );
+        let mut files = selection_const_pair(
+            "pub(crate) const T: &str = include_str\x21(\"../templates/t.txt\");\n",
+            &b,
+        );
+        for file in &mut files {
+            if file.0 == "src/lib.rs" {
+                file.1 = "mod a;\nmod b;\nmod c;\n".to_owned();
+            }
+        }
+        files.push(("src/c.rs".to_owned(), c));
+        let (selection, _) = selection_const_run(&files);
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        assert_eq!(filters(&selection.units), ["b::", "c::"], "{selection:?}");
+        assert!(
+            selection_finalize_notes(&selection).is_empty(),
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_const_empty_scan_in_integration_target() {
+        let files: Vec<(String, String)> = [
+            ("Cargo.toml", SELECTION_NARROW_MANIFEST),
+            ("src/lib.rs", ""),
+            (
+                "tests/it.rs",
+                "const T: &str = include_str\x21(\"../templates/t.txt\");\n#[test]\nfn it_case() {}\n",
+            ),
+            ("templates/t.txt", "one\n"),
+        ]
+        .map(|(path, text)| (path.to_owned(), text.to_owned()))
+        .to_vec();
+        let (selection, _) = selection_const_run(&files);
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        assert_eq!(selection.units.len(), 1, "{selection:?}");
+        assert_eq!(selection.units[0].selector, "--test it", "{selection:?}");
+        assert!(
+            selection.units[0].reason.contains("templates/t.txt"),
+            "{selection:?}"
+        );
+        assert!(
+            selection_finalize_notes(&selection).is_empty(),
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_const_doc_attribute_reader_deferred() {
+        // A module with no test whose only reader is a `#![doc]` attribute.
+        let mut files = selection_const_files(&format!(
+            "const T: &str = \"x\";\n{}",
+            selection_case_module(&[("#[test]", "a_case")])
+        ));
+        files.push((
+            "src/d.rs".to_owned(),
+            format!(
+                "#![doc = include_str\x21(\"../templates/t.txt\")]\n{}",
+                selection_open_fn("d_value", "    1\n")
+            ),
+        ));
+        for file in &mut files {
+            if file.0 == "src/lib.rs" {
+                file.1 = "mod a;\nmod b;\nmod d;\n".to_owned();
+            }
+        }
+        let (selection, _) = selection_const_run(&files);
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        assert!(selection.units.is_empty(), "{selection:?}");
+        assert_eq!(
+            selection_finalize_notes(&selection),
+            ["templates/t.txt"],
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_const_multiline_item() {
+        let (selection, _) = selection_const_run(&selection_const_pair(
+            "pub(crate) const T: &str =\n    include_str\x21(\n        \"../templates/t.txt\"\n    );\n",
+            SELECTION_CONST_USER_TEST,
+        ));
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        assert_eq!(filters(&selection.units), ["b::"], "{selection:?}");
+        assert!(
+            selection_finalize_notes(&selection).is_empty(),
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_const_with_attribute() {
+        let (selection, _) = selection_const_run(&selection_const_pair(
+            "#[allow(dead_code)]\npub(crate) const T: &str = include_str\x21(\"../templates/t.txt\");\n",
+            SELECTION_CONST_USER_TEST,
+        ));
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        assert_eq!(filters(&selection.units), ["b::"], "{selection:?}");
+        assert!(
+            selection_finalize_notes(&selection).is_empty(),
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_const_unlisted_reader_keeps_the_path_deferred() {
+        // `A` is read in an integration test target that no function uses, so that target runs.
+        // `B` has a use outside every function, so its users are unknown and the path waits.
+        let files: Vec<(String, String)> = [
+            ("Cargo.toml", SELECTION_NARROW_MANIFEST),
+            (
+                "src/lib.rs",
+                "pub(crate) const B: &str = include_str\x21(\"../templates/t.txt\");\npub(crate) const U: &str = B;\n",
+            ),
+            (
+                "tests/it.rs",
+                "const A: &str = include_str\x21(\"../templates/t.txt\");\n#[test]\nfn it_case() {}\n",
+            ),
+            ("templates/t.txt", "one\n"),
+        ]
+        .map(|(path, text)| (path.to_owned(), text.to_owned()))
+        .to_vec();
+        let (selection, _) = selection_const_run(&files);
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        assert!(
+            selection
+                .units
+                .iter()
+                .any(|unit| unit.selector == "--test it"),
+            "{selection:?}"
+        );
+        assert_eq!(
+            selection_finalize_notes(&selection),
+            ["templates/t.txt"],
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_const_use_outside_a_function_defers_the_path() {
+        // The const has a function user with a test and a static that fills itself in a closure.
+        let source = "pub(crate) const T: &str = include_str\x21(\"../templates/t.txt\");\n";
+        let user = format!(
+            "pub(crate) static P: std::sync::LazyLock<usize> =\n    std::sync::LazyLock::new(|| crate::a::T.len());\n{SELECTION_CONST_USER_TEST}"
+        );
+        let (selection, _) = selection_const_run(&selection_const_pair(source, &user));
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        // The user in a function keeps its units and the other use adds the note.
+        assert_eq!(filters(&selection.units), ["b::"], "{selection:?}");
+        assert_eq!(
+            selection_finalize_notes(&selection),
+            ["templates/t.txt"],
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_const_with_a_brace_in_its_value_defers_the_path() {
+        let source = "pub(crate) struct Cfg {\n    pub(crate) body: &'static str,\n}\npub(crate) const C: Cfg = Cfg {\n    body: include_str\x21(\"../templates/t.txt\"),\n};\n";
+        let (selection, _) =
+            selection_const_run(&selection_const_pair(source, SELECTION_CONST_USER_TEST));
+        assert!(selection.issues.is_empty(), "{selection:?}");
+        assert_eq!(
+            selection_finalize_notes(&selection),
+            ["templates/t.txt"],
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_owned_input_without_reader_deferred() {
+        // The base reads the template and the head neither reads nor holds it.
+        let reader_removed = format!(
+            "{}{}",
+            selection_open_fn("a_reader", "    \"x\"\n"),
+            selection_case_module(&[("#[test]", "a_case")])
+        );
+        let (repo, graph, base, head) = selection_narrow_repo(
+            &selection_narrow_files("include_str\x21(\"../templates/t.txt\")"),
+            &[
+                ("templates/t.txt", None),
+                ("src/a.rs", Some(&reader_removed)),
+            ],
+        );
+        assert!(!graph.inputs.contains_key("templates/t.txt"));
+        let selection = selection_narrow(&repo, &graph, (&base, &head));
+        assert!(selection.issues.is_empty(), "{:?}", selection.issues);
+        assert_eq!(
+            selection_finalize_notes(&selection),
+            ["templates/t.txt"],
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_unowned_path_keeps_unclassified() {
+        let (repo, graph, base, head) = selection_narrow_repo(
+            &selection_narrow_files("include_str\x21(\"../templates/t.txt\")"),
+            &[("scripts/run.sh", Some("echo hi\n"))],
+        );
+        let selection = selection_narrow(&repo, &graph, (&base, &head));
+        assert!(selection.units.is_empty(), "{selection:?}");
+        assert!(
+            selection_finalize_notes(&selection).is_empty(),
+            "{selection:?}"
+        );
+        // The issue and its companion gap are the same two that the widening gave before.
+        let rows: Vec<_> = selection_issue_rows(&selection.issues)
+            .into_iter()
+            .map(|row| (row.0, row.1))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    IssueKind::UnclassifiedPath,
+                    Some("scripts/run.sh".to_owned())
+                ),
+                (IssueKind::ScopeGap, None)
+            ],
+            "{selection:?}"
+        );
+    }
+
+    #[test]
+    fn selection_narrow_failures_without_task_keeps_package_and_dependents() {
+        let (_holder, config) = selection_ledger_config();
+        let repo = TempDir::new().unwrap();
+        let root = repo.path();
+        let write = |path: &str, text: &str| {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n",
+        );
+        for (name, extra) in [("alpha", ""), ("beta", "alpha = { path = \"../alpha\" }\n")] {
+            write(
+                &format!("{name}/Cargo.toml"),
+                &format!(
+                    "[package]\nname=\"{name}\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\n{extra}"
+                ),
+            );
+            write(&format!("{name}/src/lib.rs"), "mod a;\n");
+            write(
+                &format!("{name}/src/a.rs"),
+                &format!(
+                    "{}{}",
+                    selection_open_fn(
+                        &format!("{name}_reader"),
+                        "    include_str\x21(\"../t.txt\").len() as u32\n"
+                    ),
+                    selection_case_module(&[("#[test]", &format!("{name}_case"))])
+                ),
+            );
+            write(&format!("{name}/t.txt"), "one\n");
+        }
+        selection_ledger_git(root, &config, &["init", "-q"]);
+        selection_ledger_git(root, &config, &["add", "-A"]);
+        let base = selection_ledger_commit(root, &config);
+        write("alpha/t.txt", "two\n");
+        selection_ledger_git(root, &config, &["add", "-A"]);
+        let head = selection_ledger_commit(root, &config);
+        let request = |task| SelectionRequest {
+            root,
+            mode: RunMode::Failures,
+            prompt: None,
+            task,
+            base: Some(&base),
+            head: Some(&head),
+            previous: None,
+        };
+        let run = |task| {
+            selection_failures_of(
+                &request(task),
+                &base,
+                &head,
+                SelectionPrevious::default(),
+                false,
+            )
+        };
+        let widened = run(None);
+        let commands = selection_commands_of(&widened.units);
+        assert!(
+            commands.contains(&"cargo test -p alpha --lib".to_owned()),
+            "{commands:?}"
+        );
+        assert!(
+            commands.contains(&"cargo test -p beta --lib".to_owned()),
+            "{commands:?}"
+        );
+        // The wide failures selection never defers a path, so it has no finalize note.
+        assert!(selection_finalize_notes(&widened).is_empty(), "{widened:?}");
+        let narrow = run(Some("alpha"));
+        assert!(
+            selection_commands_of(&narrow.units)
+                .iter()
+                .all(|command| !command.contains("beta")),
+            "{narrow:?}"
+        );
+        assert!(!narrow.units.is_empty(), "{narrow:?}");
+    }
+
+    #[test]
+    fn selection_narrow_document_paths() {
+        let reader = format!(
+            "{}{}{}",
+            selection_open_fn(
+                "a_reader",
+                "    include_str\x21(\"../docs/read.md\").len() as u32\n"
+            ),
+            selection_open_fn(
+                "a_commented",
+                "    // include_str\x21(\"../docs/commented.md\")\n    1\n"
+            ),
+            selection_case_module(&[("#[test]", "a_case")])
+        );
+        let mut files = selection_narrow_files("include_str\x21(\"../templates/t.txt\")");
+        for file in &mut files {
+            if file.0 == "src/a.rs" {
+                file.1.clone_from(&reader);
+            }
+        }
+        files.extend([
+            ("docs/guide.md".to_owned(), "guide\n".to_owned()),
+            ("docs/commented.md".to_owned(), "commented\n".to_owned()),
+            ("docs/read.md".to_owned(), "read\n".to_owned()),
+            (
+                ".dev/project.md".to_owned(),
+                selection_doc_units_project("\"docs/\""),
+            ),
+        ]);
+        let (repo, graph, base, head) = selection_narrow_repo(
+            &files,
+            &[
+                ("docs/guide.md", Some("guide two\n")),
+                ("docs/commented.md", Some("commented two\n")),
+                ("docs/read.md", Some("read two\n")),
+            ],
+        );
+        let selection = selection_narrow(&repo, &graph, (&base, &head));
+        // Only the document that a function reads selects tests. The other two get no
+        // finalize note, because their documentation checks decide them. All three get the
+        // documentation units, once.
+        let tests: Vec<SelectionUnit> = selection
+            .units
+            .iter()
+            .filter(|unit| unit.kind == UnitKind::Test)
+            .cloned()
+            .collect();
+        assert_eq!(filters(&tests), ["a::", "b::"], "{selection:?}");
+        assert_eq!(
+            selection_doc_units_commands(&selection.units),
+            [
+                "node tools/writing/check.mjs --required",
+                "node tools/writing/check-recurring.mjs"
+            ],
+            "{selection:?}"
+        );
+        assert!(
+            selection_finalize_notes(&selection).is_empty(),
+            "{selection:?}"
+        );
+        assert!(
+            selection
+                .issues
+                .iter()
+                .all(|issue| issue.kind != IssueKind::UnclassifiedPath),
+            "{selection:?}"
+        );
+    }
+
+    /// Writes `files` under a new directory and returns it with the graph that
+    /// `cargo_impact_graph` builds for one package `alpha` at the directory root. `targets`
+    /// holds `(kind, name, source)` and `build` the build script, when there is one.
+    fn selection_module_repo(
+        files: &[(&str, &str)],
+        targets: &[(&str, &str, &str)],
+        build: Option<&str>,
+    ) -> (TempDir, CargoImpactGraph) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let mut all = files.to_vec();
+        all.push((
+            "Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+        ));
+        for (path, text) in all {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+        let source = |path: &str| root.join(path).to_string_lossy().into_owned();
+        let mut listed: Vec<serde_json::Value> = targets
+            .iter()
+            .map(|(kind, name, path)| {
+                serde_json::json!({"kind": [kind], "name": name, "src_path": source(path), "test": true})
+            })
+            .collect();
+        if let Some(path) = build {
+            listed.push(serde_json::json!({
+                "kind": ["custom-build"], "name": "build-script-build", "src_path": source(path)
+            }));
+        }
+        let metadata = serde_json::json!({
+            "workspace_members": ["alpha-id"],
+            "packages": [{
+                "id": "alpha-id",
+                "name": "alpha",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": source("Cargo.toml"),
+                "dependencies": [],
+                "features": {},
+                "targets": listed,
+            }],
+        });
+        let graph = cargo_tests::cargo_impact_graph(root, &metadata).unwrap();
+        (dir, graph)
+    }
+
+    #[test]
+    fn selection_module_path_test_root_child() {
+        let (dir, graph) = selection_module_repo(
+            &[
+                ("tests/flow.rs", "mod common;\n"),
+                ("tests/common/mod.rs", "pub fn help() {}\n"),
+            ],
+            &[("test", "flow", "tests/flow.rs")],
+            None,
+        );
+        let root = dir.path();
+        assert_eq!(
+            cargo_tests::submodule_candidates(root, "tests/flow.rs", true, "common", None),
+            ["tests/common/mod.rs"]
+        );
+        let map = module_map(root, "tests/flow.rs", true);
+        assert_eq!(
+            map.get("tests/common/mod.rs").map(String::as_str),
+            Some("common")
+        );
+        assert!(graph.inputs.contains_key("tests/common/mod.rs"));
+    }
+
+    #[test]
+    fn selection_module_path_build_script_child() {
+        let (dir, graph) = selection_module_repo(
+            &[
+                ("src/lib.rs", ""),
+                ("build.rs", "mod generated;\nfn main() {}\n"),
+                ("generated.rs", "pub fn make() {}\n"),
+            ],
+            &[("lib", "alpha", "src/lib.rs")],
+            Some("build.rs"),
+        );
+        assert_eq!(
+            cargo_tests::submodule_candidates(dir.path(), "build.rs", true, "generated", None),
+            ["generated.rs"]
+        );
+        assert!(graph.inputs.contains_key("generated.rs"));
+    }
+
+    #[test]
+    fn selection_module_path_path_attribute_child() {
+        let (dir, graph) = selection_module_repo(
+            &[
+                ("src/lib.rs", "#[path = \"other/x.rs\"]\nmod x;\n"),
+                ("src/other/x.rs", "mod y;\n"),
+                ("src/other/y.rs", "pub fn leaf() {}\n"),
+            ],
+            &[("lib", "alpha", "src/lib.rs")],
+            None,
+        );
+        let root = dir.path();
+        assert_eq!(
+            cargo_tests::submodule_candidates(root, "src/lib.rs", true, "x", Some("other/x.rs")),
+            ["src/other/x.rs"]
+        );
+        // A file that a `path` attribute loads resolves its children from its own directory.
+        assert_eq!(
+            cargo_tests::submodule_candidates(root, "src/other/x.rs", true, "y", None),
+            ["src/other/y.rs"]
+        );
+        assert!(
+            cargo_tests::submodule_candidates(root, "src/other/x.rs", false, "y", None).is_empty()
+        );
+        let map = module_map(root, "src/lib.rs", true);
+        assert_eq!(map.get("src/other/y.rs").map(String::as_str), Some("x::y"));
+        assert!(graph.inputs.contains_key("src/other/y.rs"));
+    }
+
+    #[test]
+    fn selection_module_path_lib_main_and_plain_module_unchanged() {
+        let (dir, _) = selection_module_repo(
+            &[
+                ("src/lib.rs", "mod foo;\n"),
+                ("src/foo.rs", "mod inner;\n"),
+                ("src/foo/inner.rs", ""),
+                ("src/foo/inner/mod.rs", ""),
+                ("src/dir/mod.rs", "mod leaf;\n"),
+                ("src/dir/leaf.rs", ""),
+                ("src/nested/lib.rs", "mod x;\n"),
+                ("src/nested/x.rs", ""),
+            ],
+            &[("lib", "alpha", "src/lib.rs")],
+            None,
+        );
+        let root = dir.path();
+        // A crate root resolves from its own directory.
+        assert_eq!(
+            cargo_tests::submodule_candidates(root, "src/lib.rs", true, "foo", None),
+            ["src/foo.rs"]
+        );
+        // A plain module resolves from the same-named subdirectory, `<name>.rs` first.
+        assert_eq!(
+            cargo_tests::submodule_candidates(root, "src/foo.rs", false, "inner", None),
+            ["src/foo/inner.rs", "src/foo/inner/mod.rs"]
+        );
+        // A `mod.rs` resolves from its own directory, also when it does not own the directory.
+        assert_eq!(
+            cargo_tests::submodule_candidates(root, "src/dir/mod.rs", false, "leaf", None),
+            ["src/dir/leaf.rs"]
+        );
+        // A `lib.rs` below the crate root is a plain module, like rustc treats it.
+        assert!(
+            cargo_tests::submodule_candidates(root, "src/nested/lib.rs", false, "x", None)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn selection_module_path_certain_test_skips_path_attribute() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        for (path, text) in [
+            ("src/lib.rs", "#[path = \"other.rs\"]\nmod x;\nmod y;\n"),
+            ("src/other.rs", "#[test]\nfn inside() {}\n"),
+            ("src/y.rs", "#[test]\nfn leaf() {}\n"),
+        ] {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+        selection_doc_units_git(root, &["init", "-q"]);
+        selection_doc_units_git(root, &["add", "-A"]);
+        selection_doc_units_git(root, &["commit", "-q", "-m", "base"]);
+        assert!(selection_certain_test(
+            root,
+            "HEAD",
+            "src/lib.rs",
+            "y::leaf"
+        ));
+        assert!(!selection_certain_test(
+            root,
+            "HEAD",
+            "src/lib.rs",
+            "x::inside"
+        ));
+    }
+
+    #[test]
+    fn selection_module_path_tests_common_in_affected() {
+        let (_dir, graph) = selection_module_repo(
+            &[
+                (
+                    "tests/flow.rs",
+                    "mod common;\n#[test]\nfn uses_helper() {\n    common::help();\n}\n",
+                ),
+                ("tests/common/mod.rs", "pub fn help() {}\n"),
+            ],
+            &[("test", "flow", "tests/flow.rs")],
+            None,
+        );
+        let selection =
+            cargo_tests::select_cargo_impact(&graph, &graph, &["tests/common/mod.rs".to_owned()]);
+        let flow = CargoTestTarget {
+            package: "alpha".into(),
+            kind: "test".into(),
+            name: "flow".into(),
+        };
+        assert!(selection.issues.is_empty(), "{:?}", selection.issues);
+        assert!(
+            selection.required.contains_key(&flow),
+            "{:?}",
+            selection.required
+        );
+    }
+
+    #[test]
+    fn selection_module_path_tests_common_helper_in_task() {
+        let (dir, graph) = selection_module_repo(
+            &[
+                (
+                    "tests/flow.rs",
+                    "mod common;\n\n#[test]\nfn uses_helper() {\n    common::help();\n}\n",
+                ),
+                ("tests/common/mod.rs", "pub fn help() -> u64 {\n    1\n}\n"),
+            ],
+            &[("test", "flow", "tests/flow.rs")],
+            None,
+        );
+        let diff = "diff --git a/tests/common/mod.rs b/tests/common/mod.rs\n--- a/tests/common/mod.rs\n+++ b/tests/common/mod.rs\n@@ -1 +1 @@\n-pub fn help() -> u32 {\n+pub fn help() -> u64 {\n";
+        let (units, issues) = selection_pair(dir.path(), &graph, &parse_diff(diff), &[]);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(
+            units
+                .iter()
+                .any(|unit| unit.selector == "--test flow" && unit.kind == UnitKind::Test),
+            "{units:?}"
+        );
     }
 
     #[test]
@@ -7172,8 +8949,17 @@ mod tests {
             &selection_doc_units_project("\"docs/\""),
             &[("src/lib.rs", changed.as_str()), ("docs/guide.md", "new\n")],
         );
-        let selection =
-            select_code_changes(dir.path(), &graph, &base, &head, "", &[], false, false);
+        let selection = select_code_changes(
+            dir.path(),
+            &graph,
+            &base,
+            &head,
+            "",
+            &[],
+            false,
+            false,
+            false,
+        );
         assert!(
             selection
                 .units
@@ -7214,8 +9000,17 @@ mod tests {
         let error =
             doc_units(dir.path(), "", &base, &head, &["docs/guide.md".to_owned()]).unwrap_err();
         assert!(error.contains("trusted documentation checks"), "{error}");
-        let selection =
-            select_code_changes(dir.path(), &graph, &base, &head, "", &[], false, false);
+        let selection = select_code_changes(
+            dir.path(),
+            &graph,
+            &base,
+            &head,
+            "",
+            &[],
+            false,
+            false,
+            false,
+        );
         assert!(selection_doc_units_commands(&selection.units).is_empty());
         assert!(
             selection
@@ -7233,8 +9028,17 @@ mod tests {
             &selection_doc_units_project("\"docs/\""),
             &[("src/lib.rs", changed.as_str()), ("README.md", "new\n")],
         );
-        let selection =
-            select_code_changes(dir.path(), &graph, &base, &head, "", &[], false, false);
+        let selection = select_code_changes(
+            dir.path(),
+            &graph,
+            &base,
+            &head,
+            "",
+            &[],
+            false,
+            false,
+            false,
+        );
         assert!(
             selection
                 .units
@@ -7255,8 +9059,17 @@ mod tests {
             &selection_doc_units_project("\"docs/\""),
             &[("README.md", "new\n")],
         );
-        let selection =
-            select_code_changes(dir.path(), &graph, &base, &head, "", &[], false, false);
+        let selection = select_code_changes(
+            dir.path(),
+            &graph,
+            &base,
+            &head,
+            "",
+            &[],
+            false,
+            false,
+            false,
+        );
         assert!(selection_doc_units_commands(&selection.units).is_empty());
         assert!(
             selection
@@ -7312,8 +9125,17 @@ mod tests {
                 project,
                 &[("src/lib.rs", changed.as_str()), ("docs/guide.md", "new\n")],
             );
-            let selection =
-                select_code_changes(dir.path(), &graph, &base, &head, "", &[], false, false);
+            let selection = select_code_changes(
+                dir.path(),
+                &graph,
+                &base,
+                &head,
+                "",
+                &[],
+                false,
+                false,
+                false,
+            );
             assert!(
                 selection
                     .units
@@ -7361,8 +9183,17 @@ mod tests {
             SELECTION_DOC_UNITS_NO_CONFIG,
             &[("docs/guide.md", "new\n")],
         );
-        let selection =
-            select_code_changes(dir.path(), &graph, &base, &head, "", &[], false, false);
+        let selection = select_code_changes(
+            dir.path(),
+            &graph,
+            &base,
+            &head,
+            "",
+            &[],
+            false,
+            false,
+            false,
+        );
         assert!(selection.units.is_empty(), "{selection:?}");
         assert!(
             selection.issues.iter().any(|issue| {
@@ -7392,8 +9223,17 @@ mod tests {
                 feature_project,
                 &[("src/lib.rs", changed.as_str()), ("docs/guide.md", "new\n")],
             );
-            let selection =
-                select_code_changes(dir.path(), &graph, &base, &head, "", &[], false, false);
+            let selection = select_code_changes(
+                dir.path(),
+                &graph,
+                &base,
+                &head,
+                "",
+                &[],
+                false,
+                false,
+                false,
+            );
             assert!(
                 selection_doc_units_commands(&selection.units).is_empty(),
                 "{selection:?}"
@@ -7421,8 +9261,17 @@ mod tests {
         selection_doc_units_git(root, &["commit", "-q", "-m", "change code and a document"]);
         let head = selection_git_text(root, &["rev-parse", "HEAD"]).unwrap();
         for selected_earlier in [false, true] {
-            let selection =
-                select_code_changes(root, &graph, &base, &head, "", &[], selected_earlier, false);
+            let selection = select_code_changes(
+                root,
+                &graph,
+                &base,
+                &head,
+                "",
+                &[],
+                selected_earlier,
+                false,
+                false,
+            );
             assert!(
                 selection
                     .units
@@ -7487,8 +9336,17 @@ mod tests {
             &selection_doc_units_project("\"docs/\""),
             &[("src/lib.rs", changed.as_str())],
         );
-        let selection =
-            select_code_changes(dir.path(), &graph, &base, &head, "", &[], false, false);
+        let selection = select_code_changes(
+            dir.path(),
+            &graph,
+            &base,
+            &head,
+            "",
+            &[],
+            false,
+            false,
+            false,
+        );
         assert!(
             selection
                 .units
@@ -7528,10 +9386,10 @@ mod tests {
         selection_doc_units_git(root, &["commit", "-q", "-m", "remove a case"]);
         let head = selection_git_text(root, &["rev-parse", "HEAD"]).unwrap();
         let head = head.trim();
-        let alone = select_code_changes(root, &graph, &base, head, "", &[], false, false);
+        let alone = select_code_changes(root, &graph, &base, head, "", &[], false, false, false);
         assert!(alone.units.is_empty(), "{alone:?}");
         assert_eq!(selection_doc_units_gaps(&alone), 1, "{alone:?}");
-        let beside = select_code_changes(root, &graph, &base, head, "", &[], true, false);
+        let beside = select_code_changes(root, &graph, &base, head, "", &[], true, false, false);
         assert!(beside.issues.is_empty(), "{beside:?}");
     }
 
@@ -7992,7 +9850,6 @@ mod tests {
         assert!(found.issues.is_empty(), "{:?}", found.issues);
         assert!(found.reruns.is_empty(), "{:?}", found.reruns);
         assert!(found.build_head);
-        assert_eq!(found.selection_base, None);
         // A listing id adds nothing while a unit without a result runs again.
         let gaps = |units: serde_json::Value| {
             selection_redecide_two(
@@ -8434,10 +10291,9 @@ mod tests {
                     "{kind} {path}: {:?}",
                     found.carried
                 );
-                // The gap names no usable place, so the earlier selection counts as incomplete.
+                // The gap names no usable place and the run no longer widens its diff for it.
                 let details = selection_redecide_details(&found);
-                assert_eq!(details.len(), 1, "{kind} {path}: {details:?}");
-                assert!(details[0].starts_with("ledger:"), "{details:?}");
+                assert!(details.is_empty(), "{kind} {path}: {details:?}");
                 // With the id of an earlier unit the gap decides nothing.
                 let found = carried(kind, Some("unit-001"), path);
                 assert!(found.issues.is_empty() && found.reruns.is_empty(), "{path}");
@@ -8452,98 +10308,103 @@ mod tests {
     }
 
     #[test]
-    fn selection_redecide_incomplete_selection_widens_to_the_recorded_base() {
+    fn selection_previous_incomplete_record_is_reported_incomplete() {
         let (_holder, config) = selection_ledger_config();
         let repo = TempDir::new().unwrap();
         let root = repo.path();
         selection_ledger_git(root, &config, &["init", "-q"]);
-        let commit = || {
-            selection_ledger_git(
-                root,
-                &config,
-                &["commit", "-q", "--allow-empty", "-m", "step"],
-            );
-            selection_ledger_git(root, &config, &["rev-parse", "HEAD"])
-        };
-        let (first, second, tested, later) = (commit(), commit(), commit(), commit());
-        let unknown = "1".repeat(40);
-        let read = |selection_base: Option<&str>, base: Option<&str>, issues: serde_json::Value| {
+        selection_ledger_git(
+            root,
+            &config,
+            &["commit", "-q", "--allow-empty", "-m", "step"],
+        );
+        let tested = selection_ledger_git(root, &config, &["rev-parse", "HEAD"]);
+        let write = |stages: Option<&[&str]>, issues: serde_json::Value| {
             let mut record = record_with(&failed_unit("c::"), &tested);
-            if let Some(value) = selection_base {
-                record["selection_base"] = serde_json::json!(value);
-            }
-            if let Some(value) = base {
-                record["base"] = serde_json::json!(value);
-            }
             record["issues"] = issues;
-            let file = selection_write_record(root, ".dev/pipeline/test-runs/r1/run.json", &record);
-            let found = selection_redecide_read(root, &file, &tested, None);
-            assert_eq!(filters(&found.reruns), ["c::"]);
-            found
+            if let Some(stages) = stages {
+                record["stages"] = stages
+                    .iter()
+                    .map(|name| serde_json::json!({"name": name}))
+                    .collect();
+            }
+            selection_write_record(root, ".dev/pipeline/test-runs/r1/run.json", &record)
         };
-        for kind in ["scope-gap", "unclassified-path"] {
-            let gap = serde_json::json!([{"kind": kind, "unit_id": null, "path": null}]);
-            for (selection_base, base, expected) in [
-                (Some(first.as_str()), Some(second.as_str()), &first),
-                (None, Some(second.as_str()), &second),
-                // A base option that reaches further back than the record stays.
-                (Some(later.as_str()), None, &tested),
-                (Some(tested.as_str()), None, &tested),
-            ] {
-                let found = read(selection_base, base, gap.clone());
-                assert!(found.issues.is_empty(), "{:?}", found.issues);
-                assert_eq!(
-                    found.selection_base.as_ref().unwrap_or(&tested),
-                    expected,
-                    "{selection_base:?} {base:?}"
-                );
-            }
-            let short = &first[..12];
-            for (selection_base, base) in [
-                (None, None),
-                (Some(unknown.as_str()), Some(first.as_str())),
-                (Some("HEAD"), None),
-                (Some("--output=x"), None),
-                (Some(short), None),
-                (None, Some("main")),
-            ] {
-                let found = read(selection_base, base, gap.clone());
-                let details = selection_redecide_details(&found);
-                assert_eq!(details.len(), 1, "{selection_base:?}: {details:?}");
-                assert!(details[0].starts_with("ledger:"), "{details:?}");
-                assert_eq!(found.selection_base, None);
-            }
-        }
+        let gap = |kind: &str, unit: Option<&str>, path: Option<&str>| serde_json::json!([{"kind": kind, "unit_id": unit, "path": path}]);
+        let head = |file: &Path| previous_record_head(root, file, None);
         // A run that stopped before it selected left its whole diff undecided, whatever its
-        // issues name. A record that names its selection stage did select.
-        let dirty = serde_json::json!([
-            {"kind": "scope-gap", "unit_id": null, "path": "scratch.txt"},
-        ]);
-        for (stages, expected) in [
-            (vec!["entry", "precheck"], Some(&first)),
-            (vec!["entry", "precheck", "selection"], None),
-        ] {
-            let mut record = record_with(&failed_unit("c::"), &tested);
-            record["selection_base"] = serde_json::json!(first);
-            record["issues"] = dirty.clone();
-            record["stages"] = stages
-                .iter()
-                .map(|name| serde_json::json!({"name": name}))
-                .collect();
-            let file = selection_write_record(root, ".dev/pipeline/test-runs/r1/run.json", &record);
-            let found = selection_redecide_read(root, &file, &tested, None);
-            assert_eq!(found.selection_base.as_ref(), expected, "{stages:?}");
-            assert_eq!(found.carried.len(), 1);
+        // issues name. A record that names its selection stage did select, and a record without
+        // stages counts as complete.
+        let file = write(Some(&["entry", "precheck"]), serde_json::json!([]));
+        assert_eq!(head(&file), Err(PreviousHeadError::Incomplete));
+        let file = write(
+            Some(&["entry", "precheck", "selection"]),
+            serde_json::json!([]),
+        );
+        assert_eq!(head(&file), Ok(tested.clone()));
+        let file = write(None, serde_json::json!([]));
+        assert_eq!(head(&file), Ok(tested.clone()));
+        // A scope gap or an unclassified path that names no unit and no file is incomplete.
+        for kind in ["scope-gap", "unclassified-path"] {
+            let file = write(None, gap(kind, None, None));
+            assert_eq!(head(&file), Err(PreviousHeadError::Incomplete), "{kind}");
         }
-        // A gap that names a unit or a path, and any other issue, widens nothing.
-        let narrow = serde_json::json!([
-            {"kind": "scope-gap", "unit_id": "unit-001", "path": null},
-            {"kind": "scope-gap", "unit_id": null, "path": "src/a.rs"},
-            {"kind": "build-failed", "unit_id": null, "path": null},
-        ]);
-        let found = read(Some(&first), None, narrow);
+        // A gap that names a unit or a file, and any other issue, leaves the record complete.
+        for issues in [
+            gap("scope-gap", Some("unit-001"), None),
+            gap("scope-gap", None, Some("src/a.rs")),
+            gap("scope-gap", None, Some("scratch.txt")),
+            gap("build-failed", None, None),
+        ] {
+            let file = write(None, issues.clone());
+            assert_eq!(head(&file), Ok(tested.clone()), "{issues}");
+        }
+        // The record of the incomplete run no longer widens the diff of the failures run.
+        let file = write(Some(&["entry", "precheck"]), serde_json::json!([]));
+        let found = selection_redecide_read(root, &file, &tested, None);
         assert!(found.issues.is_empty(), "{:?}", found.issues);
-        assert_eq!(found.selection_base, None);
+        assert_eq!(filters(&found.reruns), ["c::"]);
+    }
+
+    #[test]
+    fn selection_previous_record_head_reports_each_reason() {
+        let (_holder, config) = selection_ledger_config();
+        let repo = TempDir::new().unwrap();
+        let root = repo.path();
+        selection_ledger_git(root, &config, &["init", "-q"]);
+        let head = |file: &Path| previous_record_head(root, file, None);
+        let missing = root.join(".dev/pipeline/test-runs/none/run.json");
+        assert!(matches!(
+            head(&missing),
+            Err(PreviousHeadError::Unreadable(_))
+        ));
+        // A record that is no JSON object is unreadable, and one without a head has none.
+        for record in [
+            serde_json::json!([]),
+            serde_json::json!("text"),
+            serde_json::json!(7),
+        ] {
+            let file = selection_write_record(root, ".dev/pipeline/test-runs/r1/run.json", &record);
+            assert!(
+                matches!(head(&file), Err(PreviousHeadError::Unreadable(_))),
+                "{record}"
+            );
+        }
+        for record in [
+            serde_json::json!({"schema_version": 9}),
+            serde_json::json!({"head": null}),
+            serde_json::json!({"head": 7}),
+            serde_json::json!({"head": ""}),
+        ] {
+            let file = selection_write_record(root, ".dev/pipeline/test-runs/r1/run.json", &record);
+            assert_eq!(head(&file), Err(PreviousHeadError::NoHead), "{record}");
+        }
+        // A record outside every test-runs directory is not read.
+        let outside = selection_write_record(root, "elsewhere/run.json", &serde_json::json!({}));
+        assert!(matches!(
+            head(&outside),
+            Err(PreviousHeadError::Unreadable(_))
+        ));
     }
 
     #[test]
@@ -8583,7 +10444,8 @@ mod tests {
         std::fs::write(root.join("src/a.rs"), changed.replace("    3\n", "    5\n")).unwrap();
         let head = commit();
         let select = || {
-            let selection = select_code_changes(root, &graph, &base, &head, "", &[], false, false);
+            let selection =
+                select_code_changes(root, &graph, &base, &head, "", &[], false, false, false);
             assert!(selection.issues.is_empty(), "{selection:?}");
             selection.units
         };
@@ -10268,6 +12130,53 @@ mod tests {
     }
 
     #[test]
+    fn selection_run_with_claims_excludes_every_member_claims_file() {
+        let (dir, base, _) = selection_read_document_repo();
+        let root = dir.path();
+        let prompt = root.join("alpha.prompt.md");
+        std::fs::write(&prompt, "## Tasks\n- [ ] alpha - documents\n").unwrap();
+        // The head also changes the claims tables of two other plans.
+        let claims = [".dev/plans/one.claims.md", ".dev/plans/two.claims.md"];
+        std::fs::create_dir_all(root.join(".dev/plans")).unwrap();
+        for path in claims {
+            std::fs::write(root.join(path), "| claim |\n").unwrap();
+        }
+        selection_doc_units_git(root, &["add", "-A"]);
+        selection_doc_units_git(root, &["commit", "-q", "-m", "claims of two plans"]);
+        let head = selection_git_text(root, &["rev-parse", "HEAD"]).unwrap();
+        let request = SelectionRequest {
+            root,
+            mode: RunMode::Affected,
+            prompt: Some(&prompt),
+            task: None,
+            base: Some(&base),
+            head: Some(&head),
+            previous: None,
+        };
+        // A claims table that the selection does not leave out is a changed path that no test reads.
+        let reported = |selection: &Selection, path: &str| {
+            selection.notes.iter().any(|note| note.path == path)
+        };
+        let plain = run_selection(&request);
+        for path in claims {
+            assert!(reported(&plain, path), "{path}: {plain:?}");
+        }
+        let extra: Vec<PathBuf> = claims.iter().map(PathBuf::from).collect();
+        let shared = run_selection_with_claims(&request, &extra);
+        for path in claims {
+            assert!(!reported(&shared, path), "{path}: {shared:?}");
+        }
+        assert_eq!(
+            shared.units.len(),
+            plain.units.len(),
+            "the claims tables select no unit"
+        );
+        // An empty list is the selection of a single plan.
+        let same = run_selection_with_claims(&request, &[]);
+        assert_eq!(format!("{same:?}"), format!("{plain:?}"));
+    }
+
+    #[test]
     fn selection_document_read_by_a_target_gets_cargo_and_documentation_units() {
         let (dir, base, head) = selection_read_document_repo();
         let root = dir.path();
@@ -10288,13 +12197,22 @@ mod tests {
                 previous: None,
             });
             assert!(selection.issues.is_empty(), "{selection:?}");
-            assert!(
-                selection
-                    .units
-                    .iter()
-                    .any(|unit| unit.kind == UnitKind::Test && unit.selector == "--lib"),
-                "{selection:?}"
-            );
+            let cargo = selection
+                .units
+                .iter()
+                .any(|unit| unit.kind == UnitKind::Test && unit.selector == "--lib");
+            if mode == RunMode::Affected {
+                assert!(cargo, "{selection:?}");
+            } else {
+                // A constant outside every function names no test, so the task mode leaves the
+                // document to the first finalize round, and the documentation units stay.
+                assert!(!cargo, "{selection:?}");
+                assert_eq!(
+                    selection_finalize_notes(&selection),
+                    ["docs/guide.md"],
+                    "{selection:?}"
+                );
+            }
             assert_eq!(
                 selection_doc_units_commands(&selection.units),
                 [
@@ -11527,6 +13445,112 @@ mod tests {
     }
 
     #[test]
+    fn selection_merge_declared_exact_joins_declared() {
+        let declared = cargo_tests::DECLARED_ACCEPTANCE_REASON;
+        let unit = selection_ledger_unit_of;
+        let wanted = unit("--lib", Some("test_run_"), &[], &[], declared);
+        let exact = unit(
+            "--lib",
+            Some("test_run_alpha"),
+            &["--exact"],
+            &[],
+            "direct caller x of changed function y",
+        );
+        // The order of the two units does not change the result.
+        for units in [
+            vec![wanted.clone(), exact.clone()],
+            vec![exact.clone(), wanted.clone()],
+        ] {
+            let units = selection_merge_declared(units, |_| true);
+            assert_eq!(units.len(), 1, "{units:?}");
+            assert_eq!(units[0].command, wanted.command);
+            assert_eq!(
+                units[0].reason,
+                format!("{declared}; direct caller x of changed function y")
+            );
+        }
+        // Two exact units join the same declared unit.
+        let second = unit("--lib", Some("test_run_beta"), &["--exact"], &[], "second");
+        let units = selection_merge_declared(vec![exact, wanted.clone(), second], |_| true);
+        assert_eq!(units.len(), 1, "{units:?}");
+        assert!(units[0].reason.ends_with("; second"), "{units:?}");
+    }
+
+    #[test]
+    fn selection_merge_declared_exact_ignored_declared_keeps_both() {
+        let declared = cargo_tests::DECLARED_ACCEPTANCE_REASON;
+        let unit = selection_ledger_unit_of;
+        let wanted = unit("--lib", Some("test_run_"), &["--ignored"], &[], declared);
+        let exact = unit("--lib", Some("test_run_alpha"), &["--exact"], &[], "x");
+        let units = selection_merge_declared(vec![wanted.clone(), exact.clone()], |_| true);
+        assert_eq!(units, [wanted, exact]);
+    }
+
+    #[test]
+    fn selection_merge_declared_exact_other_harness_keeps_both() {
+        let declared = cargo_tests::DECLARED_ACCEPTANCE_REASON;
+        let unit = selection_ledger_unit_of;
+        let wanted = unit(
+            "--lib",
+            Some("test_run_"),
+            &["--test-threads=1"],
+            &[],
+            declared,
+        );
+        let exact = unit("--lib", Some("test_run_alpha"), &["--exact"], &[], "x");
+        let units = selection_merge_declared(vec![wanted.clone(), exact.clone()], |_| true);
+        assert_eq!(units, [wanted, exact]);
+        // Another build or another target is no run of the same case either.
+        let wanted = unit("--lib", Some("test_run_"), &[], &[], declared);
+        for other in [
+            unit(
+                "--lib",
+                Some("test_run_alpha"),
+                &["--exact"],
+                &["--release"],
+                "x",
+            ),
+            unit("--bins", Some("test_run_alpha"), &["--exact"], &[], "x"),
+            unit("--lib", Some("other_alpha"), &["--exact"], &[], "x"),
+        ] {
+            let units = selection_merge_declared(vec![wanted.clone(), other.clone()], |_| true);
+            assert_eq!(units, [wanted.clone(), other]);
+        }
+    }
+
+    #[test]
+    fn selection_merge_declared_exact_ignored_exact_keeps_both() {
+        let declared = cargo_tests::DECLARED_ACCEPTANCE_REASON;
+        let unit = selection_ledger_unit_of;
+        let wanted = unit("--lib", Some("test_run_"), &[], &[], declared);
+        let exact = unit(
+            "--lib",
+            Some("test_run_alpha"),
+            &["--exact", "--ignored"],
+            &[],
+            "x",
+        );
+        let units = selection_merge_declared(vec![wanted.clone(), exact.clone()], |_| true);
+        assert_eq!(units, [wanted, exact]);
+    }
+
+    #[test]
+    fn selection_merge_declared_exact_previous_failure_keeps_both() {
+        let declared = cargo_tests::DECLARED_ACCEPTANCE_REASON;
+        let unit = selection_ledger_unit_of;
+        let wanted = unit("--lib", Some("test_run_"), &[], &[], declared);
+        let exact = unit(
+            "--lib",
+            Some("test_run_alpha"),
+            &["--exact"],
+            &[],
+            "previous failure unit-001",
+        );
+        let units = selection_merge_declared(vec![wanted.clone(), exact.clone()], |_| true);
+        assert_eq!(units, [wanted, exact]);
+    }
+
+    #[test]
     fn selection_ledger_declared_filter_without_a_certain_test_keeps_its_own_unit() {
         let (_holder, config) = selection_ledger_config();
         let repo = TempDir::new().unwrap();
@@ -11969,7 +13993,8 @@ mod tests {
         let counts = |context: &str| git(&["-c", context, "diff", "--numstat", &base, &head, "--"]);
         assert_ne!(counts("diff.context=3"), counts("diff.context=0"));
 
-        let mut selection = select_code_changes(root, &graph, &base, &head, "", &[], false, false);
+        let mut selection =
+            select_code_changes(root, &graph, &base, &head, "", &[], false, false, false);
         let diff = selection.diff.take().unwrap();
         selection_ledger_finish(root, &mut selection, RunMode::Task, diff);
         assert_eq!(filters(&selection.units), ["a::"]);
@@ -12263,66 +14288,6 @@ mod tests {
     const SELECTION_REDECIDE_B: &str = "cargo test -p alpha --lib b::";
 
     #[test]
-    fn selection_redecide_wider_base_lasts_while_the_selection_stays_incomplete() {
-        let (repo, commits) = selection_redecide_repo(&[(1, 1), (2, 1), (2, 2), (2, 2)]);
-        let root = repo.path();
-        let gap = serde_json::json!([{"kind": "scope-gap", "unit_id": null, "path": null}]);
-        let first = selection_redecide_run(
-            root,
-            &commits[1],
-            &commits[2],
-            serde_json::json!({"selection_base": commits[0], "issues": gap}),
-        );
-        assert_eq!(
-            selection_commands_of(&first.units),
-            [SELECTION_REDECIDE_A, SELECTION_REDECIDE_B]
-        );
-        assert_eq!(selection_issue_rows(&first.issues), []);
-        assert_eq!(first.selection_base.as_ref(), Some(&commits[0]));
-        // The next round reads the wider base from the record of the first one.
-        let second = selection_redecide_run(
-            root,
-            &commits[2],
-            &commits[3],
-            serde_json::json!({
-                "base": commits[1], "selection_base": first.selection_base, "issues": gap,
-            }),
-        );
-        assert_eq!(
-            selection_commands_of(&second.units),
-            [SELECTION_REDECIDE_A, SELECTION_REDECIDE_B]
-        );
-        assert_eq!(second.selection_base.as_ref(), Some(&commits[0]));
-        // Without such a gap the earlier selection is complete, so the base option stays.
-        let complete = selection_redecide_run(
-            root,
-            &commits[2],
-            &commits[3],
-            serde_json::json!({"selection_base": commits[0]}),
-        );
-        assert!(complete.units.is_empty(), "{complete:?}");
-        assert_eq!(complete.selection_base.as_ref(), Some(&commits[2]));
-        // A record with neither field keeps the base option and says so.
-        let neither = selection_redecide_run(
-            root,
-            &commits[1],
-            &commits[2],
-            serde_json::json!({"issues": gap}),
-        );
-        assert_eq!(
-            selection_commands_of(&neither.units),
-            [SELECTION_REDECIDE_B]
-        );
-        assert_eq!(neither.issues.len(), 1, "{neither:?}");
-        assert!(neither.issues[0]
-            .detail
-            .as_deref()
-            .unwrap()
-            .starts_with("ledger:"));
-        assert_eq!(neither.selection_base.as_ref(), Some(&commits[1]));
-    }
-
-    #[test]
     fn selection_redecide_carried_and_returned_paths_get_a_note_and_no_unit() {
         let (repo, commits) = selection_redecide_repo(&[(1, 1), (2, 1), (1, 2)]);
         let root = repo.path();
@@ -12357,21 +14322,6 @@ mod tests {
             [SELECTION_REDECIDE_A]
         );
         assert!(changed.notes.is_empty(), "{changed:?}");
-        // The fix returns `a` to its content at the wider base, so the wider diff leaves it out.
-        let returned = selection_redecide_run(
-            root,
-            &commits[1],
-            &commits[2],
-            serde_json::json!({
-                "selection_base": commits[0],
-                "issues": [{"kind": "scope-gap", "unit_id": null, "path": null}],
-            }),
-        );
-        assert_eq!(
-            selection_commands_of(&returned.units),
-            [SELECTION_REDECIDE_B]
-        );
-        assert_eq!(selection_ledger_note_paths(&returned), ["src/a.rs"]);
     }
 
     #[test]
@@ -12635,12 +14585,12 @@ mod tests {
     }
 
     #[test]
-    fn selection_widen_task_run_adds_the_target_beside_a_filtered_declared_command() {
+    fn selection_widen_task_run_leaves_a_changed_manifest_to_the_first_finalize_round() {
         let data = "[package]\nname=\"core\"\nversion=\"0.2.0\"\nedition=\"2021\"\n";
         let (repo, base, head) = selection_widen_repo(false, &[("core/Cargo.toml", data)]);
-        for (acceptance, reason) in [
-            ("cargo test -p core --lib module_case", "changed input"),
-            ("cargo test -p core --lib", "declared Acceptance filter"),
+        for acceptance in [
+            "cargo test -p core --lib module_case",
+            "cargo test -p core --lib",
         ] {
             let fields = format!("  - **Acceptance**: `{acceptance}`\n");
             let selection = selection_widen_run(repo.path(), RunMode::Task, &base, &head, &fields);
@@ -12649,12 +14599,15 @@ mod tests {
                 .iter()
                 .filter(|unit| unit.package.as_deref() == Some("core"))
                 .collect();
+            // The changed manifest no longer widens the task run to the package. Only the
+            // declared command runs, and the manifest waits for the first finalize round.
             assert_eq!(core.len(), 1, "{selection:?}");
-            assert_eq!(core[0].command, "cargo test -p core --lib");
-            assert!(core[0].reason.starts_with(reason), "{core:?}");
-            assert!(
-                core[0].reason.contains("declared Acceptance filter"),
-                "{core:?}"
+            assert_eq!(core[0].command, acceptance);
+            assert!(core[0].reason.contains("declared Acceptance"), "{core:?}");
+            assert_eq!(
+                selection_finalize_notes(&selection),
+                ["core/Cargo.toml"],
+                "{selection:?}"
             );
             assert_eq!(selection_issue_rows(&selection.issues), []);
         }
@@ -13403,8 +15356,17 @@ mod tests {
             .or_default()
             .insert(alpha_target());
         std::fs::write(dir.path().join("src/lib.rs"), root).unwrap();
-        let selection =
-            select_code_changes(dir.path(), &graph, &base, &head, "", &[], false, false);
+        let selection = select_code_changes(
+            dir.path(),
+            &graph,
+            &base,
+            &head,
+            "",
+            &[],
+            false,
+            false,
+            false,
+        );
         assert!(selection.issues.is_empty(), "{selection:?}");
         assert!(!selection.units.is_empty(), "{selection:?}");
         assert_eq!(
@@ -13418,8 +15380,17 @@ mod tests {
         // Where no unit at all stands for the documents, the gap stays and no note joins it.
         let (dir, graph, base, head) =
             selection_doc_units_repo(&configured, &[("README.md", "new\n")]);
-        let selection =
-            select_code_changes(dir.path(), &graph, &base, &head, "", &[], false, false);
+        let selection = select_code_changes(
+            dir.path(),
+            &graph,
+            &base,
+            &head,
+            "",
+            &[],
+            false,
+            false,
+            false,
+        );
         assert_eq!(selection.issues.len(), 1, "{selection:?}");
         assert_eq!(selection.notes, [], "{selection:?}");
     }
@@ -13593,7 +15564,8 @@ mod tests {
         git(&["config", "--local", "core.quotePath", "true"]);
         git(&["config", "--local", "diff.noprefix", "true"]);
 
-        let selection = select_code_changes(root, &graph, &base, &head, "", &[], false, false);
+        let selection =
+            select_code_changes(root, &graph, &base, &head, "", &[], false, false, false);
         assert!(selection.issues.is_empty(), "{selection:?}");
         let mut selected = filters(&selection.units);
         selected.sort();
