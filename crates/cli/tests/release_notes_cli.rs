@@ -1,12 +1,15 @@
 //! Hermetic production-dispatch probe for `gal release-notes`.
 //!
-//! Runs the real built `gal` binary (`env!("CARGO_BIN_EXE_gal")`) against a
+//! Runs the real built `gal` binary (through `common::gal_command!`) against a
 //! throwaway temp git repository this test builds from scratch. It never reads
 //! this repo's own tags or history — every commit and tag is created inside the
 //! temp directory the test controls.
 
 use std::path::Path;
 use std::process::Command;
+
+#[path = "common/mod.rs"]
+mod common;
 
 fn git_available() -> bool {
     Command::new("git").arg("--version").output().is_ok()
@@ -54,9 +57,8 @@ fn tag(repo: &Path, name: &str) {
 }
 
 fn run_release_notes(repo: &Path, extra: &[&str]) -> (bool, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command!("release-notes")
         .current_dir(repo)
-        .arg("release-notes")
         .args(extra)
         .output()
         .expect("failed to spawn gal binary");

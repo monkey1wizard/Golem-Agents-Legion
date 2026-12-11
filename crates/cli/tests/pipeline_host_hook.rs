@@ -1,11 +1,9 @@
 use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::Write,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{fs, io::Write, path::Path, process::Stdio};
 use tempfile::TempDir;
+
+#[path = "common/mod.rs"]
+mod common;
 
 fn hash_file(path: &Path) -> String {
     let bytes = fs::read(path).unwrap();
@@ -15,8 +13,8 @@ fn hash_file(path: &Path) -> String {
 }
 
 fn invoke(data: &TempDir, event: &str, body: &str) -> serde_json::Value {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gal"))
-        .args(["pipeline-host-hook", event])
+    let mut child = common::gal_command!("pipeline-host-hook")
+        .arg(event)
         .env("PLUGIN_DATA", data.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -38,8 +36,8 @@ fn invoke_raw(
     event: &str,
     body: &[u8],
 ) -> (std::process::ExitStatus, Vec<u8>, Vec<u8>) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gal"))
-        .args(["pipeline-host-hook", event])
+    let mut child = common::gal_command!("pipeline-host-hook")
+        .arg(event)
         .env("PLUGIN_DATA", data.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -137,7 +135,7 @@ fn test_exact_state_sequence_denials_and_unchanged_protected_file_hashes() {
     let parser_data = TempDir::new().unwrap();
     let mut action_parts = action.split_whitespace();
     assert_eq!(action_parts.next(), Some("gal"));
-    let parser_output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let parser_output = common::gal_command!(action_parts.next().unwrap())
         .args(action_parts)
         .current_dir(repo.path())
         .env("PLUGIN_DATA", parser_data.path())
@@ -208,7 +206,7 @@ fn test_exact_state_sequence_denials_and_unchanged_protected_file_hashes() {
     // prompt, but it must not fail the host-continuation gate.
     let mut action_parts = action.split_whitespace();
     assert_eq!(action_parts.next(), Some("gal"));
-    let guarded_output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let guarded_output = common::gal_command!(action_parts.next().unwrap())
         .args(action_parts)
         .current_dir(repo.path())
         .env("PLUGIN_DATA", data.path())

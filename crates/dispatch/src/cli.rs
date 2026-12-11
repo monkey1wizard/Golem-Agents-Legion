@@ -186,7 +186,7 @@ pub fn parse_args(args: &[String]) -> Result<DispatchArgs, CliParseError> {
             other if other.starts_with('-') => {
                 return Err(CliParseError::UnknownFlag(other.to_string()));
             }
-            _ => {} // positional args ignored for now
+            _ => {} // positional args are ignored
         }
         i += 1;
     }

@@ -12,6 +12,9 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "common/mod.rs"]
+mod common;
+
 struct Fixture {
     repo: tempfile::TempDir,
     input: Value,
@@ -43,8 +46,8 @@ impl Fixture {
 
     fn call(&self, text: &str) -> Output {
         fs::write(self.repo.path().join("correction.json"), text).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_gal"))
-            .args(["usage", "correction", "--input", "correction.json"])
+        common::gal_command!("usage")
+            .args(["correction", "--input", "correction.json"])
             .current_dir(self.repo.path())
             .output()
             .unwrap()
@@ -761,8 +764,8 @@ fn correction_uses_repository_register_when_invoked_from_a_subdirectory() {
     let first = fixture.register();
     let subdirectory = fixture.repo.path().join("nested");
     fs::create_dir(&subdirectory).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
-        .args(["usage", "correction", "--input", "../correction.json"])
+    let output = common::gal_command!("usage")
+        .args(["correction", "--input", "../correction.json"])
         .current_dir(subdirectory)
         .output()
         .unwrap();
@@ -802,8 +805,8 @@ fn correction_rejects_missing_extra_and_duplicate_options() {
             "unneeded-run",
         ],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
-            .args(args)
+        let output = common::gal_command!(args[0])
+            .args(&args[1..])
             .current_dir(fixture.repo.path())
             .output()
             .unwrap();

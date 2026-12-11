@@ -1,5 +1,8 @@
 use pipeline::report::{EvidenceRecord, EvidenceStore};
 
+#[path = "common/mod.rs"]
+mod common;
+
 #[test]
 fn receipt_verifier_calls_are_confined_to_collection_and_self_verification() {
     fn test_module_end(source: &str, start: usize) -> usize {
@@ -81,12 +84,40 @@ fn receipt_verifier_calls_are_confined_to_collection_and_self_verification() {
         }
         panic!("unterminated test module")
     }
+    /// True when `path` is `<module>.rs` or a file directly inside the `<module>/` directory.
+    fn in_module(path: &std::path::Path, module: &str) -> bool {
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        let parent = path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str());
+        (stem == Some(module) && parent != Some(module)) || parent == Some(module)
+    }
+    /// True when `path` is `<module>/<name>.rs` and `<module>.rs` declares it as
+    /// `#[cfg(test)] mod <name>;`. Such a file is a test module that lives in its own file.
+    fn is_test_module_file(path: &std::path::Path) -> bool {
+        let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            return false;
+        };
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Ok(owner) = std::fs::read_to_string(parent.with_extension("rs")) else {
+            return false;
+        };
+        owner
+            .replace("\r\n", "\n")
+            .contains(&format!("#[cfg(test)]\nmod {name};"))
+    }
     fn scan(dir: &std::path::Path, needle: &str) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 scan(&path, needle);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
+                if is_test_module_file(&path) {
+                    continue;
+                }
                 let source = std::fs::read_to_string(&path)
                     .unwrap()
                     .replace("\r\n", "\n");
@@ -98,6 +129,11 @@ fn receipt_verifier_calls_are_confined_to_collection_and_self_verification() {
                         continue;
                     }
                     let prefix = &source[..offset];
+                    // A line comment may name the verifier.
+                    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+                    if source[line_start..].trim_start().starts_with("//") {
+                        continue;
+                    }
                     let function = prefix
                         .rsplit_once("fn ")
                         .map(|(_, name)| name)
@@ -106,13 +142,23 @@ fn receipt_verifier_calls_are_confined_to_collection_and_self_verification() {
                         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                         .next()
                         .unwrap_or("");
-                    let file = path.file_name().unwrap().to_string_lossy();
-                    let declaration =
-                        prefix.trim_end().ends_with("fn") && file == "finalize_check.rs";
-                    let self_check = file == "finalize_check.rs" && function == "bind_receipt";
-                    let collector = file == "report_capture.rs" && function == "verify";
+                    let declaration = prefix.trim_end().ends_with("fn")
+                        && (in_module(&path, "finalize_check")
+                            || in_module(&path, "report_capture"));
+                    let self_check = in_module(&path, "finalize_check")
+                        && (function == "bind_receipt" || function == "bind_receipt_for_finalize");
+                    let collector = in_module(&path, "report_capture")
+                        && (function == "verify" || function == "verify_by");
+                    // The two wrappers of the envelope verifier only forward to the policy entry.
+                    let wrapper = in_module(&path, "report_capture")
+                        && path
+                            .file_name()
+                            .is_some_and(|name| name == "receipt_envelope.rs")
+                        && (function == "verify_receipt_envelope"
+                            || function == "verify_receipt_envelope_for_finalize")
+                        && source[offset..].starts_with(&format!("{needle}_by("));
                     assert!(
-                        declaration || self_check || collector,
+                        declaration || self_check || collector || wrapper,
                         "receipt verifier bypass in {} near byte {offset}",
                         path.display()
                     );
@@ -134,6 +180,48 @@ fn receipt_verifier_calls_are_confined_to_collection_and_self_verification() {
     assert!(std::panic::catch_unwind(|| scan(bypass.path(), &needle)).is_err());
     std::fs::write(bypass.path().join("bypass.rs"), format!("#[cfg(test)]\nmod tests {{ fn case() {{ {needle}(); }} }}\nfn bypass() {{ {needle}(); }}")).unwrap();
     assert!(std::panic::catch_unwind(|| scan(bypass.path(), &needle)).is_err());
+
+    // Each case writes one file under a directory of its own.
+    let scan_case = |directory: &str, file: &str, source: String| {
+        let root = tempfile::tempdir().unwrap();
+        let module = root.path().join(directory);
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(module.join(file), source).unwrap();
+        let needle = needle.clone();
+        std::panic::catch_unwind(|| scan(root.path(), &needle)).is_err()
+    };
+    assert!(
+        scan_case(
+            "report_capture",
+            "other.rs",
+            format!("fn other() {{ {needle}_by(); }}")
+        ),
+        "a collector call outside verify and verify_by must panic"
+    );
+    assert!(
+        scan_case(
+            "finalize_check",
+            "other.rs",
+            format!("fn other() {{ {needle}_for_finalize(); }}")
+        ),
+        "a finalize call outside the self check must panic"
+    );
+    assert!(
+        scan_case(
+            "report_capture",
+            "receipt_envelope.rs",
+            format!("fn {needle}() {{ {needle}_for_finalize(); }}")
+        ),
+        "a wrapper may forward only to the by entry"
+    );
+    assert!(
+        !scan_case(
+            "report_capture",
+            "other.rs",
+            format!("// {needle} is named here\nfn other() {{}}")
+        ),
+        "a line comment that names the verifier must pass"
+    );
 }
 use serde_json::json;
 use std::{
@@ -201,8 +289,8 @@ impl Fixture {
         Self { repo }
     }
     fn call(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
-            .args(args)
+        common::gal_command_at!(common::cargo_built_gal_exe(), args[0])
+            .args(&args[1..])
             .current_dir(self.repo.path())
             .output()
             .unwrap()
@@ -393,10 +481,10 @@ fn fresh_guarded_refusal_leaves_no_pipeline_or_operation_records() {
         if let Some(scope) = existing_scope {
             fs::create_dir_all(fixture.repo.path().join(".dev/pipeline").join(scope)).unwrap();
         }
-        let refusal = Command::new(env!("CARGO_BIN_EXE_gal"))
+        let refusal = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
             .current_dir(fixture.repo.path())
             .env("PLUGIN_DATA", plugin.path())
-            .args(["pipeline", "--require-codex-stop-v1", &prompt])
+            .args(["--require-codex-stop-v1", &prompt])
             .output()
             .unwrap();
         assert!(!refusal.status.success());
@@ -428,10 +516,10 @@ fn pipeline_terminal_observation_early_refusal() {
     let preflight = fixture.call(&["pipeline-preflight", &prompt]);
     check(&preflight);
     let operation = field(&preflight, "operation_id");
-    let refusal = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let refusal = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(fixture.repo.path())
         .env_remove("PLUGIN_DATA")
-        .args(["pipeline", "--require-codex-stop-v1", &prompt])
+        .args(["--require-codex-stop-v1", &prompt])
         .output()
         .unwrap();
     assert!(!refusal.status.success());
@@ -466,10 +554,10 @@ fn host_hook_refusal_records_transition_without_changing_output() {
     let prompt = fixture.pipeline_prompt();
     check(&fixture.call(&["pipeline-preflight", &prompt]));
     let plugin = tempfile::tempdir().unwrap();
-    let mut process = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let mut process = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline-host-hook")
         .current_dir(fixture.repo.path())
         .env("PLUGIN_DATA", plugin.path())
-        .args(["pipeline-host-hook", "pre-tool-use"])
+        .args(["pre-tool-use"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -529,7 +617,7 @@ fn pipeline_terminal_observation_guarded_transition() {
     let worktree = fs::canonicalize(fixture.repo.path()).unwrap();
     let hash = pipeline::usage::digest_bytes(&fs::read(fixture.repo.path().join(&prompt)).unwrap());
     let executable_hash =
-        pipeline::usage::digest_bytes(&fs::read(env!("CARGO_BIN_EXE_gal")).unwrap());
+        pipeline::usage::digest_bytes(&fs::read(common::cargo_built_gal_path()).unwrap());
     let expires = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -540,11 +628,11 @@ fn pipeline_terminal_observation_guarded_transition() {
     let scope = fixture.repo.path().join(".dev/pipeline/capture");
     fs::create_dir_all(&scope).unwrap();
     fs::write(scope.join("codex-hook-grant.json"), json!({"session_id":"session","turn_id":"turn","worktree":worktree,"prompt_hash":hash,"generation":1,"nonce_digest":pipeline::usage::digest_bytes(b"nonce"),"handler_digest":"handler","expires":expires}).to_string()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(fixture.repo.path())
         .env("PLUGIN_DATA", plugin.path())
         .env("GAL_PINNED_EXECUTABLE_SHA256", executable_hash)
-        .args(["pipeline", "--require-codex-stop-v1", &prompt])
+        .args(["--require-codex-stop-v1", &prompt])
         .output()
         .unwrap();
     check(&output);
@@ -1672,10 +1760,9 @@ fn legacy_plan_repo() -> tempfile::TempDir {
 }
 
 fn archive_legacy_plan(repo: &std::path::Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_gal"))
+    common::gal_command_at!(common::cargo_built_gal_exe(), "finalize-check")
         .current_dir(repo)
         .args([
-            "finalize-check",
             ".dev/plans/legacy.prompt.md",
             "--archive",
             "--run",
@@ -1735,10 +1822,9 @@ fn closure_legacy_marker_rebuild() {
             let id = pipeline::usage::digest_bytes(&bytes);
             fs::write(archive.join("proofs").join(format!("{id}.json")), bytes).unwrap();
         }
-        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        let output = common::gal_command_at!(common::cargo_built_gal_exe(), "usage")
             .current_dir(repo.path())
             .args([
-                "usage",
                 "begin",
                 "--phase",
                 "planning",
@@ -1778,9 +1864,9 @@ fn evidence_record_count(repo: &std::path::Path) -> usize {
 fn capture_target_closure() {
     let repo = archived_closure_repo();
     let gal = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
+        common::gal_command_at!(common::cargo_built_gal_exe(), args[0])
             .current_dir(repo.path())
-            .args(args)
+            .args(&args[1..])
             .output()
             .unwrap()
     };
@@ -2102,9 +2188,7 @@ fn publish_verified_termination(fixture: &Fixture) {
         let text = path.to_string_lossy().replace('\\', "/");
         text.strip_prefix("//?/").unwrap_or(&text).to_owned()
     };
-    let executable = std::path::PathBuf::from(env!("CARGO_BIN_EXE_gal"))
-        .canonicalize()
-        .unwrap();
+    let executable = common::cargo_built_gal_path().canonicalize().unwrap();
     let binding = pipeline::coordinator::ExecutionBinding {
         version: pipeline::coordinator::ExecutionBinding::VERSION,
         binding_scope: "standalone".into(),

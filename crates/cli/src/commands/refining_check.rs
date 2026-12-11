@@ -1,9 +1,10 @@
 //! `gal refining-check` - source-plan structure receipt.
 
-use super::dispatch::resolve_receipt_path;
-use super::finalize_check::{split_md_row, CheckOutcome, CheckState, Receipt};
-use super::test_plan_table::{covered_task_ids, scan_test_plan_rows};
+use super::finalize_check::ReceiptExitCode;
 use gal_engine::ExitCode;
+use pipeline::receipt::test_plan_table::{covered_task_ids, scan_test_plan_rows};
+use pipeline::receipt::{split_md_row, CheckOutcome, CheckState, Receipt};
+use pipeline::support::receipt_path::resolve_receipt_path;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         match arg.as_str() {
             "--receipt" => {
                 let value = it.next().ok_or("--receipt requires a path")?;
-                super::dispatch::reject_tracked_receipt_path(
+                pipeline::support::receipt_path::reject_tracked_receipt_path(
                     value,
                     &std::env::current_dir().map_err(|e| e.to_string())?,
                 )?;
@@ -122,7 +123,7 @@ fn task_ids(tasks: &str) -> (Vec<String>, Vec<String>) {
         }
         if let Some(task) = pipeline::task_spec::parse_plan_task_bullet(line) {
             ids.push(task.id.to_string());
-        } else if super::pipeline_preflight::is_malformed_task_bullet(line) {
+        } else if pipeline::prompt_checks::is_malformed_task_bullet(line) {
             malformed.push(t.to_string());
         }
     }
@@ -227,7 +228,7 @@ fn task_blocks(tasks: &str) -> Vec<(String, String)> {
         if let Some(task) = pipeline::task_spec::parse_plan_task_bullet(line) {
             blocks.push((task.id.to_string(), format!("{t}\n")));
             current = true;
-        } else if super::pipeline_preflight::is_malformed_task_bullet(line) {
+        } else if pipeline::prompt_checks::is_malformed_task_bullet(line) {
             current = false;
         } else if current {
             let Some((_, text)) = blocks.last_mut() else {
@@ -289,7 +290,8 @@ pub(crate) fn test_plan_coverage_outcome(
     plan_text: &str,
     declared_task_ids: &[String],
 ) -> CheckOutcome {
-    if let Some(mut check) = super::test_plan_table::criterion_contract_check(plan_text) {
+    if let Some(mut check) = pipeline::receipt::test_plan_table::criterion_contract_check(plan_text)
+    {
         check.name = "test-plan-coverage".into();
         return check;
     }
@@ -398,7 +400,7 @@ pub(crate) fn test_plan_coverage_outcome(
 /// that row's Description must carry non-empty text after the literal label
 /// `Why manual:`. Locates `Type` and `Description` by header cell name.
 fn manual_limit_outcome(plan_text: &str) -> CheckOutcome {
-    if super::test_plan_table::has_criteria_column(plan_text) {
+    if pipeline::receipt::test_plan_table::has_criteria_column(plan_text) {
         let mut manual = Vec::new();
         let mut unexplained = Vec::new();
         for row in scan_test_plan_rows(plan_text)
@@ -722,7 +724,8 @@ fn task_blocks_with_acceptance(plan_text: &str) -> Vec<PendingTask> {
                 // The Files parser below reports the same defect.
                 Err(_) => String::new(),
             };
-            let acceptance = super::cargo_test_commands::task_commands(&block, "Acceptance");
+            let acceptance =
+                ::test_engine::cargo_test_commands::task_commands(&block, "Acceptance");
             let files = pipeline::task_spec::parse_plan_task_files(plan_text, task.id)
                 .map_err(|error| error.to_string());
             Some((task.id.to_string(), acceptance, files))
@@ -987,7 +990,7 @@ fn target_owns_source(
 }
 
 fn command_covers_package(
-    command: &super::cargo_test_commands::CargoTestCommand,
+    command: &::test_engine::cargo_test_commands::CargoTestCommand,
     package: &CargoPackageRoot,
     source: &Path,
     require_unit: bool,
@@ -1060,7 +1063,7 @@ fn acceptance_scope_outcome(plan_text: &str, repo_root: &Path) -> CheckOutcome {
     let blocks = task_blocks_with_acceptance(plan_text);
     let mut violations = Vec::new();
     for (task_id, acceptance, files) in &blocks {
-        if let Err(error) = super::cargo_test_commands::parse_acceptance(acceptance) {
+        if let Err(error) = ::test_engine::cargo_test_commands::parse_acceptance(acceptance) {
             violations.push(format!(
                 "{task_id}: invalid cargo test command selecting package: {error}"
             ));
@@ -1122,7 +1125,8 @@ fn acceptance_scope_outcome(plan_text: &str, repo_root: &Path) -> CheckOutcome {
             .filter(|path| is_crate_source_path(path))
             .cloned()
             .collect();
-        let commands = super::cargo_test_commands::parse_acceptance(acceptance).unwrap_or_default();
+        let commands =
+            ::test_engine::cargo_test_commands::parse_acceptance(acceptance).unwrap_or_default();
         for command in &commands {
             for name in &command.packages {
                 if !packages.iter().any(|p| &p.name == name && !p.id.is_empty()) {
@@ -1431,15 +1435,16 @@ fn run_checks(plan_text: &str, repo_root: &Path) -> Vec<CheckOutcome> {
     let tasks = section_text(plan_text, "## Tasks").unwrap_or_default();
     let test_plan = section_text(plan_text, "## Test Plan").unwrap_or_default();
     let (tasks_ids, malformed_tasks) = task_ids(&tasks);
-    let (tests_ids, malformed_tests) = if super::test_plan_table::has_criteria_column(plan_text) {
-        let exact = Regex::new(r"^TP-[0-9]{2}$").unwrap();
-        scan_test_plan_rows(plan_text)
-            .into_iter()
-            .map(|row| row.id_cell)
-            .partition(|id| exact.is_match(id))
-    } else {
-        tp_ids(&test_plan)
-    };
+    let (tests_ids, malformed_tests) =
+        if pipeline::receipt::test_plan_table::has_criteria_column(plan_text) {
+            let exact = Regex::new(r"^TP-[0-9]{2}$").unwrap();
+            scan_test_plan_rows(plan_text)
+                .into_iter()
+                .map(|row| row.id_cell)
+                .partition(|id| exact.is_match(id))
+        } else {
+            tp_ids(&test_plan)
+        };
     let task_dupes = dupes(&tasks_ids);
     let test_dupes = dupes(&tests_ids);
     let missing_paths: Vec<String> = referenced_paths(&tasks)
@@ -1501,7 +1506,7 @@ fn run_checks(plan_text: &str, repo_root: &Path) -> Vec<CheckOutcome> {
             },
         ),
     ];
-    if let Some(check) = super::test_plan_table::criterion_contract_check(plan_text) {
+    if let Some(check) = pipeline::receipt::test_plan_table::criterion_contract_check(plan_text) {
         checks.push(check);
     }
     checks.extend(super::documentation_verification::refining_baseline_checks(
@@ -1583,18 +1588,19 @@ pub(crate) fn cmd_refining_check(args: &[String]) -> ExitCode {
     }
     let receipt = Receipt { checks };
 
-    let body = match super::finalize_check::receipt_envelope(None, Some(&parsed.target)) {
+    let body = match super::report_capture::receipt_envelope(None, Some(&parsed.target)) {
         Ok(envelope) => {
             let rendered = format!(
                 "{}{}",
                 render_receipt(&receipt),
-                super::finalize_check::render_repair_dispositions_for_target(
+                super::finalize_check::render_repair_dispositions_for_target_with(
                     &receipt.checks,
                     "refining",
                     "default",
                     &parsed.target,
                     &raw,
-                    None
+                    None,
+                    Some(&|check, bytes, _target| repair_check_passes(check, bytes))
                 )
             );
             match super::finalize_check::bind_receipt(rendered, &envelope) {
@@ -1615,7 +1621,7 @@ pub(crate) fn cmd_refining_check(args: &[String]) -> ExitCode {
         "default",
         &parsed.receipt,
         &body,
-        super::dispatch::resolve_scope(&parsed.target)
+        crate::commands::run_state::plan_input::resolve_scope(&parsed.target)
             .ok()
             .as_deref(),
         || {
@@ -1644,6 +1650,22 @@ pub(crate) fn cmd_refining_check(args: &[String]) -> ExitCode {
         parsed.receipt.display()
     );
     receipt.exit_code()
+}
+
+/// Rerun the refining gate's own check on candidate bytes for the format repair. `false` when the bytes are
+/// not UTF-8 or the check is not one this gate repairs.
+pub(crate) fn repair_check_passes(check: &str, bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let outcome = match check {
+        "id-well-formed" => id_well_formed_outcome(text),
+        "test-plan-coverage" => test_plan_coverage_for_plan(text),
+        "owner-acceptance" => owner_acceptance_outcome(text),
+        "preconditions" => preconditions_outcome(text),
+        _ => return false,
+    };
+    outcome.state == CheckState::Pass
 }
 
 #[cfg(test)]
@@ -1969,13 +1991,14 @@ mod tests {
         let text = format!(
             "{}{}",
             render_receipt(&receipt),
-            crate::commands::finalize_check::render_repair_dispositions_for_target(
+            crate::commands::finalize_check::render_repair_dispositions_for_target_with(
                 &receipt.checks,
                 "refining",
                 "default",
                 &target,
                 plan.as_bytes(),
                 None,
+                Some(&|check, bytes, _target| repair_check_passes(check, bytes)),
             )
         );
         let row = text

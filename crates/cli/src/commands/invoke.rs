@@ -319,13 +319,13 @@ pub(crate) fn cmd_invoke(args: &[String]) -> ExitCode {
     let run_id = run
         .or_else(|| {
             plan_path.as_deref().and_then(|path| {
-                super::pipeline_preflight::read_pin(path)
+                crate::commands::run_state::preflight_pin::read_pin(path)
                     .ok()
                     .map(|pin| pin.run_id)
             })
         })
         .unwrap_or_else(|| format!("standalone-{invocation_id}"));
-    if let Ok(common_dir) = super::usage::git_common_dir_in(&workdir) {
+    if let Ok(common_dir) = pipeline::support::git_dir::git_common_dir_in(&workdir) {
         if let Err(error) = super::usage_capture::expect_attempt(
             &common_dir,
             &workdir,
@@ -344,7 +344,7 @@ pub(crate) fn cmd_invoke(args: &[String]) -> ExitCode {
         .as_ref()
         .map(|outcome| &outcome.result.usage)
         .unwrap_or(&unavailable_usage);
-    match super::usage::git_common_dir_in(&workdir) {
+    match pipeline::support::git_dir::git_common_dir_in(&workdir) {
         Ok(common_dir) => {
             if let Err(error) = super::usage_capture::capture_native(
                 &common_dir,

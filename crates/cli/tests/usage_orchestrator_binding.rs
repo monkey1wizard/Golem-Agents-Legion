@@ -11,7 +11,6 @@ use std::process::{Command, Output};
 use tempfile::{tempdir, TempDir};
 
 mod common;
-use common::test_gal_exe;
 
 #[path = "../src/commands/usage_capture.rs"]
 #[allow(dead_code)]
@@ -90,10 +89,10 @@ impl Fixture {
     }
 
     fn gal(&self, args: &[&str]) -> Output {
-        Command::new(test_gal_exe())
+        common::gal_command!(args[0])
             .current_dir(self.repo.path())
             .env("CODEX_HOME", self.codex_home.path())
-            .args(args)
+            .args(&args[1..])
             .output()
             .expect("gal binary runs")
     }

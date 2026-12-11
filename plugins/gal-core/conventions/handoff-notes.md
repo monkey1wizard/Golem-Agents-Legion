@@ -99,7 +99,7 @@ finalize is interruptible and resumable without repeating destructive steps. It 
 #### Interrupted Phase — finalize / [ACCEPTANCE | REVIEW | RELEASE | MERGE | TEARDOWN | CLOSE]
 
 - Status: OPEN | RESOLVED
-- Mode: worktree-branch | already-on-main
+- Mode: worktree-branch | worktree-detached | already-on-main
 - Merge state: not-started | merged | not-applicable
 - Resume action: <exact next step>
 ```
@@ -108,6 +108,7 @@ Resume rules:
 
 - Every finalize stop leaves one `OPEN` marker, and its `Resume action` is `/gal finalize`. Never resume by restarting the ordinary pipeline on a `DONE` prompt.
 - After a successful merge, set `Merge state: merged`. On resume with `Merge state: merged`, never re-merge; continue only teardown / close.
+- In `worktree-detached` mode with `Merge state: merged` after an `update-ref` landing, before any Sequence 5 commit exists, the resume first redoes the step that moves the main working tree to the integration tip when its HEAD is not the integration tip and, with `.jj`, `@-` is not either. If an unbookmarked Sequence 5 commit already exists under `.jj`, run `jj bookmark set <integration> -r @-` or stop instead of running `jj new <integration>`. That step is idempotent.
 - Because plan-file deletion is the final step, the marker lives in the prompt until close completes; a resume always has a marker to read.
 - Clear the marker (`Status: RESOLVED`) only when the phase's own completion condition is met.
 - On resume, run the Owner Acceptance check first, then refresh every applicable finalize gate.

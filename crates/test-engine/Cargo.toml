@@ -1,0 +1,41 @@
+[package]
+name = "test-engine"
+version = "0.1.0"
+edition = "2021"
+description = "GAL test engine — test selection, build, unit runs, capacity and evidence behind `gal test-run`."
+license = "MIT"
+repository = "https://github.com/monkey1wizard/golem-agents-legion"
+
+[lib]
+name = "test_engine"
+path = "src/lib.rs"
+
+[features]
+# Compiles the items that only the tests of the crates above this one use, because `cfg(test)`
+# of this crate is off when another crate runs its tests.
+test-support = []
+
+[dependencies]
+gal-foundation = { path = "../gal-foundation" }
+dispatch = { path = "../dispatch" }
+pipeline = { path = "../pipeline" }
+serde_json = "1.0"
+dirs = "5"
+regex = "1.0"
+sha2 = "0.10"
+fs2 = "0.4"
+wait-timeout = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"

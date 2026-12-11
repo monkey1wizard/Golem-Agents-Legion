@@ -6,13 +6,17 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const checker = resolve("tools/writing/check-recurring.mjs");
+// gal test-run sets its own range, which names commits that no fixture repository holds.
+const fixtureEnv = { ...process.env };
+delete fixtureEnv.GAL_TEST_RUN_BASE;
+delete fixtureEnv.GAL_TEST_RUN_HEAD;
 function fixture(fn) {
   const cwd = mkdtempSync(join(tmpdir(), "recurring-"));
   const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   try {
     git("init", "-q"); git("config", "core.hooksPath", join(cwd, "no-hooks")); git("config", "user.email", "test@example.com"); git("config", "user.name", "Test");
     const commit = (text) => { writeFileSync(join(cwd, "sample.md"), text); git("add", "-A"); git("commit", "-qm", "fixture"); return git("rev-parse", "HEAD"); };
-    const run = (...args) => spawnSync(process.execPath, [checker, ...args], { cwd, encoding: "utf8" });
+    const run = (...args) => spawnSync(process.execPath, [checker, ...args], { cwd, encoding: "utf8", env: fixtureEnv });
     fn({ cwd, git, commit, run });
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 }
@@ -63,6 +67,18 @@ test("only added lines are checked, including edits and deletions", () => {
   });
 });
 
+test("the gal test-run range comes from the environment", () => {
+  fixture(({ cwd, commit }) => {
+    const base = commit("old\n"); const head = commit("new; text\n"); commit("later\n");
+    const env = (extra) => ({ ...fixtureEnv, ...extra });
+    const run = (extra, ...args) => spawnSync(process.execPath, [checker, ...args], { cwd, encoding: "utf8", env: env(extra) });
+    const ranged = run({ GAL_TEST_RUN_BASE: base, GAL_TEST_RUN_HEAD: head });
+    assert.equal(ranged.status, 1, ranged.stderr);
+    assert.match(ranged.stderr, /sample\.md:1: prose-semicolon/);
+    assert.equal(run({ GAL_TEST_RUN_BASE: base, GAL_TEST_RUN_HEAD: head }, "--base", head).status, 0);
+  });
+});
+
 test("bad inputs and unrelated histories", () => {
   fixture(({ git, commit, run }) => {
     const base = commit("first\n");
@@ -102,5 +118,28 @@ test("GitHub event revisions select the same changes as direct arguments", () =>
     assert.equal(run("--event", eventPath, "--base", base).status, 2);
     writeFileSync(eventPath, JSON.stringify({ pull_request: {} }));
     assert.equal(run("--event", eventPath).status, 2);
+  });
+});
+
+test("receipt records in a prompt file are exempt, and the exemption ends with the section", () => {
+  const record = "Evidence: tests passed; then a rebase was discussed.";
+  const prompt = (results, review, after) =>
+    `# Plan\n\n## Goal\n\nShip it.\n\n## Test Results\n\n### [task-one] 2026-12-10\n${results}\n\n## Review Results\n\n### Architecture Review\n${review}\n\n## Debug Log\n\n${after}\n`;
+  fixture(({ cwd, git, run }) => {
+    const write = (text) => { writeFileSync(join(cwd, "plan.prompt.md"), text); git("add", "-A"); git("commit", "-qm", "fixture"); return git("rev-parse", "HEAD"); };
+    const base = write(prompt("old", "old", "old"));
+    const exempt = write(prompt(record, record, "old"));
+    const passing = run("--base", base, "--head", exempt);
+    assert.equal(passing.status, 0, passing.stderr);
+    const after = write(prompt(record, record, record));
+    const failing = run("--base", exempt, "--head", after);
+    assert.equal(failing.status, 1, failing.stderr);
+    assert.match(failing.stderr, /plan\.prompt\.md:\d+: prose-semicolon/);
+    assert.match(failing.stderr, /plan\.prompt\.md:\d+: git-integration/);
+    const sameText = write(prompt(record, record, "old"));
+    writeFileSync(join(cwd, "plain.md"), `## Test Results\n\n${record}\n`); git("add", "-A"); git("commit", "-qm", "plain");
+    const plain = run("--base", sameText, "--head", git("rev-parse", "HEAD"));
+    assert.equal(plain.status, 1, plain.stderr);
+    assert.match(plain.stderr, /plain\.md:3: prose-semicolon/);
   });
 });

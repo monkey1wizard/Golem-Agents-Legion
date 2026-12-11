@@ -8,20 +8,14 @@ pub mod embedded;
 pub mod git_filter;
 pub mod release;
 pub mod render;
-/// Freshness checker for `docs/i18n`, kept deliberately caller-less.
+/// Freshness checker for `docs/i18n`.
 ///
-/// The copy this workspace's binary runs is `crates/cli/src/gal/translation.rs`.
-/// This second copy is parked for the sibling product, so that each product
-/// resolves its own documentation tree rather than sharing one implementation
-/// across repositories. Decoupling was chosen over DRY when the two products
-/// split, recorded in commit `db74c50b`. Its consumer lives in the sibling
-/// repository, so no search confined to this workspace reaches it. Do not
-/// remove it as dead code.
-///
-/// The two copies are kept byte-identical on purpose, so the module's own
-/// header still names the `gal` command. Mirror every change to the copy above
-/// into this one, as commit `edc0b6de` did. On port, repoint that copy's
-/// `TERMINOLOGY_SOURCE` at the sibling product's own terminology authority.
+/// This is the only copy in this workspace. `gal-cli` calls it from
+/// `crates/cli/src/commands/system.rs`. The sibling product consumes this
+/// module from its own repository, so that each product resolves its own
+/// documentation tree, as recorded in commit `db74c50b`. That consumer is
+/// outside this workspace. On port, repoint `TERMINOLOGY_SOURCE` at the
+/// sibling product's own terminology authority.
 pub mod translation;
 
 #[cfg(test)]
@@ -58,8 +52,11 @@ pub enum CommandKind {
     /// `gal consult-script <role> [args...]` — in-context consult entry point.
     ConsultScript,
     /// `gal naming-gate [--staged] [paths...]` — scan durable surfaces for
-    /// plan-task ID provenance + retired terms (advisory; see `docs/glossary.md`).
+    /// plan-task ID provenance + retired terms that `docs/glossary.md` lists (advisory).
     NamingGate,
+    /// `gal comment-gate [--all-warnings] [--base <rev>]` — check that Rust
+    /// comments state reasons; errors block, warnings never do.
+    CommentGate,
     /// `gal finalize-check <plan-or-prompt> --receipt <path>` — finalize-internal
     /// deterministic zero-trust precondition checks; emits a machine receipt and a
     /// nonzero exit when any check fails. Not a public `/gal` command.
@@ -153,7 +150,7 @@ pub enum CommandKind {
 
 impl CommandKind {
     /// Every known subcommand, in help/display order.
-    pub const ALL: [CommandKind; 38] = [
+    pub const ALL: [CommandKind; 39] = [
         CommandKind::Update,
         CommandKind::Doctor,
         CommandKind::Dispatch,
@@ -167,6 +164,7 @@ impl CommandKind {
         CommandKind::DispatchScript,
         CommandKind::ConsultScript,
         CommandKind::NamingGate,
+        CommandKind::CommentGate,
         CommandKind::FinalizeCheck,
         CommandKind::PipelineLog,
         CommandKind::PipelineClean,
@@ -210,6 +208,7 @@ impl CommandKind {
             CommandKind::DispatchScript => "dispatch-script",
             CommandKind::ConsultScript => "consult-script",
             CommandKind::NamingGate => "naming-gate",
+            CommandKind::CommentGate => "comment-gate",
             CommandKind::FinalizeCheck => "finalize-check",
             CommandKind::PipelineLog => "pipeline-log",
             CommandKind::PipelineClean => "pipeline-clean",
@@ -254,6 +253,7 @@ impl CommandKind {
             "dispatch-script" => Some(CommandKind::DispatchScript),
             "consult-script" => Some(CommandKind::ConsultScript),
             "naming-gate" => Some(CommandKind::NamingGate),
+            "comment-gate" => Some(CommandKind::CommentGate),
             "finalize-check" => Some(CommandKind::FinalizeCheck),
             "pipeline-log" => Some(CommandKind::PipelineLog),
             "pipeline-clean" => Some(CommandKind::PipelineClean),
@@ -291,7 +291,7 @@ pub enum ExitCode {
     Success = 0,
     /// Operation failed (install error, render error, uninstall error, doctor errors).
     Error = 1,
-    /// Subcommand recognized but not yet wired to the legacy engine (Phase 1).
+    /// Subcommand recognized but not yet wired to the legacy engine.
     NotWired = 2,
     /// Bad usage: unknown command or missing command.
     Usage = 64,
@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn all_count_matches_variant_count() {
-        assert_eq!(CommandKind::ALL.len(), 38);
+        assert_eq!(CommandKind::ALL.len(), 39);
         assert_eq!(CommandKind::StateMerge.as_str(), "state-merge");
         assert_eq!(
             CommandKind::parse("state-merge"),

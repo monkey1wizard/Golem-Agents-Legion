@@ -23,6 +23,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
+
+#[path = "common/mod.rs"]
+mod common;
 use usage_capture::AttemptUsage;
 
 const RUN: &str = "run-capacity";
@@ -40,8 +43,8 @@ const NO_QUOTA: &str = "no quota revision is recorded for this run";
 const USAGE_EXIT: i32 = 64;
 
 fn gal(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_gal"))
-        .args(args)
+    common::gal_command!(args[0])
+        .args(&args[1..])
         .current_dir(root)
         .output()
         .expect("gal runs")

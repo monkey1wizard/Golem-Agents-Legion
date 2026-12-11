@@ -10,6 +10,53 @@ authoritative record of what changed in each release.
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-11
+
+### Added
+
+- `--host opencode` runs host-subagent attempts. The attempt verifies the child session from `opencode session export`, and it always starts the subagent with the inherited model. `gal pipeline-preflight` fails when the `opencode` executable is not on `PATH`, and the session binding for `opencode` reports unavailable.
+- `gal pipeline-preflight --host-mode thin|strict` selects the host-subagent mode for one run. `claude` defaults to `thin`, where one implement attempt per task implements, self-checks, and leaves the commit and the TEST entry to the orchestrator, and every other host defaults to `strict`, which keeps per-phase dispatch.
+- `--host copilot` runs host-subagent attempts. The attempt verifies the subagent from the orchestrator session's `events.jsonl`, and it always starts the subagent with the inherited model. `gal pipeline-preflight` fails when `copilot` is not on `PATH`, where on Windows `copilot.exe`, `copilot.cmd`, and `copilot.ps1` all count, and the session binding for `copilot` reports unavailable.
+- `--host agy` runs host-subagent attempts with Antigravity CLI only. The attempt verifies the child conversation and its parent transcript, and it always starts the subagent with the inherited model. `gal pipeline-preflight --host agy` fails when the `agy` executable is not on `PATH`, or when `ANTIGRAVITY_LS_VERSION` does not start with `cli-`.
+- Check Rust comments with `gal comment-gate`. Errors block: a malformed allow marker (C0), a file header longer than one line (C1), a divider (C2), development history (C3), and a pointer to a specification document (C4). Warnings never block and appear only for changed lines. A `comment-lint-allow <rules>: <reason>` line before a comment skips the listed rules. The pre-commit hook runs the gate only when `.dev/project.md` lists `gal comment-gate` among the verification commands.
+- Change the tier of an open host attempt by repeating the open with `--tier` and `--tier-reason`. The update succeeds only while the attempt is open and the worktree HEAD and working tree are unchanged since the open. Each update adds one line to `<attempt>.tier-updates.ndjson`. Finalize review and one-shot routes refuse the update.
+- Follow a running `gal test-run` in `progress.json` beside `run.json`. The run also prints `TEST_RUN_PROGRESS: done=<n> total=<m>` after the selection and after each heartbeat line.
+- Full-mode `gal finalize-check` prints on stderr a start line and a duration line for each gate step, a `<done>/<total>` line while the tests run, and a `FINALIZE_UNIT_FAIL` line when a unit ends without a pass. `gal test-run` reports the same event as `TEST_RUN_UNIT_FAIL`. Stdout and the receipt keep their format.
+- Declare checks for paths that no Cargo target compiles in the `pathChecks` array of the `gal:authoritative-check` block in `.dev/project.md`. Each entry has `paths`, `command`, and an optional `os` list. `gal test-run` runs the commands of every entry that holds a changed path, in place of an `unclassified-path` issue. On another platform, the path gets a note instead. When the declared checks run for every changed file under `tools/writing/`, the documentation checks run too, in place of the scope gap for a changed checker.
+- `gal usage criterion-result` accepts an inline `source_output` object with `command`, `output`, and `result` for `orchestrator-check` rows. The command publishes the output as evidence. `source_output` cannot be combined with `evidence_refs` or `source_evidence_sha256`.
+
+### Changed
+
+- Finalize review dispatch follows one order, and `Review Independence: DEGRADED_SAME_RUNTIME` is retired. An invalid AUDITOR route stops finalize review. A host-subagent pin that names a host runs host-subagent, even when a valid AUDITOR route exists. A valid AUDITOR route runs routed. When neither holds, `gal pipeline --phase finalize-review` exits non-zero. The finalize check rejects `DEGRADED_SAME_RUNTIME`.
+- Every `gal test-run` on one machine shares one capacity budget, kept as one lock file per slot in `~/.gal/state/test-run-capacity`. A test unit takes one slot, and a build takes every slot. If that directory cannot be written, the run falls back to its own scope, and the `TEST_RUN_CAPACITY` line and `run.json` report the fallback. A run reads its capacity once, when it starts.
+- A wait for the operation lock or the run lock ends with an error after 60 seconds. After 2 seconds, and then every 10 seconds, the command prints the lock file and the seconds waited on stderr.
+- The two-argument `gal pipeline-clean` refuses while an operation of the run has no end record. It prints the `gal usage end` command for each such operation.
+- When a worktree is removed, the finalize archive keeps a read-only copy of the bound `gal` executable at `<git-common-dir>/gal/retained-bin/<sha256>/`. Receipt checks read that copy after the worktree is gone.
+- A handoff to the bound `gal` executable streams its output while the command runs.
+- An IMPLEMENT-origin fix round that changed allowlisted files passes when the task boundary check passes in the same process.
+- The converge check skips files in a plan directory that `gal` did not write, and reports them as an advisory finding.
+- `gal refresh` no longer writes opencode agents for orchestrated-only roles, and removes the ones that an earlier version wrote.
+- The run archive and the scope walk use all CPU cores.
+
+### Removed
+
+- GAL core no longer ships a copy of Anthropic's `skill-creator` skill. Install your own copy if you build skills.
+
+### Fixed
+
+- `gal test-run` no longer reports `unclassified-path` for a file inside a package directory that no target compiles, such as a fixture that a test reads at run time. The test targets whose sources name the file or its directory run. When no source names it, every test target of the package runs, and `run.json` records the fallback. HTML under `.dev/` and Markdown under `.github/` count as documentation.
+- `gal test-run` passes the diff range of the run to each documentation and path check command in `GAL_TEST_RUN_BASE` and `GAL_TEST_RUN_HEAD`. `tools/writing/check-recurring.mjs` reads that range when it gets no range option. Before, it compared the head with the local `main` branch, so two clones of one commit could give different results. A path check now also runs for a changed path that a Cargo target owns, and a path that a check holds no longer stays an `unclassified-path` issue from the precheck. A `pathChecks` command that starts a shell is now a malformed entry, because the regression runner refuses a shell as the program of a unit.
+- `gal finalize-check` mode detection handles jj and detached HEAD states. A jj default workspace with commits that `main` lacks is refused with two ways out. A jj workspace without a git HEAD gets a message to run `jj commit` or `jj new`. A detached-HEAD worktree is no longer reported as already on `main`.
+- A finalize gate that is stopped from outside leaves a failed `gate-run` receipt and a started-round record. Before this fix, it left no record, and an earlier passing receipt stayed at the receipt path.
+- A direct `gal pipeline <prompt> --phase <phase>` call follows the host-subagent pin of the preflight receipt.
+- A host subagent that starts in a subdirectory of the worktree can close its attempt.
+- A new Decisions row or Status line in the prompt no longer makes an open host attempt fail at close.
+- Finalize review refuses `--tier` and `--tier-reason` with a usage error before any attempt starts. A routed finalize review also refuses `--close`.
+- A task **Files** entry can name a root file with an unknown extension in the `./go.mod` form, and every gate accepts it.
+- `gal test-run` skips a selected test case that the current platform does not compile, instead of reporting `zero-cases`.
+- `gal test-run` prints a line on stderr when its root is not a git worktree.
+- `gal comment-gate` runs in a repository that has no commit.
+
 ## [0.3.7] - 2026-12-03
 
 ### Added

@@ -19,13 +19,13 @@
 //! returns to the original branch. `gal quickfix-run --merge <attempt-id>` merges
 //! that branch into the original branch with a plain `git merge`.
 
-use super::cargo_test_commands::SelectionUnit;
-use super::finalize_check::CheckState;
 use super::quickfix_check::{
     collect_working_tree_changes, evaluate_change_set, load_quickfix_config,
-    quickfix_scratch_snapshot, render_quickfix_receipt, run_git, run_git_env, split_nul_paths,
+    quickfix_scratch_snapshot, render_quickfix_receipt, snapshot_tree, split_nul_paths,
     QuickfixConfig, QuickfixEvaluation, QuickfixVerdict,
 };
+use crate::commands::support::git::run_git;
+use ::test_engine::cargo_test_commands::SelectionUnit;
 use dispatch::host_session::{
     observed_model_policy, verify, verify_model_policy, HostSessionError, HostSessionRef,
     VerifiedHostSession,
@@ -33,6 +33,7 @@ use dispatch::host_session::{
 use dispatch::model_tier::{HostModelMap, ModelTier};
 use gal_engine::ExitCode;
 use pipeline::coordinator::CoordinatorState;
+use pipeline::receipt::CheckState;
 use projection::ORCHESTRATED_ONLY_GOLEM_NAMES;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -57,7 +58,6 @@ const ATTEMPT_PHASE: &str = "quickfix";
 const LOCK_FILE: &str = "close.lock";
 /// Repository state under `.dev` is never part of a change set.
 const DEV_PREFIX: &str = ".dev/";
-const DEV_EXCLUDE_PATHSPEC: &str = ":(exclude).dev";
 /// Scope checks whose failure makes a closed attempt `scope-fail`.
 const SCOPE_CHECKS: [&str; 3] = ["scope-files", "scope-lines", "dependency-files"];
 /// Lock markers a plan-scoped coordinator leaves in its scope directory.
@@ -256,49 +256,6 @@ fn bound_output(text: &str) -> String {
     text[..end].to_string()
 }
 
-fn unique_suffix() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("{}-{nanos}", std::process::id())
-}
-
-fn is_object_id(text: &str) -> bool {
-    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// Throwaway index file, removed when dropped.
-struct TemporaryIndex {
-    path: PathBuf,
-}
-
-impl Drop for TemporaryIndex {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Write the working tree outside `.dev` as a tree object and return its id.
-///
-/// The tree is built in a temporary index file with a unique name inside
-/// `scratch_dir`, so the repository's own index is never touched.
-pub(crate) fn snapshot_tree(repo: &Path, scratch_dir: &Path) -> Result<String, String> {
-    let index = TemporaryIndex {
-        path: scratch_dir.join(format!("snapshot-{}.index", unique_suffix())),
-    };
-    let envs = [("GIT_INDEX_FILE", index.path.as_os_str())];
-    run_git_env(repo, &["read-tree", "HEAD"], &envs)?;
-    run_git_env(repo, &["add", "-A", "--", ".", DEV_EXCLUDE_PATHSPEC], &envs)?;
-    let written = run_git_env(repo, &["write-tree"], &envs)?;
-    let tree = String::from_utf8_lossy(&written).trim().to_string();
-    if is_object_id(&tree) {
-        Ok(tree)
-    } else {
-        Err(format!("git write-tree returned '{tree}'"))
-    }
-}
-
 /// Paths that differ between two tree objects.
 fn tree_changes(repo: &Path, from: &str, to: &str) -> Result<BTreeSet<String>, String> {
     let bytes = run_git(
@@ -371,7 +328,10 @@ fn write_atomically(path: &Path, content: &[u8]) -> Result<(), String> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let temporary = path.with_file_name(format!(".{name}.{}.tmp", unique_suffix()));
+    let temporary = path.with_file_name(format!(
+        ".{name}.{}.tmp",
+        crate::commands::support::clock::make_unique_suffix()
+    ));
     std::fs::write(&temporary, content)
         .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
     std::fs::rename(&temporary, path).map_err(|error| {
@@ -661,7 +621,7 @@ fn manifest_number(object: &Value, key: &str) -> Result<u64, String> {
 
 fn manifest_object_id(manifest: &Value, key: &str) -> Result<String, String> {
     let text = manifest_text(manifest, key)?;
-    if is_object_id(&text) {
+    if crate::commands::support::git::is_object_id(&text) {
         Ok(text)
     } else {
         Err(format!("manifest field {key} is not a git object id"))
@@ -1277,10 +1237,7 @@ fn commit_only(repo: &Path, paths: &[String], message: &str) -> Result<String, S
 }
 
 fn epoch_seconds_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    crate::commands::support::clock::read_unix_seconds()
 }
 
 /// Commit a `completed` attempt on `quickfix/<attempt-id>` and return to the
@@ -1739,9 +1696,13 @@ mod tests {
 
     #[test]
     fn object_ids_are_hex_of_the_right_length() {
-        assert!(is_object_id(&"a".repeat(40)));
-        assert!(is_object_id(&"0".repeat(64)));
-        assert!(!is_object_id(&"a".repeat(39)));
-        assert!(!is_object_id(&"g".repeat(40)));
+        assert!(crate::commands::support::git::is_object_id(&"a".repeat(40)));
+        assert!(crate::commands::support::git::is_object_id(&"0".repeat(64)));
+        assert!(!crate::commands::support::git::is_object_id(
+            &"a".repeat(39)
+        ));
+        assert!(!crate::commands::support::git::is_object_id(
+            &"g".repeat(40)
+        ));
     }
 }

@@ -61,9 +61,8 @@ fn write_prompt(repo: &Path, name: &str, text: &str) -> (PathBuf, PathBuf) {
 }
 
 fn run(repo: &Path, prompt: &Path, receipt: &Path, extra: &[String]) -> (i32, String) {
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("pipeline-handback-check")
         .current_dir(repo)
-        .arg("pipeline-handback-check")
         .arg(prompt)
         .arg("--receipt")
         .arg(receipt)
@@ -90,11 +89,10 @@ fn run_with_home(
     extra: &[String],
     home: &Path,
 ) -> (i32, String) {
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("pipeline-handback-check")
         .current_dir(repo)
         .env("HOME", home)
         .env("USERPROFILE", home)
-        .arg("pipeline-handback-check")
         .arg(prompt)
         .arg("--receipt")
         .arg(receipt)
@@ -299,7 +297,7 @@ fn effective_routed_attempt_ignores_superseded_mode_and_requires_valid_witness()
     )
     .unwrap();
     std::fs::write(
-        task_dir.join(format!("000004-000001-000001-{task}-implement.log")),
+        task_dir.join(format!("1700000004-000000001-000001-{task}-implement.log")),
         "not a dispatch log",
     )
     .unwrap();
@@ -315,14 +313,14 @@ fn effective_routed_attempt_ignores_superseded_mode_and_requires_valid_witness()
     // A readable log with a routed-mode contradiction is attributable to the
     // task and phase even though its evidence is rejected.
     std::fs::write(
-        task_dir.join(format!("000004-000001-000001-{task}-implement.log")),
+        task_dir.join(format!("1700000004-000000001-000001-{task}-implement.log")),
         format!(
             "GAL-DISPATCH-LOG v1\nevidence_contract: v1\nexecutor: codex\nhost: codex\ntask_id: {task}\nphase: implement\ntimestamp_start: 2026-10-15T00:00:04Z\nterminal_state: completed\nattempt_id: attempt-4\nsession_id: session-4\nactual_model: fixture-model\nactual_effort: high\ntier: standard\ntier_source: standard\nmodel_tier_applied: yes\n---STDOUT---\n"
         ),
     )
     .unwrap();
     std::fs::write(
-        task_dir.join(format!("000004-000001-000001-{task}-test.log")),
+        task_dir.join(format!("1700000004-000000001-000001-{task}-test.log")),
         "not a dispatch log",
     )
     .unwrap();
@@ -474,10 +472,9 @@ fn legacy_boundary_and_converge_receipts_bind_standalone_runtime() {
             handback_fixture_engine_record(&task_dir.join(&task), &prompt_path);
         }
         let receipt = fixture.path().join(format!("{command}.receipt.md"));
-        let output = Command::new(test_gal_exe())
+        let output = common::gal_command!(command)
             .current_dir(fixture.path())
             .args([
-                command,
                 prompt_path.to_str().unwrap(),
                 "--task",
                 &task,
@@ -995,7 +992,7 @@ fn only_fresh_bound_goal_authorizes_finalization() {
 }
 
 #[test]
-fn human_producers_retry_ceiling_and_invalid_stop_at_fail_closed() {
+fn human_producers_open_handbacks_bind_a_verifiable_receipt() {
     let fixture = repo();
     let head = initial_commit(fixture.path());
     let t1 = task(1);
@@ -1025,10 +1022,9 @@ fn human_producers_retry_ceiling_and_invalid_stop_at_fail_closed() {
         assert_eq!(code, 0, "producer {producer}");
         assert!(output.contains("decision: human-required"));
         assert!(output.contains(&format!("reason: {reason}")));
-        let verification = Command::new(test_gal_exe())
+        let verification = common::gal_command!("doctor")
             .current_dir(fixture.path())
             .args([
-                "doctor",
                 "--verify-receipt",
                 receipt.to_str().unwrap(),
                 "--expect-scope",
@@ -1042,6 +1038,14 @@ fn human_producers_retry_ceiling_and_invalid_stop_at_fail_closed() {
             String::from_utf8_lossy(&verification.stderr)
         );
     }
+}
+
+#[test]
+fn human_handback_missing_fields_fail_closed() {
+    let fixture = repo();
+    let head = initial_commit(fixture.path());
+    let t1 = task(1);
+    let receipt = fixture.path().join("human.md");
 
     let invalid = format!(
         "#### Human Handback — goal-gaps-blocked\nStatus: OPEN\nReason: goal-gaps-blocked\nTask: {t1}\nPhase: VERIFY\nProducer state: blocked\nNext human step: await the required decision\nGit HEAD: "
@@ -1092,6 +1096,14 @@ fn human_producers_retry_ceiling_and_invalid_stop_at_fail_closed() {
             "case {name}"
         );
     }
+}
+
+#[test]
+fn retry_ceiling_fires_at_three_and_stop_at_still_applies() {
+    let fixture = repo();
+    let head = initial_commit(fixture.path());
+    let t1 = task(1);
+    let receipt = fixture.path().join("human.md");
 
     let retry =
         format!("Test Retry Count: 3\n\n#### Retry Handoff — {t1} / IMPLEMENT\nStatus: OPEN\n");
@@ -1114,6 +1126,23 @@ fn human_producers_retry_ceiling_and_invalid_stop_at_fail_closed() {
     let (code, output) = run(fixture.path(), &prompt_path, &receipt, &[]);
     assert_eq!(code, 0);
     assert!(output.contains("decision: retry-ceiling"));
+
+    let (code, output) = run(
+        fixture.path(),
+        &prompt_path,
+        &receipt,
+        &["--stop-at".into(), task(99)],
+    );
+    assert_eq!(code, 0);
+    assert!(output.contains("decision: retry-ceiling"));
+}
+
+#[test]
+fn retry_ceiling_depends_on_counter_kind_task_phase_and_open_status() {
+    let fixture = repo();
+    let head = initial_commit(fixture.path());
+    let t1 = task(1);
+    let receipt = fixture.path().join("human.md");
 
     let t2 = task(2);
     for (name, current, status_fields, handoff, expected) in [
@@ -1244,15 +1273,6 @@ fn human_producers_retry_ceiling_and_invalid_stop_at_fail_closed() {
             "case {name}: {case_output}"
         );
     }
-
-    let (code, output) = run(
-        fixture.path(),
-        &prompt_path,
-        &receipt,
-        &["--stop-at".into(), task(99)],
-    );
-    assert_eq!(code, 0);
-    assert!(output.contains("decision: retry-ceiling"));
 }
 
 #[test]
@@ -2028,9 +2048,8 @@ fn pin_history_cli_fixture() -> (TempDir, PathBuf, PathBuf) {
             format!("host: {host}\ndispatch_mode: {mode}\nrun_id: fixture-run\n"),
         )
         .unwrap();
-        let output = Command::new(test_gal_exe())
+        let output = common::gal_command!("pipeline-preflight")
             .current_dir(fixture.path())
-            .args(["pipeline-preflight"])
             .arg(&prompt_path)
             .arg("--record-prior-pin")
             .arg(&retained)
@@ -2381,7 +2400,9 @@ fn malformed_log_phase_comes_from_every_dispatch_phase_name() {
         let task_dir = scope.join(&task);
         std::fs::create_dir_all(&task_dir).unwrap();
         std::fs::write(
-            task_dir.join(format!("000001-000001-000001-{task}-{phase}{suffix}.log")),
+            task_dir.join(format!(
+                "1700000001-000000001-000001-{task}-{phase}{suffix}.log"
+            )),
             "not a real log at all",
         )
         .unwrap();
@@ -2761,7 +2782,7 @@ fn issue_lines_keep_full_task_phase_reason_order_across_tasks() {
     write_attempt(&first, &t1, 1, "codex", "codex", "started");
     write_phase_attempt(&first, &t1, "test", 1, "codex", "", "no-writeback");
     std::fs::write(
-        first.join(format!("000009-000001-000001-{t1}-test.log")),
+        first.join(format!("1700000009-000000001-000001-{t1}-test.log")),
         "not a dispatch log",
     )
     .unwrap();
@@ -3036,7 +3057,7 @@ fn declared_task_with_a_malformed_dispatch_log_still_fails_beside_auxiliary_outp
     let dir = scope.join(&task);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
-        dir.join(format!("000001-000001-000001-{task}-test.log")),
+        dir.join(format!("1700000001-000000001-000001-{task}-test.log")),
         "not a real log at all",
     )
     .unwrap();
@@ -3182,11 +3203,10 @@ impl RoutedProducer {
     /// The gate writes the evidence view that the review reads. This fixture has no selectable
     /// tests, so the gate itself does not pass.
     fn handback_fixture_write_view(&self) {
-        let output = Command::new(test_gal_exe())
+        let output = common::gal_command!("finalize-check")
             .current_dir(self.fixture.path())
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
-            .arg("finalize-check")
             .arg(&self.prompt)
             .arg("--receipt")
             .arg(self.home.join("gate.receipt.md"))
@@ -3208,7 +3228,7 @@ impl RoutedProducer {
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
-        let mut command = Command::new(test_gal_exe());
+        let mut command = common::gal_command!("pipeline");
         command
             .current_dir(self.fixture.path())
             .env("HOME", &self.home)
@@ -3227,7 +3247,6 @@ impl RoutedProducer {
                     String::new()
                 },
             )
-            .args(["pipeline"])
             .arg(&self.prompt)
             .args(["--phase", "finalize-review", "--workdir"])
             .arg(self.fixture.path());

@@ -1,4 +1,3 @@
-use std::process::Command;
 use tempfile::TempDir;
 
 mod common;
@@ -30,20 +29,15 @@ fn prompt_check_writes_receipt_for_coverage_and_never_runs_proof_command() {
     let tools = temp.path().join("tools");
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::create_dir_all(&tools).unwrap();
-    let binary = tools.join(
-        std::path::Path::new(env!("CARGO_BIN_EXE_gal"))
-            .file_name()
-            .unwrap(),
-    );
-    copy_executable(std::path::Path::new(env!("CARGO_BIN_EXE_gal")), &binary);
+    let binary = tools.join(common::cargo_built_gal_path().file_name().unwrap());
+    copy_executable(common::cargo_built_gal_path(), &binary);
     let sentinel = temp.path().join("proof-command-ran");
     let prompt_path = temp.path().join("valid.prompt.md");
     let receipt_path = temp.path().join("valid.receipt.md");
     std::fs::write(&prompt_path, prompt(&sentinel.to_string_lossy(), true)).unwrap();
 
-    let output = Command::new(&binary)
+    let output = common::gal_command_at!(&binary, "prompt-check")
         .current_dir(&repo)
-        .args(["prompt-check"])
         .arg(&prompt_path)
         .args(["--receipt"])
         .arg(&receipt_path)
@@ -68,20 +62,15 @@ fn prompt_check_reports_missing_required_layer_and_nonzero_exit() {
     let tools = temp.path().join("tools");
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::create_dir_all(&tools).unwrap();
-    let binary = tools.join(
-        std::path::Path::new(env!("CARGO_BIN_EXE_gal"))
-            .file_name()
-            .unwrap(),
-    );
-    copy_executable(std::path::Path::new(env!("CARGO_BIN_EXE_gal")), &binary);
+    let binary = tools.join(common::cargo_built_gal_path().file_name().unwrap());
+    copy_executable(common::cargo_built_gal_path(), &binary);
     let sentinel = temp.path().join("must-not-run");
     let prompt_path = temp.path().join("invalid.prompt.md");
     let receipt_path = temp.path().join("invalid.receipt.md");
     std::fs::write(&prompt_path, prompt(&sentinel.to_string_lossy(), false)).unwrap();
 
-    let output = Command::new(&binary)
+    let output = common::gal_command_at!(&binary, "prompt-check")
         .current_dir(&repo)
-        .args(["prompt-check"])
         .arg(&prompt_path)
         .args(["--receipt"])
         .arg(&receipt_path)
@@ -108,19 +97,14 @@ fn run_prompt_check(proof_command: &str, sentinel: &std::path::Path) -> (bool, S
     let tools = temp.path().join("tools");
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::create_dir_all(&tools).unwrap();
-    let binary = tools.join(
-        std::path::Path::new(env!("CARGO_BIN_EXE_gal"))
-            .file_name()
-            .unwrap(),
-    );
-    copy_executable(std::path::Path::new(env!("CARGO_BIN_EXE_gal")), &binary);
+    let binary = tools.join(common::cargo_built_gal_path().file_name().unwrap());
+    copy_executable(common::cargo_built_gal_path(), &binary);
     let prompt_path = temp.path().join("escaped.prompt.md");
     let receipt_path = temp.path().join("escaped.receipt.md");
     let text = escaped_pipe_prompt(proof_command);
     std::fs::write(&prompt_path, &text).unwrap();
-    let output = Command::new(&binary)
+    let output = common::gal_command_at!(&binary, "prompt-check")
         .current_dir(&repo)
-        .args(["prompt-check"])
         .arg(&prompt_path)
         .args(["--receipt"])
         .arg(&receipt_path)

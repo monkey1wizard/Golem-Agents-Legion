@@ -19,9 +19,12 @@
 //!
 //! Not a public `/gal` slash command (peer of `finalize-check`/`converge-check`).
 
-use super::dispatch::{resolve_pipeline_input, resolve_receipt_path, PipelineInput};
-use super::finalize_check::{CheckOutcome, CheckState, Receipt};
+use super::finalize_check::ReceiptExitCode;
+use crate::commands::run_state::plan_input::resolve_pipeline_input;
+use crate::commands::run_state::plan_input::PipelineInput;
 use gal_engine::ExitCode;
+use pipeline::receipt::{CheckOutcome, CheckState, Receipt};
+use pipeline::support::receipt_path::resolve_receipt_path;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -78,7 +81,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--receipt" => {
                 let v = it.next().ok_or("--receipt requires a path")?;
-                super::dispatch::reject_tracked_receipt_path(
+                pipeline::support::receipt_path::reject_tracked_receipt_path(
                     v,
                     &std::env::current_dir().map_err(|e| e.to_string())?,
                 )?;
@@ -166,26 +169,47 @@ fn parse_affected_files(
     }
     Ok(paths.into_iter().collect())
 }
+/// Runs `git` in `repo_root` and returns its stdout. A git that cannot run or that exits with a
+/// failure is an error, because a change list that is silently empty would pass every check.
+fn boundary_git_stdout(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    let label = args.join(" ");
+    let out = crate::commands::support::git::run_git_at(repo_root, args)
+        .map_err(|e| format!("git {label} could not run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {label} failed ({}): {}",
+            out.status,
+            crate::commands::support::git::trim_stderr(&out)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Runs the task allowlist check for an `IMPLEMENT` repair that changed allowlisted files.
+/// `Ok` holds the summary of a passed check. Every other state is an error, so a check that
+/// could not run never accepts the repair.
+pub(crate) fn boundary_repair_touched_scope_check(
+    task: &str,
+    prompt_text: &str,
+    repo_root: &Path,
+    prompt_path: &Path,
+) -> Result<String, String> {
+    let outcome = check_boundary(task, prompt_text, repo_root, prompt_path, None);
+    match outcome.state {
+        CheckState::Pass => Ok(outcome.summary),
+        state => Err(format!("{}: {}", state.as_str(), outcome.summary)),
+    }
+}
+
 /// Get changed files from `git diff --name-only` (staged + unstaged) and
 /// untracked files from `git status --porcelain` in `repo_root`.
 fn changed_files(repo_root: &Path, range: Option<&str>) -> Result<Vec<String>, String> {
     let mut files = std::collections::BTreeSet::new();
     // staged + unstaged diff
-    if let Ok(out) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .arg("diff")
-        .arg("--name-only")
-        .arg("HEAD")
-        .output()
-    {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let p = line.trim();
-                if !p.is_empty() {
-                    files.insert(p.to_string());
-                }
-            }
+    for line in boundary_git_stdout(repo_root, &["diff", "--name-only", "HEAD"])?.lines() {
+        let p = line.trim();
+        if !p.is_empty() {
+            files.insert(p.to_string());
         }
     }
     // also include any unstaged/untracked. `--untracked-files=all` is
@@ -193,35 +217,29 @@ fn changed_files(repo_root: &Path, range: Option<&str>) -> Result<Vec<String>, S
     // line (`?? .claude/`) instead of listing the files inside it, so a task
     // that creates its first file in a new directory would never match its
     // own backtick-quoted file path in the allowlist.
-    if let Ok(out) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .arg("status")
-        .arg("--porcelain")
-        .arg("--untracked-files=all")
-        .output()
-    {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                // porcelain: 2-char XY status + space + path
-                let rest = if line.len() > 3 {
-                    line[3..].trim()
-                } else {
-                    continue;
-                };
-                // handle renames: "R old -> new" or "R old\0new"
-                let path = if let Some(arrow) = rest.find(" -> ") {
-                    rest[arrow + 4..].trim()
-                } else {
-                    rest
-                };
-                if !path.is_empty() {
-                    files.insert(path.to_string());
-                }
-                // untracked: status starts with `??`
-                // modified: status has M/A/D/R etc — all captured above
-            }
+    let status = boundary_git_stdout(
+        repo_root,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )?;
+    for line in status.lines() {
+        // The path starts at column 3, because porcelain output is a 2-character XY status and
+        // a space before it.
+        let rest = if line.len() > 3 {
+            line[3..].trim()
+        } else {
+            continue;
+        };
+        // A rename line is "R old -> new", so the changed path is the part after the arrow.
+        let path = if let Some(arrow) = rest.find(" -> ") {
+            rest[arrow + 4..].trim()
+        } else {
+            rest
+        };
+        if !path.is_empty() {
+            files.insert(path.to_string());
         }
+        // No status is filtered out here, because an untracked `??` path and a modified path
+        // both count as changed.
     }
     if let Some(range) = range {
         // A range the caller asked for must resolve: silently skipping a failed
@@ -251,6 +269,23 @@ fn changed_files(repo_root: &Path, range: Option<&str>) -> Result<Vec<String>, S
     Ok(files.into_iter().collect())
 }
 
+/// The `base..head` range of a task with its base replaced by the task's own base, and why. A
+/// range of another form, or one that the shared resolver cannot improve, stays as it is.
+fn task_own_range(repo_root: &Path, prompt_text: &str, range: &str) -> (String, String) {
+    let Some((base, head)) = range
+        .split_once("..")
+        .filter(|(_, head)| !head.starts_with('.'))
+    else {
+        return (range.to_owned(), String::new());
+    };
+    let head = if head.is_empty() { "HEAD" } else { head };
+    let Ok(branch) = pipeline::support::integration_branch::declared(prompt_text) else {
+        return (range.to_owned(), String::new());
+    };
+    let own = pipeline::support::integration_branch::task_own_base(repo_root, &branch, base, head);
+    (format!("{}..{head}", own.base), own.reason)
+}
+
 /// check: compare actual changed files against the `## Affected Files` allowlist.
 ///
 /// Allowlist missing, empty or unparseable → `NotRun` (non-zero, never allow-all).
@@ -278,6 +313,10 @@ fn check_boundary(
         Ok(set) => set,
     };
 
+    // The integration branch merged into the task is no change of the task, so the diff starts at
+    // the task's own base.
+    let own_range = range.map(|range| task_own_range(repo_root, prompt_text, range));
+    let range = own_range.as_ref().map(|own| own.0.as_str());
     let command = || match range {
         Some(range) => format!(
             "git diff --name-only HEAD + git status --porcelain + git diff --name-only {range}"
@@ -310,6 +349,11 @@ fn check_boundary(
         .cloned()
         .collect();
     violations.sort();
+    let base_note = own_range
+        .as_ref()
+        .filter(|own| !own.1.is_empty())
+        .map(|own| format!(" ({})", own.1))
+        .unwrap_or_default();
 
     if violations.is_empty() {
         CheckOutcome {
@@ -317,7 +361,7 @@ fn check_boundary(
             command: Some(command()),
             state: CheckState::Pass,
             summary: format!(
-                "all {} changed file(s) are within the declared allowlist",
+                "all {} changed file(s) are within the declared allowlist{base_note}",
                 changed.len()
             ),
         }
@@ -326,7 +370,7 @@ fn check_boundary(
             name,
             command: Some(command()),
             state: CheckState::Fail,
-            summary: format!("out-of-allowlist: {}", violations.join(", ")),
+            summary: format!("out-of-allowlist: {}{base_note}", violations.join(", ")),
         }
     }
 }
@@ -529,7 +573,7 @@ fn expand_brace_alternatives(s: &str) -> Vec<String> {
 }
 
 fn coordinator_identity(prompt: &Path, repo: &Path) -> Result<String, String> {
-    super::pipeline_handback_check::runtime_receipt_identity(prompt, repo)
+    super::report_capture::runtime_receipt_identity(prompt, repo)
 }
 
 fn render_receipt(receipt: &Receipt, task: &str, identity: &str) -> String {
@@ -625,7 +669,7 @@ pub(crate) fn cmd_boundary_check(args: &[String]) -> ExitCode {
             .unwrap_or("task"),
         &parsed.receipt,
         &content,
-        super::dispatch::resolve_scope(&parsed.prompt)
+        crate::commands::run_state::plan_input::resolve_scope(&parsed.prompt)
             .ok()
             .as_deref(),
         || {
@@ -1019,7 +1063,7 @@ mod tests {
         run_git(&["commit", "-q", "-m", "init"]);
     }
 
-    // Regression (2026-08-06): a changed path under `.dev/plans/` that belongs
+    // Regression: a changed path under `.dev/plans/` that belongs
     // to a plan other than the one being checked must stay a violation. The
     // workflow-state exemption is scoped to the running plan's own slug, not
     // to `.dev/plans/` at large.
@@ -1121,6 +1165,96 @@ mod tests {
         );
         assert_eq!(outcome.state, CheckState::Fail, "{}", outcome.summary);
         assert!(outcome.summary.contains("docs/workflows.md"));
+    }
+
+    fn own_base_git(repo_root: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn own_base_commit(repo_root: &Path, path: &str, text: &str) {
+        let full = repo_root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+        own_base_git(repo_root, &["add", "-A"]);
+        own_base_git(repo_root, &["commit", "-q", "-m", path]);
+    }
+
+    const OWN_BASE_FILE: &str = "crates/cli/src/commands/boundary_check.rs";
+
+    #[test]
+    fn range_after_a_main_merge_holds_only_the_task_commits() {
+        let temp = TempDir::new().unwrap();
+        let repo_root = temp.path();
+        init_temp_git_repo(repo_root);
+        own_base_git(repo_root, &["branch", "-M", "main"]);
+        own_base_git(repo_root, &["checkout", "-q", "-b", "feature"]);
+        let base = own_base_git(repo_root, &["rev-parse", "HEAD"]);
+        own_base_commit(repo_root, OWN_BASE_FILE, "task\n");
+        own_base_git(repo_root, &["checkout", "-q", "main"]);
+        own_base_commit(repo_root, "main_only.txt", "main\n");
+        own_base_git(repo_root, &["checkout", "-q", "feature"]);
+        own_base_git(repo_root, &["merge", "-q", "--no-edit", "main"]);
+
+        let task = format!("T-{}", 21usize);
+        let outcome = check_boundary(
+            &task,
+            &template_prompt(&task),
+            repo_root,
+            &PathBuf::from("plan.prompt.md"),
+            Some(&format!("{base}..HEAD")),
+        );
+        assert_eq!(outcome.state, CheckState::Pass, "{}", outcome.summary);
+        assert!(
+            outcome.summary.contains("merged with"),
+            "{}",
+            outcome.summary
+        );
+    }
+
+    #[test]
+    fn range_after_a_conflicting_main_merge_falls_back_to_the_full_diff() {
+        let temp = TempDir::new().unwrap();
+        let repo_root = temp.path();
+        init_temp_git_repo(repo_root);
+        own_base_git(repo_root, &["branch", "-M", "main"]);
+        own_base_git(repo_root, &["checkout", "-q", "-b", "feature"]);
+        own_base_commit(repo_root, "shared.txt", "task\n");
+        // The task base already holds the task's edit, so merging main into it conflicts.
+        let base = own_base_git(repo_root, &["rev-parse", "HEAD"]);
+        own_base_git(repo_root, &["checkout", "-q", "main"]);
+        own_base_commit(repo_root, "shared.txt", "main\n");
+        own_base_commit(repo_root, "main_only.txt", "main\n");
+        own_base_git(repo_root, &["checkout", "-q", "feature"]);
+        own_base_git(
+            repo_root,
+            &["merge", "-q", "--no-edit", "-X", "ours", "main"],
+        );
+
+        let task = format!("T-{}", 21usize);
+        let outcome = check_boundary(
+            &task,
+            &template_prompt(&task),
+            repo_root,
+            &PathBuf::from("plan.prompt.md"),
+            Some(&format!("{base}..HEAD")),
+        );
+        assert_eq!(outcome.state, CheckState::Fail, "{}", outcome.summary);
+        assert!(
+            outcome.summary.contains("main_only.txt") && outcome.summary.contains("conflicts"),
+            "{}",
+            outcome.summary
+        );
     }
 
     #[test]
@@ -1440,5 +1574,81 @@ mod tests {
             task,
         ]);
         assert_eq!(result, ExitCode::Usage);
+    }
+
+    fn boundary_repair_touched_scope_repo() -> (TempDir, String, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        init_temp_git_repo(temp.path());
+        let task = format!("T-{:02}", 5usize);
+        let prompt_path = PathBuf::from(".dev/plans/repair-plan.prompt.md");
+        std::fs::create_dir_all(temp.path().join("crates/cli/src/commands")).unwrap();
+        std::fs::write(
+            temp.path()
+                .join("crates/cli/src/commands/boundary_check.rs"),
+            "// repaired\n",
+        )
+        .unwrap();
+        (temp, task, prompt_path)
+    }
+
+    #[test]
+    fn boundary_repair_touched_scope_check_accepts_a_repair_inside_the_allowlist() {
+        let (temp, task, prompt_path) = boundary_repair_touched_scope_repo();
+        let summary = boundary_repair_touched_scope_check(
+            &task,
+            &template_prompt(&task),
+            temp.path(),
+            &prompt_path,
+        )
+        .unwrap();
+        assert!(
+            summary.contains("within the declared allowlist"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn boundary_repair_touched_scope_check_refuses_an_untracked_path_outside_the_allowlist() {
+        let (temp, task, prompt_path) = boundary_repair_touched_scope_repo();
+        std::fs::write(temp.path().join("stray.rs"), "// stray\n").unwrap();
+        let reason = boundary_repair_touched_scope_check(
+            &task,
+            &template_prompt(&task),
+            temp.path(),
+            &prompt_path,
+        )
+        .unwrap_err();
+        assert_eq!(reason, "fail: out-of-allowlist: stray.rs");
+    }
+
+    #[test]
+    fn boundary_repair_touched_scope_check_refuses_when_git_cannot_list_the_changes() {
+        // No repository here, because git must fail to list the changes.
+        let temp = TempDir::new().unwrap();
+        let task = format!("T-{:02}", 5usize);
+        let reason = boundary_repair_touched_scope_check(
+            &task,
+            &template_prompt(&task),
+            temp.path(),
+            Path::new(".dev/plans/repair-plan.prompt.md"),
+        )
+        .unwrap_err();
+        assert!(
+            reason.starts_with("fail: git diff --name-only HEAD failed"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn boundary_repair_touched_scope_check_refuses_a_prompt_without_an_allowlist() {
+        let (temp, task, prompt_path) = boundary_repair_touched_scope_repo();
+        let reason = boundary_repair_touched_scope_check(
+            &task,
+            "## Tasks\n\n- [ ] do something\n",
+            temp.path(),
+            &prompt_path,
+        )
+        .unwrap_err();
+        assert!(reason.starts_with("not-run: "), "{reason}");
     }
 }

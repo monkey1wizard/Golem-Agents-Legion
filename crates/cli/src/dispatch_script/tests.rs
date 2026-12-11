@@ -800,12 +800,13 @@ fn finalize_branch_audit_emits_loud_non_dispatch_error_block() {
         "finalize branch audit emits loud non-dispatch error block; got: {rendered}"
     );
     assert!(
-        rendered.contains("DEGRADED_SAME_RUNTIME"),
-        "error ACTION must mention DEGRADED_SAME_RUNTIME; got: {rendered}"
+        !rendered.contains("DEGRADED_SAME_RUNTIME"),
+        "error ACTION must not mention DEGRADED_SAME_RUNTIME; got: {rendered}"
     );
     assert!(
-        rendered.contains("--phase finalize-review") && rendered.contains("absent route"),
-        "error ACTION must name the dispatched review and the only degrade case; got: {rendered}"
+        rendered.contains("--phase finalize-review")
+            && rendered.contains("host-subagent pin or the AUDITOR route"),
+        "error ACTION must name the dispatched review and its two routes; got: {rendered}"
     );
     assert!(
         !rendered.contains("in the same runtime, marks"),
@@ -849,12 +850,13 @@ fn finalize_branch_audit_with_explicit_prompt_token_emits_loud_non_dispatch_erro
         "finalize branch audit emits loud non-dispatch error block; got: {rendered}"
     );
     assert!(
-        rendered.contains("DEGRADED_SAME_RUNTIME"),
-        "error ACTION must mention DEGRADED_SAME_RUNTIME; got: {rendered}"
+        !rendered.contains("DEGRADED_SAME_RUNTIME"),
+        "error ACTION must not mention DEGRADED_SAME_RUNTIME; got: {rendered}"
     );
     assert!(
-        rendered.contains("--phase finalize-review") && rendered.contains("absent route"),
-        "error ACTION must name the dispatched review and the only degrade case; got: {rendered}"
+        rendered.contains("--phase finalize-review")
+            && rendered.contains("host-subagent pin or the AUDITOR route"),
+        "error ACTION must name the dispatched review and its two routes; got: {rendered}"
     );
     assert!(
         !rendered.contains("in the same runtime, marks"),
@@ -1714,4 +1716,143 @@ fn empty_values_are_dropped() {
     b.push("KEEP", "x").push("DROP", "");
     assert!(b.render().contains("KEEP: x"));
     assert!(!b.render().contains("DROP"));
+}
+
+const THIN_HOST_PIN: &[u8] =
+    b"host: claude\ndispatch_mode: host-subagent\nrun_id: run-1\nhost_mode: thin\n";
+
+#[test]
+fn host_subagent_block_thin_implement_carries_self_check_loop() {
+    let invocation_dir = tempfile::tempdir().unwrap();
+    let _cwd = CwdGuard::enter(invocation_dir.path());
+    let (_dir, tokens) = host_dispatch_fixture(Some(THIN_HOST_PIN));
+    let block = render_host_dispatch(&tokens, &RoutingTable::default());
+    let spawn = host_spawn_line(&block);
+    for expected in [
+        "cargo check -p <crate> --message-format=short",
+        "gal test-run --mode affected --base <Task Base Commit> --head HEAD",
+        "for at most three rounds",
+        "Make no commit, no push, and no edit to the execution prompt.",
+    ] {
+        assert!(spawn.contains(expected), "missing {expected}: {spawn}");
+    }
+    let strict = render_host_spawn_block("claude");
+    assert!(!host_spawn_line(&strict).contains("test-run"), "{strict}");
+}
+
+#[test]
+fn host_subagent_block_thin_test_skips_spawn_on_gal_receipt() {
+    let invocation_dir = tempfile::tempdir().unwrap();
+    let _cwd = CwdGuard::enter(invocation_dir.path());
+    let (_dir, mut tokens) = host_dispatch_fixture(Some(THIN_HOST_PIN));
+    tokens[1] = "test".into();
+    let block = render_host_dispatch(&tokens, &RoutingTable::default());
+    let action = block
+        .lines()
+        .find(|line| line.starts_with("ACTION: "))
+        .unwrap_or_else(|| panic!("ACTION field missing: {block}"));
+    assert!(
+        action.ends_with("When OPEN prints `TEST_RECEIPT: gal-test-entry`, skip SPAWN and CLOSE."),
+        "{action}"
+    );
+    assert!(!host_spawn_line(&block).contains("test-run"), "{block}");
+}
+
+#[test]
+fn host_subagent_block_thin_guard_requires_a_valid_pin() {
+    let invocation_dir = tempfile::tempdir().unwrap();
+    let _cwd = CwdGuard::enter(invocation_dir.path());
+    // A failed receipt keeps host_mode but loses its dispatch_mode, so it is not a valid pin.
+    use super::build::host_subagent_block;
+    let (_dir, tokens) =
+        host_dispatch_fixture(Some(b"host: claude\nrun_id: run-1\nhost_mode: thin\n"));
+    let prompt = tokens[4].trim_start_matches("#file:");
+    let block = host_subagent_block(
+        "golem-implementer",
+        "implement",
+        &tokens[3],
+        prompt,
+        ".",
+        "claude",
+        false,
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .render();
+    assert!(!block.contains("test-run"), "{block}");
+}
+
+#[test]
+fn host_subagent_block_opencode_spawn() {
+    let invocation_dir = tempfile::tempdir().unwrap();
+    let _cwd = CwdGuard::enter(invocation_dir.path());
+    let (_dir, tokens) = host_dispatch_fixture(Some(
+        b"host: opencode\ndispatch_mode: host-subagent\nrun_id: run-1\n",
+    ));
+    let block = render_host_dispatch(&tokens, &RoutingTable::default());
+    let spawn = host_spawn_line(&block);
+    for expected in [
+        "task tool",
+        "subagent_type: \"general\"",
+        "sessionID",
+        "opencode:<ref>",
+    ] {
+        assert!(spawn.contains(expected), "missing {expected}: {spawn}");
+    }
+    assert!(!spawn.contains("general-purpose"), "{spawn}");
+    assert!(!spawn.contains("Agent tool"), "{spawn}");
+    assert!(
+        block.contains("'--close' '<attempt-id>' '--session' 'opencode:<ref>'"),
+        "{block}"
+    );
+    assert_bounded_spawn_payload("opencode", spawn);
+}
+
+#[test]
+fn host_subagent_block_copilot_spawn() {
+    let invocation_dir = tempfile::tempdir().unwrap();
+    let _cwd = CwdGuard::enter(invocation_dir.path());
+    let (_dir, tokens) = host_dispatch_fixture(Some(
+        b"host: copilot\ndispatch_mode: host-subagent\nrun_id: run-1\n",
+    ));
+    let block = render_host_dispatch(&tokens, &RoutingTable::default());
+    let spawn = host_spawn_line(&block);
+    for expected in [
+        "task tool",
+        "subagent_type: \"general-purpose\"",
+        "mode: \"sync\"",
+        "COPILOT_AGENT_SESSION_ID",
+        "copilot:<ref>",
+    ] {
+        assert!(spawn.contains(expected), "missing {expected}: {spawn}");
+    }
+    assert!(!spawn.contains("Agent tool"), "{spawn}");
+    assert!(
+        block.contains("'--close' '<attempt-id>' '--session' 'copilot:<ref>'"),
+        "{block}"
+    );
+    assert_bounded_spawn_payload("copilot", spawn);
+}
+
+#[test]
+fn host_subagent_block_agy_spawn() {
+    let invocation_dir = tempfile::tempdir().unwrap();
+    let _cwd = CwdGuard::enter(invocation_dir.path());
+    let (_dir, tokens) = host_dispatch_fixture(Some(
+        b"host: agy\ndispatch_mode: host-subagent\nrun_id: run-1\n",
+    ));
+    let block = render_host_dispatch(&tokens, &RoutingTable::default());
+    let spawn = host_spawn_line(&block);
+    for expected in ["define_subagent", "invoke_subagent", "agy:<ref>"] {
+        assert!(spawn.contains(expected), "missing {expected}: {spawn}");
+    }
+    assert!(!spawn.contains("Agent tool"), "{spawn}");
+    assert!(!spawn.contains("task tool"), "{spawn}");
+    assert!(
+        block.contains("'--close' '<attempt-id>' '--session' 'agy:<ref>'"),
+        "{block}"
+    );
+    assert_bounded_spawn_payload("agy", spawn);
 }

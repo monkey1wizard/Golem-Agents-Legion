@@ -690,6 +690,36 @@ fn expected_plan_scope(binding_scope: &str) -> Option<&str> {
         .filter(|scope| !scope.is_empty())
 }
 
+/// Whether the coordinator binding is the one that `expected`, the running executable's envelope,
+/// answers for. The coordinator normally names the running executable. After a retired run was
+/// rebound, it names the executable that ended the pipeline. Doctor derives nothing itself: it
+/// takes the expected executable from `coordinator_executable` for the rebind that verifying the
+/// success handoff derived.
+fn coordinator_binding_matches(
+    binding: &pipeline::coordinator::ExecutionBinding,
+    expected: &pipeline::receipt::ReceiptEnvelope,
+    worktree_root: &str,
+    rebind: Option<&super::report_capture::ReceiptRebind>,
+) -> Result<bool, String> {
+    let running = (
+        expected.executable_path.as_str(),
+        expected.executable_sha256.as_str(),
+    );
+    let bound = super::report_capture::coordinator_executable(running, rebind);
+    if binding.binding_scope != expected.binding_scope
+        || binding.worktree_root != worktree_root
+        || (
+            binding.executable_path.as_str(),
+            binding.executable_sha256.as_str(),
+        ) != bound
+    {
+        return Ok(false);
+    }
+    // Without a rebind, the coordinator's binding digest is also the running one, as before.
+    Ok(bound != running
+        || binding.digest().map_err(|e| e.to_string())? == expected.execution_binding_sha256)
+}
+
 fn run_receipt_verifier(args: &[String]) -> ExitCode {
     let mut receipt = None;
     let mut scope = None;
@@ -727,13 +757,14 @@ fn run_receipt_verifier(args: &[String]) -> ExitCode {
             .ok_or_else(|| unreadable("file not found".into()))?;
         let text = String::from_utf8(text).map_err(|e| unreadable(e.to_string()))?;
         observation.receipt(&text);
-        let expected = super::finalize_check::receipt_envelope(Some(&scope), None)?;
-        observation.verify(&text, &expected)?;
+        // `doctor --verify-receipt` checks a finalize receipt, so it accepts a verified rebind.
+        let expected = super::report_capture::receipt_envelope_for_finalize(Some(&scope), None)?;
+        observation.verify_for_finalize(&text, &expected)?;
         if scope.starts_with("coordinator:") {
-            let actual = super::finalize_check::parse_receipt_envelope(&text)?;
+            let actual = pipeline::receipt::parse_receipt_envelope(&text)?;
             let plan_scope = scope.strip_prefix("coordinator:").unwrap();
-            let cwd =
-                super::pipeline_execution::current_worktree_root().map_err(|e| e.to_string())?;
+            let cwd = pipeline::support::worktree_root::current_worktree_root()
+                .map_err(|e| e.to_string())?;
             let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let identity = super::pipeline_execution::identify(
                 &cwd,
@@ -755,7 +786,7 @@ fn run_receipt_verifier(args: &[String]) -> ExitCode {
             let handoff = if expected_path.exists() {
                 None
             } else {
-                super::report_capture::archived_handoff_for(&expected_path)?
+                super::report_capture::archived_handoff_for_finalize(&expected_path)?
             };
             let canonical_path = match &handoff {
                 Some(handoff) => {
@@ -795,13 +826,15 @@ fn run_receipt_verifier(args: &[String]) -> ExitCode {
                 .execution_binding
                 .as_ref()
                 .ok_or("coordinator execution binding missing")?;
+            let rebind = handoff.as_ref().and_then(|handoff| handoff.rebind.as_ref());
             if state.plan_scope != plan_scope
                 || actual.plan_scope.as_deref() != Some(plan_scope)
-                || binding.binding_scope != expected.binding_scope
-                || binding.worktree_root != super::pipeline_execution::binding_path_text(&worktree)
-                || binding.executable_path != expected.executable_path
-                || binding.executable_sha256 != expected.executable_sha256
-                || binding.digest().map_err(|e| e.to_string())? != expected.execution_binding_sha256
+                || !coordinator_binding_matches(
+                    binding,
+                    &expected,
+                    &super::pipeline_execution::binding_path_text(&worktree),
+                    rebind,
+                )?
             {
                 return Err("coordinator execution binding mismatch".into());
             }
@@ -1008,6 +1041,60 @@ mod tests {
         for unbound in ["standalone", "coordinator:", "plan-a"] {
             assert_eq!(super::expected_plan_scope(unbound), None, "{unbound}");
         }
+    }
+
+    #[test]
+    fn coordinator_binding_accepts_only_a_rebind_from_it_to_the_running_executable() {
+        let root = "C:/work/tree";
+        let bound = |path: &str, sha256: char| pipeline::coordinator::ExecutionBinding {
+            version: pipeline::coordinator::ExecutionBinding::VERSION,
+            binding_scope: "coordinator:plan".into(),
+            worktree_root: root.into(),
+            executable_path: path.into(),
+            executable_sha256: sha256.to_string().repeat(64),
+        };
+        let original = bound("C:/work/tree/target/gal-pipeline/bin/a/gal.exe", 'a');
+        let running = bound("C:/work/tree/target/gal-pipeline/bin/b/gal.exe", 'b');
+        let other = bound("C:/work/tree/target/gal-pipeline/bin/c/gal.exe", 'c');
+        let expected = pipeline::receipt::ReceiptEnvelope {
+            binding_scope: running.binding_scope.clone(),
+            execution_binding_sha256: running.digest().unwrap(),
+            executable_path: running.executable_path.clone(),
+            executable_sha256: running.executable_sha256.clone(),
+            plan_scope: Some("plan".into()),
+            coordinator_path: None,
+            success_handoff: None,
+            rebind: None,
+        };
+        let rebind = |from: &pipeline::coordinator::ExecutionBinding,
+                      to: &pipeline::coordinator::ExecutionBinding| {
+            super::super::report_capture::ReceiptRebind {
+                source: pipeline::receipt::envelope::REBIND_SOURCE_RETIRED_HANDOFF.into(),
+                from_executable_path: from.executable_path.clone(),
+                from_executable_sha256: from.executable_sha256.clone(),
+                to_executable_path: to.executable_path.clone(),
+                to_executable_sha256: to.executable_sha256.clone(),
+            }
+        };
+        let matches =
+            |coordinator: &pipeline::coordinator::ExecutionBinding,
+             rebind: Option<&super::super::report_capture::ReceiptRebind>| {
+                super::coordinator_binding_matches(coordinator, &expected, root, rebind).unwrap()
+            };
+
+        // Without a rebind, only the running executable matches, as before.
+        assert!(matches(&running, None));
+        assert!(!matches(&original, None));
+        // A rebind whose `to` side is not the running executable.
+        assert!(!matches(&original, Some(&rebind(&original, &other))));
+        // A rebind whose `from` side is not the coordinator's executable.
+        assert!(!matches(&original, Some(&rebind(&other, &running))));
+        // The rebind that the success handoff derived.
+        assert!(matches(&original, Some(&rebind(&original, &running))));
+        // A rebind never moves the coordinator to another worktree or scope.
+        let mut moved = original.clone();
+        moved.worktree_root = "C:/elsewhere".into();
+        assert!(!matches(&moved, Some(&rebind(&original, &running))));
     }
     use super::*;
     use gal_foundation::health::DoctorReport;

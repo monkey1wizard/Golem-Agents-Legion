@@ -747,9 +747,79 @@ fn task_contract_digest_ignores_progress_content() {
 }
 
 #[test]
+fn task_contract_digest_ignores_text_added_at_the_top_of_a_results_section() {
+    let base = format!(
+        "{}\n## Test Results\n\n## Review Results\n",
+        two_task_contract_prompt()
+    );
+    for heading in ["## Test Results\n", "## Review Results\n"] {
+        let added = base.replacen(
+            heading,
+            &format!("{heading}\nA free sentence about the run.\n"),
+            1,
+        );
+        assert_ne!(base, added);
+        for task in [tid(1), tid(2)] {
+            assert_eq!(
+                task_contract_digest(&base, &task),
+                task_contract_digest(&added, &task),
+                "{heading}"
+            );
+        }
+    }
+}
+
+#[test]
 fn task_contract_digest_carries_version_prefix() {
     let digest = task_contract_digest(&two_task_contract_prompt(), &tid(1));
-    let hex = digest.strip_prefix("v1-task:").expect("version prefix");
+    let hex = digest.strip_prefix("v2-task:").expect("version prefix");
     assert_eq!(hex.len(), 64);
     assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+}
+
+const DECISIONS_PROMPT: &str = "# Plan\n\n## Status\n\nCurrent Task: task-one\n\n## Tasks\n\n- [ ] task-one — build it\n\n### Decisions\n\n- D-1 first decision\n\n### Notes\n\nkept note\n\n## Test Results\n\nnothing yet\n";
+
+#[test]
+fn the_prompt_contract_digest_ignores_a_decisions_row_a_status_line_and_a_results_line() {
+    let base = pipeline::task_spec::prompt_contract_digest(DECISIONS_PROMPT.as_bytes()).unwrap();
+    assert!(base.starts_with("v1-prompt-contract:"), "{base}");
+    for edited in [
+        DECISIONS_PROMPT.replace("- D-1 first decision", "- D-1 first decision\n- D-2 later"),
+        DECISIONS_PROMPT.replace("Current Task: task-one", "Current Task: task-two"),
+        DECISIONS_PROMPT.replace("nothing yet", "nothing yet\nnew line"),
+    ] {
+        assert_eq!(
+            pipeline::task_spec::prompt_contract_digest(edited.as_bytes()).unwrap(),
+            base
+        );
+    }
+}
+
+#[test]
+fn the_prompt_contract_digest_changes_with_a_task_block_or_a_sibling_section() {
+    let base = pipeline::task_spec::prompt_contract_digest(DECISIONS_PROMPT.as_bytes()).unwrap();
+    for edited in [
+        DECISIONS_PROMPT.replace("build it", "build it differently"),
+        DECISIONS_PROMPT.replace("kept note", "changed note"),
+    ] {
+        assert_ne!(
+            pipeline::task_spec::prompt_contract_digest(edited.as_bytes()).unwrap(),
+            base
+        );
+    }
+    assert_eq!(
+        pipeline::task_spec::prompt_contract_digest(&[0xff, 0xfe]),
+        None
+    );
+}
+
+#[test]
+fn the_immutable_contract_text_keeps_the_decisions_subsection() {
+    assert!(
+        pipeline::task_spec::immutable_contract_text(DECISIONS_PROMPT)
+            .contains("D-1 first decision")
+    );
+    assert!(
+        !pipeline::task_spec::prompt_contract_text(DECISIONS_PROMPT).contains("D-1 first decision")
+    );
 }

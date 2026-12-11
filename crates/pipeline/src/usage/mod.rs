@@ -12,6 +12,7 @@ pub mod evidence;
 pub mod pricing;
 pub mod quota;
 pub mod reconcile;
+pub mod report;
 pub mod store;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};

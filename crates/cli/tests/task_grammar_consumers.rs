@@ -4,7 +4,6 @@ use std::process::Command;
 use tempfile::{tempdir, TempDir};
 
 mod common;
-use common::test_gal_exe;
 
 fn tid(n: u32) -> String {
     format!("T-{n:02}")
@@ -66,9 +65,9 @@ fn write_plan(repo: &Path, name: &str, text: &str) -> PathBuf {
 }
 
 fn run_gal(repo: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(test_gal_exe())
+    common::gal_command!(args[0])
         .current_dir(repo)
-        .args(args)
+        .args(&args[1..])
         .output()
         .expect("gal binary must start")
 }
@@ -104,9 +103,9 @@ fn run_terminal_reverify(repo: &Path, prompt: &Path) -> String {
         .join(slug)
         .join("terminal-reverify.receipt.md");
     fs::create_dir_all(receipt.parent().unwrap()).unwrap();
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("pipeline-preflight")
         .current_dir(repo)
-        .args(["pipeline-preflight", "--terminal-reverify"])
+        .arg("--terminal-reverify")
         .arg(prompt)
         .output()
         .expect("terminal reverify must start");

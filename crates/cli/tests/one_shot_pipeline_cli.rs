@@ -2,6 +2,9 @@ use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, process::Command};
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
+mod common;
+
 struct AttemptHarness {
     _home: TempDir,
     _bin: TempDir,
@@ -45,9 +48,9 @@ impl AttemptHarness {
     }
 
     fn pipeline(&self, args: &[&str]) -> std::process::Output {
-        Command::new(PathBuf::from(env!("CARGO_BIN_EXE_gal")))
+        common::gal_command_at!(common::cargo_built_gal_exe(), args[0])
             .current_dir(self.repo.path())
-            .args(args)
+            .args(&args[1..])
             .env("HOME", self._home.path())
             .env("USERPROFILE", self._home.path())
             .env("PATH", &self.path)
@@ -119,10 +122,10 @@ fn run_pipeline(
     fs::write(config_dir.join("config.json"), config).unwrap();
     let workdir = temp.path().join("workdir");
     fs::create_dir_all(&workdir).unwrap();
-    let mut command = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_gal")));
+    let mut command = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline");
     command
         .current_dir(&workdir)
-        .args(["pipeline", "missing.prompt.md", "--phase", phase])
+        .args(["missing.prompt.md", "--phase", phase])
         .args(route_args)
         .env("HOME", &home)
         .env("USERPROFILE", &home);
@@ -283,11 +286,11 @@ fn run_guarded_command(
     prompt: &std::path::Path,
     command_args: &[&str],
 ) -> std::process::Output {
-    let executable = PathBuf::from(env!("CARGO_BIN_EXE_gal"));
-    let mut command = Command::new(&executable);
+    let executable = common::cargo_built_gal_path().to_path_buf();
+    let mut command = common::gal_command_at!(&executable, "pipeline");
     command
         .current_dir(repo)
-        .args(["pipeline", "--require-codex-stop-v1"])
+        .arg("--require-codex-stop-v1")
         .arg(prompt)
         .args(command_args)
         .env("PLUGIN_DATA", plugin)
@@ -339,10 +342,9 @@ fn submit_guarded_task_quality_receipt(
         serde_json::to_vec_pretty(&receipt).unwrap(),
     )
     .unwrap();
-    let output = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_gal")))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo)
         .args([
-            "pipeline",
             "--require-codex-stop-v1",
             prompt.to_str().unwrap(),
             "--submit-checkpoint-receipt",
@@ -496,10 +498,9 @@ fn host_pinned_one_shot_override_uses_the_routed_executor() {
         "# pipeline-preflight receipt\nrun_id: fixture-run\nhost: codex\ndispatch_mode: host-subagent\n",
     )
     .unwrap();
-    let output = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_gal")))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .args([
-            "pipeline",
             prompt.to_str().unwrap(),
             "--phase",
             "implement",
@@ -797,10 +798,9 @@ fn handback_requires_the_coordinator_route_digest_to_match_the_log() {
 
     let receipt = root.join("handback.receipt.md");
     let run_handback = || {
-        Command::new(PathBuf::from(env!("CARGO_BIN_EXE_gal")))
+        common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline-handback-check")
             .current_dir(root)
             .args([
-                "pipeline-handback-check",
                 prompt.to_str().unwrap(),
                 "--receipt",
                 receipt.to_str().unwrap(),

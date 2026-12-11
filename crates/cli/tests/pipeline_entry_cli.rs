@@ -27,7 +27,7 @@ fn installed_parent_hands_off_every_trust_bearing_command() {
         .and_then(Path::parent)
         .unwrap();
     let installed = TempDir::new().unwrap();
-    let parent_source = Path::new(env!("CARGO_BIN_EXE_gal"));
+    let parent_source = common::cargo_built_gal_exe();
     let parent = installed
         .path()
         .join(if cfg!(windows) { "gal.exe" } else { "gal" });
@@ -103,7 +103,7 @@ fn installed_parent_hands_off_from_source_checkout_subdirectory() {
     let parent = installed
         .path()
         .join(if cfg!(windows) { "gal.exe" } else { "gal" });
-    copy_executable(Path::new(env!("CARGO_BIN_EXE_gal")), &parent);
+    copy_executable(common::cargo_built_gal_exe(), &parent);
 
     for (subdirectory, command) in [
         ("crates", "naming-gate"),
@@ -112,9 +112,8 @@ fn installed_parent_hands_off_from_source_checkout_subdirectory() {
     ] {
         let cwd = source.join(subdirectory);
         assert!(cwd.is_dir(), "missing fixture directory {}", cwd.display());
-        let output = Command::new(&parent)
+        let output = common::gal_command_at!(&parent, command)
             .current_dir(&cwd)
-            .arg(command)
             .arg("--handoff-probe")
             .output()
             .unwrap();
@@ -183,15 +182,11 @@ fn guarded_entry_binding_is_accepted_by_finalize_and_doctor_receipt_verifiers() 
         &worktree,
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
         .env_remove("GAL_PINNED_EXECUTABLE_SHA256")
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -214,10 +209,9 @@ fn guarded_entry_binding_is_accepted_by_finalize_and_doctor_receipt_verifiers() 
     for cwd in [repo.path().to_path_buf(), prompt_dir.clone()] {
         let receipt = repo.path().join("finalize.receipt.md");
         let _ = fs::remove_file(&receipt);
-        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        let output = common::gal_command_at!(common::cargo_built_gal_exe(), "finalize-check")
             .current_dir(&cwd)
             .args([
-                "finalize-check",
                 plan.to_str().unwrap(),
                 "--hygiene-only",
                 "--scope",
@@ -244,10 +238,9 @@ fn guarded_entry_binding_is_accepted_by_finalize_and_doctor_receipt_verifiers() 
         assert_eq!(field("executable_path"), binding.executable_path);
         assert_eq!(field("execution_binding_sha256"), binding.digest().unwrap());
 
-        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        let output = common::gal_command_at!(common::cargo_built_gal_exe(), "doctor")
             .current_dir(&cwd)
             .args([
-                "doctor",
                 "--verify-receipt",
                 receipt.to_str().unwrap(),
                 "--expect-scope",
@@ -315,10 +308,10 @@ fn checkout_with_unrelated_cli_package_does_not_start_a_build() {
     let old_path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(shim).chain(std::env::split_paths(&old_path)))
         .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline-preflight")
         .current_dir(fixture.path())
         .env("PATH", path)
-        .args(["pipeline-preflight", "--help"])
+        .args(["--help"])
         .output()
         .unwrap();
 
@@ -343,16 +336,15 @@ fn private_generation_hash_mismatch_rejects_checks_before_handler() {
     let parent = installed
         .path()
         .join(if cfg!(windows) { "gal.exe" } else { "gal" });
-    copy_executable(Path::new(env!("CARGO_BIN_EXE_gal")), &parent);
+    copy_executable(common::cargo_built_gal_exe(), &parent);
     let private_dir = source.join("target/gal-pipeline/bin/not-a-valid-binding");
     fs::create_dir_all(&private_dir).unwrap();
     let private_exe = private_dir.join(if cfg!(windows) { "gal.exe" } else { "gal" });
     copy_executable(&parent, &private_exe);
 
     for command in ["pipeline-converge-check", "pipeline-handback-check"] {
-        let output = Command::new(&private_exe)
+        let output = common::gal_command_at!(&private_exe, command)
             .current_dir(source)
-            .arg(command)
             .arg("--handler-must-not-run")
             .output()
             .unwrap();
@@ -490,14 +482,10 @@ fn missing_grant_fails_before_creating_authority_or_starting_provider() {
         format!("## Tasks\n\n- [ ] {task} guarded entry\n\n## Test Plan\n"),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -511,10 +499,9 @@ fn missing_grant_fails_before_creating_authority_or_starting_provider() {
 fn carried_entry_invalid_route_does_not_create_custody() {
     let repo = TempDir::new().unwrap();
     init_repo(repo.path());
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .args([
-            "pipeline",
             ".dev/plans/plan.prompt.md",
             "--require-codex-stop-v1",
             "--executor",
@@ -536,14 +523,10 @@ fn carried_entry_missing_grant_precedes_guarded_custody() {
     let prompt = repo.path().join(".dev/plans/plan.prompt.md");
     fs::create_dir_all(prompt.parent().unwrap()).unwrap();
     fs::write(&prompt, "## Tasks\n").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -569,14 +552,10 @@ fn carried_entry_pinned_reentry_reaches_coordinator_before_grant_check() {
     )
     .unwrap();
     fs::write(root.join("coordinator.json"), "invalid coordinator").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -612,14 +591,10 @@ fn carried_entry_active_attempt_precedes_grant_check() {
         serde_json::to_vec(&state).unwrap(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -685,14 +660,10 @@ fn expired_or_stale_grant_fails_closed_without_starting_provider() {
         "t1",
         &worktree,
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -714,14 +685,10 @@ fn expired_or_stale_grant_fails_closed_without_starting_provider() {
         "t1",
         &worktree,
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -765,14 +732,10 @@ fn binding_mismatch_fails_closed() {
         "t1",
         &worktree,
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -800,14 +763,10 @@ fn binding_mismatch_fails_closed() {
     control["session_id"] = serde_json::json!("mismatched-session");
     fs::write(&control_path, serde_json::to_vec_pretty(&control).unwrap()).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -859,15 +818,11 @@ fn missing_or_stale_self_bootstrap_proof_yields_root_checkpoint() {
     );
 
     // Run without GAL_PINNED_EXECUTABLE_SHA256 (missing proof)
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
         .env_remove("GAL_PINNED_EXECUTABLE_SHA256")
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
 
@@ -939,18 +894,14 @@ fn executable_hash_mismatch_yields_root_checkpoint_and_never_authorizes_gate() {
         &worktree,
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
         .env(
             "GAL_PINNED_EXECUTABLE_SHA256",
             "0000000000000000000000000000000000000000000000000000000000000000",
         )
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
 
@@ -1018,17 +969,13 @@ fn preflight_failure_stops_with_zero_provider_starts_and_no_mutation() {
         &worktree,
     );
 
-    let gal_hash = hash_file(Path::new(env!("CARGO_BIN_EXE_gal")));
+    let gal_hash = hash_file(common::cargo_built_gal_exe());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
         .env("GAL_PINNED_EXECUTABLE_SHA256", &gal_hash)
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
 
@@ -1108,17 +1055,13 @@ fn valid_entry_runs_preflight_and_reaches_task_quality_checkpoint() {
         &worktree,
     );
 
-    let gal_hash = hash_file(Path::new(env!("CARGO_BIN_EXE_gal")));
+    let gal_hash = hash_file(common::cargo_built_gal_exe());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
         .env("PLUGIN_DATA", plugin.path())
         .env("GAL_PINNED_EXECUTABLE_SHA256", &gal_hash)
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .output()
         .unwrap();
 
@@ -1155,9 +1098,8 @@ fn valid_entry_runs_preflight_and_reaches_task_quality_checkpoint() {
 fn ordinary_pipeline_omission_defaults_remain_on_legacy_route() {
     let repo = TempDir::new().unwrap();
     init_repo(repo.path());
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "pipeline")
         .current_dir(repo.path())
-        .args(["pipeline"])
         .output()
         .unwrap();
     assert!(!output.status.success());

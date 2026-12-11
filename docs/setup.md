@@ -92,11 +92,21 @@ The script installs `gal.exe` and the source assets to `%LOCALAPPDATA%\Programs\
 
 #### PowerShell Alias Collision
 
-PowerShell has a built-in alias named `gal` that maps to `Get-Alias`. In every PowerShell session, including scripts, the bare name `gal` runs `Get-Alias` instead of the GAL binary. Call `gal.exe` explicitly, use the full path to the binary, or remove the alias in your PowerShell `$PROFILE`:
+PowerShell has a built-in alias named `gal` that maps to `Get-Alias`. PowerShell resolves an alias before it searches `PATH`, so in every PowerShell session, including scripts, the bare name `gal` runs `Get-Alias` and never reaches the GAL binary. The command prints a list of aliases or an alias lookup error instead of running GAL. The alias is read-only, so it cannot be removed without `-Force`.
+
+To see the conflict, run `Get-Alias gal`. In PowerShell 7 it shows `gal -> Get-Alias`, and `Get-Command gal -All` lists the alias before `gal.exe`.
+
+Use one of these ways to run GAL in PowerShell:
+
+- Call `gal.exe` instead of `gal`, for example `gal.exe --version`. This works in every session and needs no setup.
+- Call the binary by its full path, for example `& "$env:LOCALAPPDATA\Programs\gal\gal.exe" --version`.
+- Remove the alias from the current session with the command below. The change lasts until the session ends. After it runs, `gal` resolves to `gal.exe` on `PATH`.
 
 ```powershell
-Remove-Item Alias:gal -Force -ErrorAction SilentlyContinue
+Remove-Item Alias:gal -Force
 ```
+
+The GAL installer and GAL itself never change your PowerShell `$PROFILE`. If you want the alias removed in every session, add the `Remove-Item` line to your own `$PROFILE`. Command examples elsewhere in the GAL documentation write `gal`. In PowerShell, read them as `gal.exe` unless you removed the alias.
 
 ### Refresh Deployment
 

@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
+mod common;
+
 const PASSING_COMMAND: &str = "git --version";
 const FAILING_COMMAND: &str = "git rev-parse --verify refs/heads/no-such-branch";
 /// The branch that `FAILING_COMMAND` looks for. Creating it makes the check pass.
@@ -53,7 +56,7 @@ impl Fixture {
     /// `gal` run in the fixture repository, with the home and Codex directories
     /// pointing into the fixture home so no host model cache is read.
     fn isolated_gal_command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gal"));
+        let mut command = common::gal_command!("quickfix-run");
         command
             .current_dir(self.repo.path())
             .env("HOME", self.home.path())
@@ -68,7 +71,7 @@ impl Fixture {
 
     fn open(&self, host: &str) -> Output {
         self.isolated_gal_command()
-            .args(["quickfix-run", "--open", "--host", host])
+            .args(["--open", "--host", host])
             .output()
             .unwrap()
     }
@@ -535,7 +538,7 @@ fn session_timestamp(manifest: &Value) -> String {
 impl Fixture {
     fn close(&self, attempt: &str, session: &str) -> Output {
         self.isolated_gal_command()
-            .args(["quickfix-run", "--close", attempt, "--session", session])
+            .args(["--close", attempt, "--session", session])
             .output()
             .unwrap()
     }
@@ -609,13 +612,7 @@ impl Fixture {
 
     fn review(&self, attempt: &str, session: &str) -> Output {
         self.isolated_gal_command()
-            .args([
-                "quickfix-run",
-                "--arch-review",
-                attempt,
-                "--session",
-                session,
-            ])
+            .args(["--arch-review", attempt, "--session", session])
             .output()
             .unwrap()
     }
@@ -921,9 +918,8 @@ fn architect_review_usage_requires_attempt_and_session() {
             "attempt id",
         ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        let output = common::gal_command!("quickfix-run")
             .current_dir(fixture.repo.path())
-            .arg("quickfix-run")
             .args(args)
             .output()
             .unwrap();
@@ -1346,9 +1342,9 @@ fn repeated_close_is_refused_and_leaves_the_manifest_unchanged() {
 fn close_requires_a_session_reference() {
     let (fixture, attempt) = open_fixture_with_dirty_file("claude", default_models());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command!("quickfix-run")
         .current_dir(fixture.repo.path())
-        .args(["quickfix-run", "--close", &attempt])
+        .args(["--close", &attempt])
         .output()
         .unwrap();
 
@@ -1361,7 +1357,7 @@ fn close_requires_a_session_reference() {
 impl Fixture {
     fn land(&self, flag: &str, attempt: &str) -> Output {
         self.isolated_gal_command()
-            .args(["quickfix-run", flag, attempt])
+            .args([flag, attempt])
             .output()
             .unwrap()
     }
@@ -1670,9 +1666,9 @@ fn merge_is_refused_on_another_branch() {
 fn commit_and_merge_require_an_attempt_id() {
     let (fixture, _attempt) = completed_attempt();
     for flag in ["--commit", "--merge"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        let output = common::gal_command!("quickfix-run")
             .current_dir(fixture.repo.path())
-            .args(["quickfix-run", flag])
+            .args([flag])
             .output()
             .unwrap();
         assert!(!output.status.success());

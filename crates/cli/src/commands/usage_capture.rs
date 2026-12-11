@@ -25,9 +25,10 @@ use pipeline::usage::reconcile::{
     reconcile, ClockDomain, ElapsedInterval, ObservationRecord, ReconcileError, ReconcileInput,
 };
 use pipeline::usage::store::{Publication, StoreError, UsageStore, MAX_PAGE_LIMIT};
-use pipeline::usage::{
-    digest_bytes, SnapshotEvidence, StoredRecord, UsageSnapshot, RECORD_SCHEMA_VERSION,
-};
+// The integration tests that include this file with `#[path]` call `record_ids` through it.
+#[allow(unused_imports)]
+pub(crate) use pipeline::usage::store::record_ids;
+use pipeline::usage::{digest_bytes, SnapshotEvidence, UsageSnapshot, RECORD_SCHEMA_VERSION};
 use thiserror::Error;
 
 #[derive(Default)]
@@ -45,6 +46,18 @@ pub(crate) struct AttemptAttribution {
     pub source_plan: Option<std::path::PathBuf>,
 }
 
+/// Takes the lock that orders run records, with the bounded wait of the operation lock, because
+/// both locks are shared by every worktree of the repository.
+fn run_lock(common_dir: &Path) -> Result<fs::File, String> {
+    use pipeline::support::file_lock::{wait_for_file_lock, LockWait, LOCK_TIMEOUT};
+    let path = common_dir.join("gal/evidence/v1/.run-lock");
+    match wait_for_file_lock(&path, LOCK_TIMEOUT, |line| eprintln!("{line}")) {
+        Ok(LockWait::Held(file)) => Ok(file),
+        Ok(LockWait::TimedOut(detail)) => Err(format!("run lock timeout: {detail}")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn ensure_run(
     common_dir: &Path,
     workdir: &Path,
@@ -60,15 +73,7 @@ fn ensure_run(
 > {
     let evidence_store =
         pipeline::report::EvidenceStore::open(common_dir).map_err(|error| error.to_string())?;
-    let lock_dir = common_dir.join("gal/evidence/v1");
-    fs::create_dir_all(&lock_dir).map_err(|error| error.to_string())?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_dir.join(".run-lock"))
-        .map_err(|error| error.to_string())?;
-    fs2::FileExt::lock_exclusive(&lock).map_err(|error| error.to_string())?;
+    let _lock = run_lock(common_dir)?;
     let roster;
     match evidence_store.read(run_id, "run") {
         Ok(record) => {
@@ -82,7 +87,7 @@ fn ensure_run(
                         .as_str()
                         .map(str::to_owned),
                 },
-            ))
+            ));
         }
         Err(StoreError::NotFound(_)) => {
             roster = pipeline::report::read_design_roster_version(workdir)
@@ -360,7 +365,7 @@ pub(crate) fn text_authority_sha256(
 pub(crate) fn text_result_section(phase: &str) -> &'static str {
     match phase {
         "test" => "Test Results",
-        "audit" | "finalize-review" => "Review Results",
+        "audit" => "Review Results",
         "implement" => "Status",
         _ => "Research",
     }
@@ -371,6 +376,11 @@ pub(crate) fn text_result_section(phase: &str) -> &'static str {
 fn verify_text_disposition(record: &pipeline::report::EvidenceRecord) -> Result<(), String> {
     let content = &record.content;
     let bad = |what: &str| format!("text disposition {} {what}", record.event_id);
+    if record.phase == "finalize-review" {
+        return Err(bad(
+            "is a finalize-review disposition, which has no text mode",
+        ));
+    }
     if text_field(content, "reason") != Some("no-routing")
         || text_field(content, "resolved_mode") != Some("text")
         || !content["effective_route"].is_null()
@@ -539,7 +549,7 @@ pub(crate) fn verify_chain(events: &[pipeline::report::EvidenceRecord]) -> Resul
                     return Err(format!(
                         "disposition {} has an unknown kind",
                         record.event_id
-                    ))
+                    ));
                 }
             }
         } else {
@@ -704,7 +714,7 @@ pub(crate) fn publish_provider_attempt(
         Publication::Replayed => {
             return Err(format!(
                 "expected attempt {attempt_id} was already published"
-            ))
+            ));
         }
     }
     let mut content = serde_json::Map::new();
@@ -965,7 +975,8 @@ pub(crate) fn read_pin_history(
                 || item.canonical_prompt_path != prompt
                 || item.plan_scope != plan_scope
                 || item.run_id.is_empty()
-                || !matches!(item.host.as_str(), "none" | "claude" | "codex")
+                || (item.host != "none"
+                    && dispatch::host_session::HostKind::parse(&item.host).is_none())
                 || !matches!(item.dispatch_mode.as_str(), "routed" | "host-subagent")
                 || (item.host == "none" && item.dispatch_mode == "host-subagent")
                 || item.effective_from_unix >= item.effective_until_unix
@@ -1012,13 +1023,7 @@ pub(crate) fn publish_pin_history(
         &item.plan_scope,
         Some(Path::new(&item.canonical_prompt_path)),
     )?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(common_dir.join("gal/evidence/v1/.run-lock"))
-        .map_err(|e| e.to_string())?;
-    fs2::FileExt::lock_exclusive(&lock).map_err(|e| e.to_string())?;
+    let _lock = run_lock(common_dir)?;
     let history = read_pin_history(
         &store,
         &fixed,
@@ -1062,7 +1067,7 @@ pub(crate) fn publish_pin_history(
     }
     if parse_pin_history(&content).is_none()
         || item.run_id.is_empty()
-        || !matches!(item.host.as_str(), "none" | "claude" | "codex")
+        || (item.host != "none" && dispatch::host_session::HostKind::parse(&item.host).is_none())
         || !matches!(item.dispatch_mode.as_str(), "routed" | "host-subagent")
         || (item.host == "none" && item.dispatch_mode == "host-subagent")
     {
@@ -1141,6 +1146,66 @@ pub(crate) fn read_pin_bindings(
         }
     }
     Ok(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_record(phase: &str) -> pipeline::report::EvidenceRecord {
+        let scope_id = "scope-1";
+        let commit = "commit-1";
+        let prompt_sha256 = "prompt-1";
+        let authority_sha256 = text_authority_sha256(prompt_sha256, scope_id, phase, commit);
+        let content = serde_json::json!({
+            "reason": "no-routing",
+            "resolved_mode": "text",
+            "scope_id": scope_id,
+            "commit": commit,
+            "prompt_sha256": prompt_sha256,
+            "authority_sha256": authority_sha256,
+            "result_binding": {
+                "task_id": scope_id,
+                "phase": phase,
+                "commit": commit,
+                "result_section": text_result_section(phase),
+            },
+        });
+        pipeline::report::EvidenceRecord {
+            schema_version: 1,
+            event_id: "text-1".into(),
+            operation_id: "operation-1".into(),
+            run_id: "run-1".into(),
+            plan_generation: None,
+            task_id: None,
+            attempt_id: None,
+            parent_attempt_id: None,
+            phase: phase.into(),
+            source_kind: "usage-disposition".into(),
+            source_version: "1".into(),
+            recorded_at_unix_ms: 0,
+            content_hash: String::new(),
+            content,
+        }
+    }
+
+    #[test]
+    fn text_disposition_rejects_finalize_review_accepts_other_phases() {
+        assert_eq!(
+            verify_text_disposition(&text_record("finalize-review")),
+            Err(
+                "text disposition text-1 is a finalize-review disposition, which has no text mode"
+                    .to_string()
+            )
+        );
+        for phase in ["audit", "test", "implement"] {
+            assert_eq!(
+                verify_text_disposition(&text_record(phase)),
+                Ok(()),
+                "{phase}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1681,8 +1746,6 @@ pub(crate) fn capture_logged_attempt(
 /// Failure of a capture or of a shared snapshot publication.
 #[derive(Debug, Error)]
 pub(crate) enum CaptureError {
-    #[error("the executor log cannot be read: {0}")]
-    Log(String),
     #[error("the usage snapshot cannot be encoded: {0}")]
     Encode(String),
     #[error(transparent)]
@@ -1730,46 +1793,6 @@ pub(crate) fn unix_ms_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
-}
-
-/// Reads the usage block of an executor log. A log without the block returns `None`,
-/// and so does a block that holds no observations. A malformed block is an error.
-///
-/// The null identity fields of each observation are filled before it is returned. A value
-/// the provider supplied is never replaced.
-pub(crate) fn read_attempt_usage(
-    log: &Path,
-    run_id: &str,
-    plan_id: &str,
-    attempt_id: &str,
-) -> Result<Option<AttemptUsage>, CaptureError> {
-    let text = fs::read_to_string(log)
-        .map_err(|error| CaptureError::Log(format!("{}: {error}", log.display())))?;
-    if !text
-        .lines()
-        .any(|line| line.starts_with("usage_extension:"))
-    {
-        return Ok(None);
-    }
-    let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name));
-    let encoded = field("usage_observations: ")
-        .ok_or_else(|| CaptureError::Log("usage_observations is missing".to_owned()))?;
-    let mut observations: Vec<UsageObservation> =
-        serde_json::from_str(encoded).map_err(|error| {
-            CaptureError::Log(format!("usage_observations is not valid JSON: {error}"))
-        })?;
-    if observations.is_empty() {
-        return Ok(None);
-    }
-    let header = LogHeader::read(&text);
-    for observation in &mut observations {
-        fill_identity(observation, run_id, plan_id, attempt_id, &header);
-    }
-    Ok(Some(AttemptUsage {
-        attempt_id: attempt_id.to_owned(),
-        observations,
-        elapsed_ms: field("usage_elapsed_ms: ").and_then(|value| value.parse().ok()),
-    }))
 }
 
 /// Identity fields that the header of an executor log holds. A `none` value, an empty
@@ -1828,23 +1851,6 @@ fn fill_identity(
 fn fill_missing(field: &mut Option<String>, value: Option<&str>) {
     if field.is_none() {
         *field = value.map(str::to_owned);
-    }
-}
-
-/// Lists the record identifiers of one kind in a run, page by page.
-pub(crate) fn record_ids<R: StoredRecord>(
-    store: &UsageStore,
-    run_id: &str,
-) -> Result<Vec<String>, StoreError> {
-    let mut ids = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let page = store.list_page::<R>(run_id, after.as_deref(), MAX_PAGE_LIMIT)?;
-        ids.extend(page.entries.into_iter().map(|entry| entry.record_id));
-        match page.next_after {
-            Some(next) => after = Some(next),
-            None => return Ok(ids),
-        }
     }
 }
 
@@ -2013,23 +2019,6 @@ pub(crate) fn capture_attempt(
         snapshot_id: Some(snapshot_id),
         cutoff_unix_ms,
     })
-}
-
-/// Captures the usage block of one attempt log into the run's usage store.
-/// Returns `None` when the log carries no usage to capture. The plan identifier fills
-/// the observations that name no plan.
-pub(crate) fn capture_log(
-    common_dir: &Path,
-    run_id: &str,
-    plan_id: &str,
-    attempt_id: &str,
-    log: &Path,
-) -> Result<Option<CaptureReport>, CaptureError> {
-    let Some(usage) = read_attempt_usage(log, run_id, plan_id, attempt_id)? else {
-        return Ok(None);
-    };
-    let store = UsageStore::open(common_dir)?;
-    capture_attempt(&store, run_id, &usage, unix_ms_now()).map(Some)
 }
 
 /// Run identity of a pipeline attempt, in the form that `gal usage collect` binds. It holds the

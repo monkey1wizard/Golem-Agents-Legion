@@ -701,6 +701,7 @@ impl OpenCodeProjectionHealthCheck {
                     .and_then(|name| name.strip_suffix(".agent.md"))
                     .map(str::to_string)
             })
+            .filter(|name| !ORCHESTRATED_ONLY_GOLEM_NAMES.contains(&name.as_str()))
             .collect())
     }
 
@@ -922,6 +923,12 @@ impl HealthCheck for OpenCodeProjectionHealthCheck {
             let Some(name) = file_name.strip_suffix(".md") else {
                 continue;
             };
+            if ORCHESTRATED_ONLY_GOLEM_NAMES.contains(&name) {
+                findings.push(DoctorFinding::warning(format!(
+                    "OpenCode agent '{name}' is orchestrated-only but has lockfile attribution — run `gal refresh`"
+                )));
+                continue;
+            }
             if !self
                 .canonical_root
                 .join("agy-agents")

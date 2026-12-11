@@ -67,6 +67,25 @@ fn read(relative: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
 }
 
+/// Reads a module that is one file plus the files of the directory with the same name.
+fn read_module(relative: &str) -> String {
+    let mut text = read(relative);
+    let directory = repo_root().join(relative).with_extension("");
+    let mut files: Vec<PathBuf> = fs::read_dir(&directory)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", directory.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+        .collect();
+    files.sort();
+    for file in files {
+        text.push_str(
+            &fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display())),
+        );
+    }
+    text
+}
+
 /// Returns true when a line names a forbidden write or dispatch with no negation.
 fn permits_forbidden_action(line: &str) -> bool {
     let line = line.to_lowercase();
@@ -149,7 +168,7 @@ fn contract_limits_match_the_production_probe() {
 
 #[test]
 fn contract_commands_and_store_path_match_the_cli() {
-    let usage = read("crates/cli/src/commands/usage.rs");
+    let usage = read_module("crates/cli/src/commands/usage.rs");
     let store = read("crates/pipeline/src/usage/store.rs");
     let contract = read(CONTRACT);
 

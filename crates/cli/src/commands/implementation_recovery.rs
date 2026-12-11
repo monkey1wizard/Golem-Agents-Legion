@@ -1,15 +1,22 @@
-use super::converge_check::{
-    current_task_value, read_validated_bytes, scan_plan_log_dir, AttemptEvidence, CurrentTaskValue,
-};
-use super::finalize_check::{commit_note_hash, parse_receipt_envelope, receipt_envelope};
 use super::pipeline_execution::binding_path_text;
-use super::pipeline_preflight::DispatchMode;
-use super::report_capture::{resolve_run, RunAssociation};
+use super::report_capture::receipt_envelope;
+use super::run_state::run_binding::{resolve_run, RunAssociation};
+use super::support::repo_read::read_validated_bytes;
+use crate::commands::run_state::attempt_log::scan_plan_log_dir;
 use dispatch::dispatch::{
     acquire_prompt_writer_lease, CleanupDisposition, TerminalState, UsageCollection,
 };
 use gal_foundation::validated_repo_path::{ValidatedRepoPath, ValidatedRepoPathMode};
+use pipeline::attempt_evidence::AttemptEvidence;
+use pipeline::preflight_pin::DispatchMode;
+use pipeline::prompt_status::{current_task_value, CurrentTaskValue};
+use pipeline::receipt::parse_receipt_envelope;
+use pipeline::recovery_decision::{
+    existing_record_action, placed_verification, seal_requirements, PlacedVerification,
+    RecordAction,
+};
 use pipeline::report::{EvidenceRecord, EvidenceStore};
+use pipeline::task_spec::commit_note_hash;
 use pipeline::task_spec::{extract_plan_task_goal, parse_plan_task_files};
 use pipeline::usage::store::MAX_PAGE_LIMIT;
 use pipeline::usage::{digest_bytes, StoreError};
@@ -18,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 
 const MODE: &str = "owner-adopted-current-content";
@@ -127,12 +135,6 @@ impl Sources {
     }
 }
 
-pub(super) struct RecoveredImplementation {
-    pub(super) retry_started: u64,
-    pub(super) test_started: u64,
-    pub(super) test_tier: Option<dispatch::model_tier::ModelTier>,
-}
-
 struct Location {
     repo: PathBuf,
     prompt: PathBuf,
@@ -194,19 +196,16 @@ fn hex(value: &str, lengths: &[usize]) -> bool {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = Command::new("git")
+    let output = crate::commands::support::git::build_git_in(repo)
         .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .current_dir(repo)
         .args(args)
         .output()
         .map_err(error)?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
-        Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
+        Err(crate::commands::support::git::describe_git_failure(
+            args, &output,
         ))
     }
 }
@@ -269,7 +268,7 @@ fn put(repo: &Path, relative: &Path, bytes: &[u8]) -> Result<(), String> {
     binding.recheck().map_err(error)?;
     let temporary = parent.join(format!(
         ".publish-{}.tmp",
-        super::dispatch::new_attempt_token()
+        crate::commands::run_state::attempt_token::new_attempt_token()
     ));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -308,7 +307,7 @@ impl Location {
         }
         let task_dir = PathBuf::from(format!(".dev/pipeline/{scope}/{task}"));
         let recovery_dir = task_dir.join(EVENT);
-        let common = super::usage::git_common_dir_in(&root)?;
+        let common = pipeline::support::git_dir::git_common_dir_in(&root)?;
         let key =
             digest_bytes(format!("{}\n{prompt_text}\n{task}", binding_path_text(&root)).as_bytes());
         Ok(Self {
@@ -382,10 +381,10 @@ fn task_contract(prompt: &str, task: &str) -> Result<(String, HashSet<String>), 
     } else {
         first.into()
     };
-    let rows = super::test_plan_table::scan_test_plan_rows(prompt)
+    let rows = pipeline::receipt::test_plan_table::scan_test_plan_rows(prompt)
         .into_iter()
         .filter(|row| {
-            super::test_plan_table::covered_task_ids(&row.covers_cell)
+            pipeline::receipt::test_plan_table::covered_task_ids(&row.covers_cell)
                 .iter()
                 .any(|id| id == task)
         })
@@ -638,7 +637,7 @@ fn dispatch_header(log: &str) -> Result<&str, String> {
 }
 
 fn session(value: &str) -> bool {
-    super::converge_check::is_provider_session(value)
+    pipeline::attempt_evidence::is_provider_session(value)
         && value.len() <= 256
         && value
             .bytes()
@@ -844,14 +843,50 @@ fn verify_v2(
     Ok(())
 }
 
+/// True when a host `implement` attempt after a sealed recovery changed nothing on the
+/// recovered commit: its terminal state is `no-writeback`, its open and close `HEAD` are the
+/// sealed final commit, and the committed-task witness holds for it. Anything else after the
+/// seal stays in the history, so the recovery reads it as it did before.
+fn passed_over_after_seal(
+    location: &Location,
+    prompt: &str,
+    final_commit: &str,
+    attempt: &AttemptEvidence,
+) -> bool {
+    let header = |name: &str| attempt.headers.get(name).map(String::as_str);
+    let open = header(dispatch::host_attempt_state::HOST_ATTEMPT_OPEN_HEAD_HEADER);
+    header("executor") == Some("host-subagent")
+        && attempt.terminal_state == "no-writeback"
+        && open == Some(final_commit)
+        && super::run_state::prompt_status::committed_no_writeback_witness(
+            &location.repo,
+            &location.repo.join(&location.prompt),
+            prompt,
+            &location.task,
+            open,
+            header(dispatch::host_attempt_state::HOST_ATTEMPT_CLOSE_HEAD_HEADER),
+        )
+        .is_some()
+}
+
 fn attempt_pair(
     location: &Location,
+    prompt: &str,
     final_commit: &str,
     allowlist: &HashSet<String>,
     delta: &[DeltaEntry],
     retained_retry: Option<&str>,
+    sealed: bool,
 ) -> Result<(String, Attempt, Attempt), String> {
     let mut attempts = implementation_history(location)?;
+    if sealed {
+        while attempts
+            .last()
+            .is_some_and(|last| passed_over_after_seal(location, prompt, final_commit, last))
+        {
+            attempts.pop();
+        }
+    }
     if let Some(retained_retry) = retained_retry {
         let pos = attempts
             .iter()
@@ -1206,6 +1241,7 @@ fn collect_sources(
         RecoverySnapshot::Superseded(recorded) => Some(recorded),
         _ => None,
     };
+    let sealed = matches!(snapshot, RecoverySnapshot::Sealed(_));
     let scope_dir = location
         .pin_path()
         .parent()
@@ -1295,10 +1331,13 @@ fn collect_sources(
     )?;
     let pin_path = location.pin_path();
     let pin_text = read_text(&location.repo, &pin_path)?;
-    let pin = super::dispatch::read_preflight_pin(&location.repo, &location.prompt)
-        .map_err(|err| format!("cannot read recovery preflight pin: {err:?}"))?;
+    let pin = crate::commands::run_state::preflight_pin::read_preflight_pin(
+        &location.repo,
+        &location.prompt,
+    )
+    .map_err(|err| format!("cannot read recovery preflight pin: {err:?}"))?;
     let run = &pin.run_id;
-    let common = super::usage::git_common_dir_in(&location.repo)?;
+    let common = pipeline::support::git_dir::git_common_dir_in(&location.repo)?;
     let association_probe = scope_dir.join(".implementation-recovery-run-association");
     if file_binding(&location.repo, &association_probe)?.exists()
         || pin.dispatch_mode != DispatchMode::Routed
@@ -1329,8 +1368,15 @@ fn collect_sources(
     let retained_retry = superseded
         .map(|record| string(&record["retry_attempt"], "log"))
         .transpose()?;
-    let (original_base, original_attempt, retry_attempt) =
-        attempt_pair(location, &final_commit, &allowlist, &delta, retained_retry)?;
+    let (original_base, original_attempt, retry_attempt) = attempt_pair(
+        location,
+        prompt,
+        &final_commit,
+        &allowlist,
+        &delta,
+        retained_retry,
+        sealed,
+    )?;
     git(
         &location.repo,
         &["merge-base", "--is-ancestor", run_base, &original_base],
@@ -1523,8 +1569,11 @@ fn value_digest(value: &Value) -> Result<String, String> {
 /// when the AUDIT decision of the task requires it.
 fn recovery_phases(location: &Location) -> Result<&'static [&'static str], String> {
     let prompt = read_text(&location.repo, &location.prompt)?;
-    let decision =
-        super::converge_check::audit_requirement_for(&location.repo, &prompt, &location.task);
+    let decision = crate::commands::run_state::audit_requirement::audit_requirement_for(
+        &location.repo,
+        &prompt,
+        &location.task,
+    );
     Ok(if decision.required {
         &["test", "audit"]
     } else {
@@ -1573,6 +1622,14 @@ fn artifact_snapshot(location: &Location, delta: &[DeltaEntry]) -> Result<Value,
     .map_err(error)
 }
 
+/// Refuse sources that were read again when they differ from the recorded ones.
+fn check_sources_unchanged(sources: &Sources, recorded: &Value) -> Result<(), String> {
+    if sources.value() != *recorded {
+        return Err("implementation recovery source evidence changed".into());
+    }
+    Ok(())
+}
+
 fn verify_candidate(
     location: &Location,
     prompt: &str,
@@ -1590,9 +1647,7 @@ fn verify_candidate(
         RecoverySnapshot::Current
     };
     let sources = collect_sources(location, prompt, authorization, snapshot)?;
-    if sources.value() != *recorded {
-        return Err("implementation recovery source evidence changed".into());
-    }
+    check_sources_unchanged(&sources, recorded)?;
     if !sealed && artifact_snapshot(location, &sources.delta)? != candidate["artifacts"] {
         return Err("candidate product artifacts changed".into());
     }
@@ -1636,7 +1691,7 @@ fn adoption_binding(candidate: &Value, sources: &Sources) -> Result<String, Stri
 }
 
 fn check_phase_verdict(phase: &str, raw: &str, binding: &str) -> Result<(), String> {
-    let visible = super::dispatch::bounded_visible_lines(raw)?;
+    let visible = pipeline::task_spec::bounded_visible_lines(raw)?;
     if phase == "test" {
         return pipeline::task_spec::test_verdict(&visible).map_err(|error| error.to_string());
     }
@@ -1996,7 +2051,8 @@ pub(super) fn read_recovery(
     prompt_path: &Path,
     prompt: &str,
     task: &str,
-) -> Result<Option<RecoveredImplementation>, String> {
+) -> Result<Option<crate::commands::run_state::accepted_evidence::RecoveredImplementation>, String>
+{
     let Some(location) = optional_location(repo, prompt_path, task)? else {
         return Ok(None);
     };
@@ -2016,18 +2072,20 @@ pub(super) fn read_recovery(
     {
         return Err("worktree or prompt moved during recovery validation".into());
     }
-    Ok(Some(RecoveredImplementation {
-        retry_started: sources.retry_attempt.started,
-        test_started: record["test"]["started"]
-            .as_u64()
-            .ok_or("recovery TEST start missing")?,
-        test_tier: match record["test"]["tier"].as_str() {
-            Some("light") => Some(dispatch::model_tier::ModelTier::Light),
-            Some("standard") => Some(dispatch::model_tier::ModelTier::Standard),
-            Some("deep") => Some(dispatch::model_tier::ModelTier::Deep),
-            _ => None,
+    Ok(Some(
+        crate::commands::run_state::accepted_evidence::RecoveredImplementation {
+            retry_started: sources.retry_attempt.started,
+            test_started: record["test"]["started"]
+                .as_u64()
+                .ok_or("recovery TEST start missing")?,
+            test_tier: match record["test"]["tier"].as_str() {
+                Some("light") => Some(dispatch::model_tier::ModelTier::Light),
+                Some("standard") => Some(dispatch::model_tier::ModelTier::Standard),
+                Some("deep") => Some(dispatch::model_tier::ModelTier::Deep),
+                _ => None,
+            },
         },
-    }))
+    ))
 }
 
 fn verify_issuer(location: &Location, issuer: &Execution) -> Result<(), String> {
@@ -2035,6 +2093,14 @@ fn verify_issuer(location: &Location, issuer: &Execution) -> Result<(), String> 
         Some("standalone"),
         Some(&location.repo.join(&location.prompt)),
     )?;
+    check_issuer_binding(issuer, &envelope)
+}
+
+/// Refuse an issuer execution that the running executable does not own.
+fn check_issuer_binding(
+    issuer: &Execution,
+    envelope: &pipeline::receipt::ReceiptEnvelope,
+) -> Result<(), String> {
     if issuer.execution_binding_sha256 != envelope.execution_binding_sha256
         || issuer.executable_path != envelope.executable_path
         || issuer.executable_sha256 != envelope.executable_sha256
@@ -2108,9 +2174,7 @@ fn select_verification(
         Path::new(string(recorded, "authorization_path")?),
         RecoverySnapshot::Superseded(recorded),
     )?;
-    if sources.value() != *recorded {
-        return Err("implementation recovery source evidence changed".into());
-    }
+    check_sources_unchanged(&sources, recorded)?;
     let prior_logs = candidate["prior_logs"]
         .as_object()
         .ok_or("candidate verification log bindings missing")?;
@@ -2304,12 +2368,8 @@ pub(super) fn admit_verification(
     quiescent(&location)?;
     verify_issuer(&location, &sources.issuer_execution)?;
     let (test, audit) = verification(&location, &sources, &candidate)?;
-    match (phase, test.is_some(), audit.is_some()) {
-        ("test", true, _) | ("audit", true, true) => return Ok(VerificationAdmission::Reuse),
-        ("audit", false, _) => {
-            return Err("implementation recovery requires normal TEST PASS before AUDIT".into())
-        }
-        _ => {}
+    if placed_verification(phase, test.is_some(), audit.is_some())? == PlacedVerification::Reuse {
+        return Ok(VerificationAdmission::Reuse);
     }
     let binding = adoption_binding(&candidate, &sources)?;
     let dispatch_diff_sha256 = digest_bytes(&git(&location.repo, &["diff", "--binary", "HEAD"])?);
@@ -2497,8 +2557,8 @@ pub(super) fn recover(
     };
     file_binding(&location.repo, &location.pin_path())?;
     let _custody =
-        super::pipeline_driver::OperationCustody::acquire(&location.repo, &location.scope)?;
-    let token = super::dispatch::new_attempt_token();
+        super::run_state::custody::OperationCustody::acquire(&location.repo, &location.scope)?;
+    let token = crate::commands::run_state::attempt_token::new_attempt_token();
     let mut lease = acquire_prompt_writer_lease(
         &location.repo,
         &location.repo.join(&location.prompt),
@@ -2533,18 +2593,18 @@ fn publish_recovery(
     let sources = collect_sources(location, &prompt, authorization, RecoverySnapshot::Current)?;
     verify_issuer(location, &sources.issuer_execution)?;
     let kind = if prepare { CANDIDATE } else { EVENT };
-    let record = match location.record(kind)? {
-        Some(record) if record["sources"] == sources.value() => {
+    let existing = location.record(kind)?;
+    let record = match existing_record_action(existing.as_ref(), &sources.value())? {
+        RecordAction::Keep(record) => {
             if prepare {
-                verify_candidate(location, &prompt, &record, false)?;
-                verification(location, &sources, &record)?;
+                verify_candidate(location, &prompt, record, false)?;
+                verification(location, &sources, record)?;
             } else {
-                validate_record(location, &prompt, &record)?;
+                validate_record(location, &prompt, record)?;
             }
-            record
+            record.clone()
         }
-        Some(_) => return Err("conflicting immutable implementation recovery evidence".into()),
-        None => {
+        RecordAction::Create => {
             let record = if prepare {
                 json!({"version": 1, "mode": MODE, "sources": sources.value(),
                     "artifacts": artifact_snapshot(location, &sources.delta)?, "prior_logs": verification_logs(location)?})
@@ -2553,11 +2613,12 @@ fn publish_recovery(
                     .ok_or("prepare the recovery candidate before sealing")?;
                 verify_candidate(location, &prompt, &candidate, false)?;
                 let (test, audit) = verification(location, &sources, &candidate)?;
-                if test.is_none()
-                    || (audit.is_none() && recovery_phases(location)?.contains(&"audit"))
-                {
-                    return Err("implementation recovery requires normal TEST PASS and AUDIT adoption APPROVE".into());
-                }
+                let audit_owed = if test.is_some() && audit.is_none() {
+                    recovery_phases(location)?.contains(&"audit")
+                } else {
+                    false
+                };
+                seal_requirements(test.is_some(), audit.is_some(), audit_owed)?;
                 json!({"version": 1, "mode": MODE, "limitation": LIMITATION, "sources": sources.value(),
                     "candidate_sha256": value_digest(&candidate)?, "test": test, "audit": audit})
             };
@@ -2593,778 +2654,4 @@ fn publish_recovery(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_execution_recovery_allowlist_refuses_missing_or_empty_files() {
-        let task = format!("T-{:02}", 1);
-        let prompt = |files: &str| {
-            format!("## Tasks\n\n- [ ] {task} — Touches `src/narrative.rs`.\n{files}")
-        };
-        let (_, paths) =
-            task_contract(&prompt("  - **Files**: `src/declared.rs`\n"), &task).unwrap();
-        assert_eq!(paths, HashSet::from(["src/declared.rs".to_string()]));
-        for files in ["", "  - **Files**:\n"] {
-            let error = task_contract(&prompt(files), &task)
-                .map(|_| ())
-                .unwrap_err();
-            assert!(
-                error.contains("no affected-file allowlist")
-                    && error.contains(&format!("invalid Files field for {task}")),
-                "{files:?}: {error}"
-            );
-        }
-    }
-
-    /// Runs in a child of this test binary whose working directory is a fixture
-    /// repository, because the dispatch reads the branch and the abbreviated
-    /// head from its working directory.
-    #[test]
-    fn canonical_execution_recovery_digest_matches_the_dispatched_spec() {
-        const CHILD: &str = "GAL_RECOVERY_PARITY_CHILD";
-        let task = format!("T-{:02}", 1);
-        let git = |root: &Path, args: &[&str]| git_text(root, args).unwrap().trim().to_owned();
-        let relative = ".dev/plans/parity.prompt.md";
-        if std::env::var_os(CHILD).is_none() {
-            let temp = tempfile::TempDir::new().unwrap();
-            let repo = temp.path();
-            git(repo, &["init", "-q", "-b", "main"]);
-            git(repo, &["config", "core.abbrev", "7"]);
-            git(repo, &["config", "user.name", "Fixture"]);
-            git(repo, &["config", "user.email", "fixture@example.invalid"]);
-            git(repo, &["config", "commit.gpgsign", "false"]);
-            fs::create_dir_all(repo.join(".dev/plans")).unwrap();
-            fs::write(repo.join(".gitignore"), ".dev/pipeline/\n").unwrap();
-            fs::write(
-                repo.join(relative),
-                format!(
-                    "## Tasks\n\n- [ ] {task} — Parity.\n  - **Files**: `product.txt`\n  - **Change**: Mentions `src/narrative.rs`.\n"
-                ),
-            )
-            .unwrap();
-            git(repo, &["add", "."]);
-            git(repo, &["commit", "-q", "-m", "fixture"]);
-            let output = Command::new(std::env::current_exe().unwrap())
-                .current_dir(repo)
-                .env(CHILD, "1")
-                .args([
-                    "commands::implementation_recovery::tests::canonical_execution_recovery_digest_matches_the_dispatched_spec",
-                    "--exact",
-                    "--nocapture",
-                ])
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-
-        let repo = std::env::current_dir().unwrap();
-        let prompt = repo.join(relative);
-        let task_dir = Path::new(".dev/pipeline/parity").join(&task);
-        fs::create_dir_all(repo.join(&task_dir)).unwrap();
-        let receipt = repo
-            .join(&task_dir)
-            .join(format!("{task}-implement.receipt.md"));
-        fs::write(&receipt, "implement receipt\n").unwrap();
-        let base = git(&repo, &["rev-parse", "HEAD"]);
-        let dispatched = crate::commands::dispatch::build_spec_from_prompt(
-            &prompt,
-            &repo,
-            "implement",
-            "parity-attempt",
-            Some(&task),
-            None,
-            None,
-            false,
-        )
-        .unwrap()
-        .0;
-        let generated = dispatched
-            .lines()
-            .find_map(|line| line.strip_prefix("Generated: "))
-            .unwrap();
-        let location = Location {
-            repo: repo.clone(),
-            prompt: PathBuf::from(relative),
-            scope: "parity".into(),
-            task: task.clone(),
-            task_dir,
-            recovery_dir: repo.join(".dev/pipeline/parity/recovery"),
-            store: EvidenceStore::open(&repo.join(".git")).unwrap(),
-            record_key: "parity".into(),
-        };
-        let verify = |spec: &str| {
-            let header = format!(
-                "commit: {base}\nplan_scope: {relative}\nprompt_sha256: {}\nreceipt_sha256: {}\ndiff_sha256: {}\nspec_sha256: {}\ngit_branch: main\ntimestamp_start: {generated}\n",
-                digest_bytes(&fs::read(&prompt).unwrap()),
-                digest_bytes(&fs::read(&receipt).unwrap()),
-                digest_bytes(&[]),
-                digest_bytes(spec.as_bytes()),
-            );
-            verify_v2(&location, &header, &base, &[])
-        };
-
-        assert!(!dispatched.contains("- `src/narrative.rs`"), "{dispatched}");
-        assert_eq!(verify(&dispatched), Ok(()), "{dispatched}");
-
-        // The generic assembly widens through the task block. The rebuild must
-        // not reproduce its digest.
-        let widened =
-            pipeline::task_spec::assemble_task_spec(&pipeline::task_spec::TaskSpecInput {
-                task_scope: &task,
-                phase: "implement",
-                prompt_path: relative,
-                prompt_body: &fs::read_to_string(&prompt).unwrap(),
-                generated,
-                git_branch: "main",
-                git_head: &base[..7],
-                convention_hints: None,
-                receipt_path: Some(&format!(
-                    ".dev/pipeline/parity/{task}/{task}-implement.receipt.md"
-                )),
-                agent_contract_body: None,
-                fix_mode: false,
-            })
-            .unwrap()
-            .markdown;
-        assert!(widened.contains("- `src/narrative.rs`"), "{widened}");
-        assert_eq!(
-            verify(&widened),
-            Err("v2 implementation specification cannot be verified".into())
-        );
-    }
-
-    #[test]
-    fn recovery_witness() {
-        run_recovery_fixture("recovery_witness", false, false);
-    }
-
-    #[test]
-    fn ordinary_supersession() {
-        run_recovery_fixture("ordinary_supersession", true, false);
-    }
-
-    #[test]
-    fn unified_audit_phases_recovery_requires_only_test_when_audit_is_not_required() {
-        run_recovery_fixture(
-            "unified_audit_phases_recovery_requires_only_test_when_audit_is_not_required",
-            false,
-            true,
-        );
-    }
-
-    fn run_recovery_fixture(case: &str, supersession: bool, exempt: bool) {
-        const CHILD: &str = "GAL_RECOVERY_WITNESS_CHILD";
-        let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
-        let executable_sha = digest_bytes(&fs::read(&executable).unwrap());
-        if std::env::var_os(CHILD).is_some() {
-            let repo = std::env::current_dir().unwrap().canonicalize().unwrap();
-            assert_eq!(
-                executable.parent().unwrap(),
-                repo.join("target/gal-pipeline/bin").join(&executable_sha)
-            );
-            assert!(repo.join(".git").is_dir());
-            check_recovery_witness(repo, &executable, executable_sha, supersession, exempt);
-            return;
-        }
-
-        let temp = tempfile::TempDir::new().unwrap();
-        let repo = temp.path().canonicalize().unwrap();
-        git_text(&repo, &["init", "-q"]).unwrap();
-        let generation = repo.join("target/gal-pipeline/bin").join(executable_sha);
-        fs::create_dir_all(&generation).unwrap();
-        let private_executable = generation.join(format!("gal{}", std::env::consts::EXE_SUFFIX));
-        fs::copy(executable, &private_executable).unwrap();
-        let output = Command::new(private_executable)
-            .current_dir(&repo)
-            .env(CHILD, "1")
-            .args([
-                &format!("commands::implementation_recovery::tests::{case}"),
-                "--exact",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        temp.close().unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    fn check_recovery_witness(
-        repo: PathBuf,
-        executable: &Path,
-        executable_sha: String,
-        supersession: bool,
-        exempt: bool,
-    ) {
-        let git = |args: &[&str]| git_text(&repo, args).unwrap().trim().to_owned();
-        let product = if exempt {
-            "src/product.txt"
-        } else {
-            "product.txt"
-        };
-        let risk = if exempt { "  - **Risk**: none\n" } else { "" };
-        git(&["config", "user.name", "Fixture"]);
-        git(&["config", "user.email", "fixture@example.invalid"]);
-        git(&["config", "commit.gpgsign", "false"]);
-        let task = format!("T-{:02}", 1);
-        let prompt_path = Path::new(".dev/plans/adoption.prompt.md");
-        let task_block = format!("## Tasks\n\n- [ ] {task} — Fixture\n{risk}  - **Files**:\n    - `{product}`\n  - **Acceptance**: Verify fixture.\n");
-        fs::create_dir_all(repo.join(".dev/plans")).unwrap();
-        fs::create_dir_all(repo.join("src")).unwrap();
-        fs::write(repo.join(".gitignore"), ".dev/pipeline/\n/target/\n").unwrap();
-        fs::write(repo.join(prompt_path), &task_block).unwrap();
-        fs::write(
-            repo.join(".dev/project.md"),
-            "## Protected Paths\n\n- `plugins/`\n",
-        )
-        .unwrap();
-        fs::write(repo.join(product), "base\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "base"]);
-        let base = git(&["rev-parse", "HEAD"]);
-        // The common base resolves: HEAD is the tip of main, so refs/gal/last-good decides.
-        git(&["branch", "-M", "main"]);
-        git(&["update-ref", "refs/gal/last-good", &base]);
-        fs::write(repo.join(product), "retained\n").unwrap();
-        git(&["add", product]);
-        git(&["commit", "-qm", "retained"]);
-        let final_commit = git(&["rev-parse", "HEAD"]);
-        let prompt = format!("# Plan\n\n## Status\n\nWorkflow: IMPLEMENT\nCurrent Task: {task}\nTask Base Commit: {base}\nTask Final Commit: {final_commit}\n\n{task_block}");
-        fs::write(repo.join(prompt_path), &prompt).unwrap();
-        let location = Location::new(&repo, prompt_path, &task).unwrap();
-        let run = "recovery-fixture";
-        let common = repo.join(".git");
-        let executable_path = binding_path_text(executable);
-        let prompt_sha = digest_bytes(task_block.as_bytes());
-        let binding = pipeline::coordinator::ExecutionBinding {
-            version: pipeline::coordinator::ExecutionBinding::VERSION,
-            binding_scope: "standalone".into(),
-            worktree_root: binding_path_text(&repo),
-            executable_path: executable_path.clone(),
-            executable_sha256: executable_sha.clone(),
-        }
-        .digest()
-        .unwrap();
-        let mut execution_input = Vec::new();
-        for part in ["standalone", &executable_path, &executable_sha, &prompt_sha] {
-            execution_input.extend_from_slice(&(part.len() as u64).to_be_bytes());
-            execution_input.extend_from_slice(part.as_bytes());
-        }
-        let preflight = format!("prompt: adoption.prompt.md\nrun_id: {run}\nhost: none\ndispatch_mode: routed\nbinding_scope: standalone\nexecution_digest: {}\nexecution_binding_sha256: {binding}\nexecutable_path: {executable_path}\nexecutable_sha256: {executable_sha}\noverall: pass\n", digest_bytes(&execution_input));
-        let pin = location.pin_path();
-        put(&repo, &pin, preflight.as_bytes()).unwrap();
-        super::super::report_capture::associate_run(&common, &repo.join(&pin), run, "fixture-op")
-            .unwrap();
-        let publish = |id: &str, kind: &str, attempt: Option<&str>, content: Value| {
-            location
-                .store
-                .publish(&EvidenceRecord {
-                    schema_version: 1,
-                    event_id: id.into(),
-                    operation_id: attempt.unwrap_or("fixture-op").into(),
-                    run_id: run.into(),
-                    plan_generation: Some("adoption".into()),
-                    task_id: Some(task.clone()),
-                    attempt_id: attempt.map(str::to_owned),
-                    parent_attempt_id: None,
-                    phase: "implement".into(),
-                    source_kind: kind.into(),
-                    source_version: "1".into(),
-                    recorded_at_unix_ms: 1,
-                    content_hash: digest_bytes(&serde_json::to_vec(&content).unwrap()),
-                    content,
-                })
-                .unwrap();
-        };
-        publish(
-            "run",
-            "run",
-            None,
-            json!({
-                "workload": "pipeline", "worktree": binding_path_text(&repo), "prompt_path": prompt_path,
-                "prompt_sha256": prompt_sha, "git_base": base, "executable_path": executable_path, "executable_sha256": executable_sha,
-            }),
-        );
-        publish(
-            "fixture-transition",
-            "transition",
-            None,
-            json!({
-                "request": {"command":"pipeline-preflight", "prompt":prompt_path, "receipt":pin},
-                "detail": {"outcome":"pass", "receipt_text":preflight, "receipt_sha256":digest_bytes(preflight.as_bytes())},
-            }),
-        );
-        let former = format!("0000000001-000000000-000000-{task}-implement-codex.log");
-        let latest = format!("0000000003-000000000-000000-{task}-implement-codex.log");
-        let dirty = format!("[\"{product}\"]");
-        for (file, attempt, start, terminal, exit, dirt) in [
-            (&former, "first", 1, "timeout-midrun", "none", "[]"),
-            (&latest, "retry", 3, "no-writeback", "0", dirty.as_str()),
-        ] {
-            let stream = json!({"type":"thread.started", "thread_id":attempt});
-            let log = format!("GAL-DISPATCH-LOG v1\nattempt_id: {attempt}\ntimestamp_start: epoch+{start}s\ntimestamp_end: epoch+{}s\nexecutor: codex\nphase: implement\ntask_id: {task}\ngit_head: {}\nexit_code: {exit}\nterminal_state: {terminal}\nsession_id: {attempt}\nroute_digest: sha256:{}\nworkdir_dirty_at_dispatch: {dirt}\n---STDOUT---\n{stream}\n---STDERR---\n", start + 1, &base[..8], "a".repeat(64));
-            put(&repo, &location.task_dir.join(file), log.as_bytes()).unwrap();
-            publish(
-                &format!("expected-{attempt}"),
-                "attempt-expected",
-                Some(attempt),
-                json!({"status": "expected"}),
-            );
-            publish(
-                &format!("usage-{attempt}-fixture"),
-                "attempt-usage",
-                Some(attempt),
-                json!({}),
-            );
-        }
-        let implementation_receipt = location
-            .task_dir
-            .join(format!("{task}-implement.receipt.md"));
-        put(&repo, &implementation_receipt, b"Implementation delivery\n").unwrap();
-        let auth = location.task_dir.join("approval.md");
-        put(&repo, &auth, format!("version: 1\nscope: adoption\ntask: {task}\nrun_id: {run}\nbase_commit: {base}\nfinal_commit: {final_commit}\nstatement: Adopt the retained fixture.\ndate: 2026-11-19\nsource: Fixture owner\n").as_bytes()).unwrap();
-        let sources =
-            collect_sources(&location, &prompt, &auth, RecoverySnapshot::Current).unwrap();
-        let candidate = json!({"version": 1, "mode": MODE, "sources": sources.value(),
-            "artifacts": artifact_snapshot(&location, &sources.delta).unwrap(), "prior_logs": {}});
-        if supersession {
-            assert!(matches!(
-                select_verification(&repo, prompt_path, &prompt, &task).unwrap(),
-                VerificationSelection::Ordinary
-            ));
-        }
-        location.publish(CANDIDATE, &sources, &candidate).unwrap();
-        if supersession {
-            let (mirror, receipt) = publication_paths(&location, CANDIDATE);
-            put(
-                &repo,
-                &mirror,
-                &serde_json::to_vec_pretty(&candidate).unwrap(),
-            )
-            .unwrap();
-            put(
-                &repo,
-                &receipt,
-                recovery_receipt(CANDIDATE, &candidate).unwrap().as_bytes(),
-            )
-            .unwrap();
-            check_completed_correction(&location, git, &prompt, &sources, &implementation_receipt);
-        }
-        let adoption = adoption_binding(&candidate, &sources).unwrap();
-        let publish_phase = |attempt: &str, phase: &str, kind: &str, content: Value| {
-            let record = EvidenceRecord {
-                schema_version: 1,
-                event_id: format!("{kind}-{attempt}"),
-                operation_id: attempt.into(),
-                run_id: run.into(),
-                plan_generation: Some(prompt_sha.clone()),
-                task_id: Some(task.clone()),
-                attempt_id: Some(attempt.into()),
-                parent_attempt_id: (kind == PLACEMENT).then(|| "retry".into()),
-                phase: phase.into(),
-                source_kind: kind.into(),
-                source_version: "1".into(),
-                recorded_at_unix_ms: 1,
-                content_hash: value_digest(&content).unwrap(),
-                content,
-            };
-            location.store.publish(&record).unwrap();
-            record.content_hash
-        };
-        assert_eq!(
-            verification(&location, &sources, &candidate).unwrap(),
-            (None, None)
-        );
-        let phases: &[(&str, u32)] = if exempt {
-            &[("test", 5)]
-        } else {
-            &[("test", 5), ("audit", 7)]
-        };
-        for &(phase, start) in phases {
-            if phase == "audit" && !supersession {
-                let (mirror, receipt) = publication_paths(&location, CANDIDATE);
-                put(
-                    &repo,
-                    &mirror,
-                    &serde_json::to_vec_pretty(&candidate).unwrap(),
-                )
-                .unwrap();
-                put(
-                    &repo,
-                    &receipt,
-                    recovery_receipt(CANDIDATE, &candidate).unwrap().as_bytes(),
-                )
-                .unwrap();
-                let refused = recover(&repo, prompt_path, &task, &auth, false).unwrap_err();
-                assert!(refused.contains("AUDIT adoption APPROVE"), "{refused}");
-            }
-            let raw = if phase == "test" {
-                "Verdict: PASS\nEvidence: Fixture passed.\n".to_owned()
-            } else {
-                format!("<!-- AUDIT_REVIEW: CLEAR -->\nRecovery Adoption: APPROVE {adoption}\n")
-            };
-            let input = publish_phase(
-                phase,
-                phase,
-                "phase-binding",
-                json!({
-                    "run_id": run, "task": task, "phase": phase, "attempt": phase, "prompt_sha256": prompt_sha,
-                    "head_sha": final_commit, "snapshots": {}, "membership": null,
-                    "expected_workdir_observation_version": 1,
-                }),
-            );
-            let raw_evidence = publish_phase(
-                phase,
-                phase,
-                "phase",
-                json!({
-                    "raw_bytes": raw.as_bytes(), "raw_content": raw, "validation_error": null,
-                }),
-            );
-            let observation = publish_phase(
-                phase,
-                phase,
-                "workdir-observation",
-                json!({
-                    "native_terminal_state": "completed", "status": "unchanged", "changed_paths": null,
-                    "sampled_before": "before", "sampled_after": "after",
-                    "before_paths_sha256": "1".repeat(64), "after_paths_sha256": "1".repeat(64),
-                }),
-            );
-            let stdout =
-                format!("\n{{\"type\":\"thread.started\",\"thread_id\":\"{phase}-session\"}}\n");
-            let stderr = "\n";
-            let log = format!("GAL-DISPATCH-LOG v1\nattempt_id: {phase}\ntimestamp_start: epoch+{start}s\ntimestamp_end: epoch+{}s\nexecutor: codex\nphase: {phase}\ntask_id: {task}\ngit_head: {}\nexit_code: 0\nterminal_state: completed\nsession_id: {phase}-session\n---STDOUT---{stdout}---STDERR---{stderr}", start + 1, &final_commit[..8]);
-            let log_path = location.task_dir.join(format!(
-                "{start:010}-000000000-000000-{task}-{phase}-codex.log"
-            ));
-            put(&repo, &log_path, log.as_bytes()).unwrap();
-            assert!(
-                verification(&location, &sources, &candidate).is_err(),
-                "raw evidence without placement"
-            );
-            publish_phase(
-                phase,
-                phase,
-                PLACEMENT,
-                json!({
-                    "version": 1, "binding": adoption, "session": format!("{phase}-session"), "executor": "codex",
-                    "log_path": path_text(&log_path).unwrap(), "log_sha256": digest_bytes(log.as_bytes()),
-                    "stdout_sha256": digest_bytes(stdout.as_bytes()), "stderr_sha256": digest_bytes(stderr.as_bytes()),
-                    "receipt_sha256": digest_bytes(raw.as_bytes()), "phase_evidence_sha256": raw_evidence,
-                    "phase_binding_sha256": input, "observation_sha256": observation, "artifacts": candidate["artifacts"],
-                    "prompt_sha256": prompt_sha, "spec_sha256": "2".repeat(64), "placed_prompt_sha256": "3".repeat(64),
-                "dispatch_diff_sha256": "4".repeat(64), "native_spec_sha256": "2".repeat(64),
-                }),
-            );
-        }
-        let (test, audit) = verification(&location, &sources, &candidate).unwrap();
-        if exempt {
-            assert!(test.is_some() && audit.is_none());
-            let (mirror, receipt) = publication_paths(&location, CANDIDATE);
-            put(
-                &repo,
-                &mirror,
-                &serde_json::to_vec_pretty(&candidate).unwrap(),
-            )
-            .unwrap();
-            put(
-                &repo,
-                &receipt,
-                recovery_receipt(CANDIDATE, &candidate).unwrap().as_bytes(),
-            )
-            .unwrap();
-            recover(&repo, prompt_path, &task, &auth, false).unwrap();
-            let sealed = location.record(EVENT).unwrap().unwrap();
-            assert!(sealed["audit"].is_null());
-            assert_eq!(
-                validate_record(&location, &prompt, &sealed).unwrap(),
-                sources
-            );
-            assert!(read_recovery(&repo, prompt_path, &prompt, &task)
-                .unwrap()
-                .is_some());
-            assert_eq!(recovery_phases(&location).unwrap(), ["test"]);
-            return;
-        }
-        assert_eq!(recovery_phases(&location).unwrap(), ["test", "audit"]);
-        let record = json!({"version":1, "mode":MODE, "limitation":LIMITATION, "sources":sources.value(),
-            "candidate_sha256": value_digest(&candidate).unwrap(), "test": test, "audit": audit});
-        location.publish(EVENT, &sources, &record).unwrap();
-        let durable = location.record(EVENT).unwrap().unwrap();
-        assert_eq!(
-            validate_record(&location, &prompt, &durable).unwrap(),
-            sources
-        );
-        for (kind, value) in [(CANDIDATE, &candidate), (EVENT, &durable)] {
-            let (mirror, receipt) = publication_paths(&location, kind);
-            put(&repo, &mirror, &serde_json::to_vec_pretty(value).unwrap()).unwrap();
-            put(
-                &repo,
-                &receipt,
-                recovery_receipt(kind, value).unwrap().as_bytes(),
-            )
-            .unwrap();
-        }
-        let recovered = read_recovery(&repo, prompt_path, &prompt, &task)
-            .unwrap()
-            .unwrap();
-        assert_eq!(recovered.retry_started, 3);
-        assert_eq!(recovered.test_started, 5);
-        assert!(recovered.test_tier.is_none());
-        if supersession {
-            assert!(matches!(
-                select_verification(&repo, prompt_path, &prompt, &task).unwrap(),
-                VerificationSelection::Sealed
-            ));
-            return;
-        }
-        for status in ["unavailable", "unsampled", "observed-change"] {
-            assert!(check_observation(&json!({
-                "native_terminal_state": "completed", "status": status,
-                "sampled_before": "before", "sampled_after": "after", "changed_paths": null,
-                "before_paths_sha256": "1".repeat(64), "after_paths_sha256": "1".repeat(64),
-            }))
-            .is_err());
-        }
-        for key in [
-            "binding",
-            "spec_sha256",
-            "stdout_sha256",
-            "observation_sha256",
-            "receipt_sha256",
-            "session",
-            "artifacts",
-        ] {
-            let mut rejected = durable.clone();
-            rejected["audit"]["placement"][key] = Value::Null;
-            assert!(
-                validate_record(&location, &prompt, &rejected).is_err(),
-                "{key}"
-            );
-        }
-        for finding in [
-            "".into(),
-            format!("Recovery Adoption: REVISE {adoption}"),
-            "Recovery Adoption: APPROVE different".into(),
-        ] {
-            assert!(check_phase_verdict(
-                "audit",
-                &format!("<!-- AUDIT_REVIEW: CLEAR -->\n{finding}"),
-                &adoption
-            )
-            .is_err());
-        }
-        for prefix in ["workdir-observation", "phase-binding", PLACEMENT, "phase"] {
-            let file = common.join(format!(
-                "gal/evidence/v1/{run}/evidence/{prefix}-audit.manifest.json"
-            ));
-            let bytes = fs::read(&file).unwrap();
-            fs::remove_file(&file).unwrap();
-            assert!(
-                validate_record(&location, &prompt, &durable).is_err(),
-                "{prefix}"
-            );
-            fs::write(file, bytes).unwrap();
-        }
-        assert!(
-            validate_record(&location, &prompt.replace(&final_commit, &base), &durable).is_err()
-        );
-        fs::write(repo.join("product.txt"), "altered\n").unwrap();
-        assert!(validate_record(&location, &prompt, &durable).is_err());
-        fs::write(repo.join("product.txt"), "retained\n").unwrap();
-        let log_path = repo.join(&location.task_dir).join(&latest);
-        let retry = fs::read_to_string(&log_path).unwrap();
-        fs::write(
-            &log_path,
-            retry.replace("terminal_state:", "evidence_contract: v2\nterminal_state:"),
-        )
-        .unwrap();
-        assert!(validate_record(&location, &prompt, &durable).is_err());
-        fs::write(&log_path, &retry).unwrap();
-        let scan = scan_plan_log_dir(&repo.join(&location.task_dir), &task);
-        assert!(matches!(
-            super::super::converge_check::classify_phase(
-                &scan.attempts_by_phase["implement"],
-                true,
-                false
-            ),
-            super::super::converge_check::PhaseVerdict::FailClosed(_)
-        ));
-        let newer = repo.join(&location.task_dir).join(format!(
-            "0000000005-000000000-000000-{task}-implement-codex.log"
-        ));
-        fs::write(&newer, retry.replace("no-writeback", "completed")).unwrap();
-        assert!(validate_record(&location, &prompt, &durable).is_err());
-        fs::remove_file(newer).unwrap();
-        let usage_manifest = common.join(format!(
-            "gal/evidence/v1/{run}/evidence/usage-retry-fixture.manifest.json"
-        ));
-        fs::remove_file(usage_manifest).unwrap();
-        assert!(validate_record(&location, &prompt, &durable).is_err());
-    }
-
-    fn check_completed_correction(
-        location: &Location,
-        git: impl Fn(&[&str]) -> String,
-        original_prompt: &str,
-        sources: &Sources,
-        implementation_receipt: &Path,
-    ) {
-        let repo = &location.repo;
-        let task = &location.task;
-        let prompt_path = &location.prompt;
-        let select = |prompt| select_verification(repo, prompt_path, prompt, task);
-        assert!(matches!(
-            select(original_prompt).unwrap(),
-            VerificationSelection::Candidate(..)
-        ));
-        let lease =
-            acquire_prompt_writer_lease(repo, &repo.join(prompt_path), None, "verify-fixture")
-                .unwrap();
-        let (mirror, receipt) = publication_paths(location, CANDIDATE);
-        let retained = [read(repo, &mirror).unwrap(), read(repo, &receipt).unwrap()];
-        let publication = read_published_record(location, CANDIDATE).unwrap().unwrap();
-        fs::write(repo.join("product.txt"), "corrected\n").unwrap();
-        git(&["add", "product.txt"]);
-        git(&["commit", "-qm", "correction"]);
-        let corrected = git(&["rev-parse", "HEAD"]);
-        let prompt = original_prompt.replace(&sources.final_commit, &corrected);
-        fs::write(repo.join(prompt_path), &prompt).unwrap();
-
-        let epoch_ms = publication.recorded_at_unix_ms + 1;
-        let start = epoch_ms / 1000;
-        let attempt = "correction";
-        let run = &sources.current_run_id;
-        let expected = json!({"status": "expected"});
-        for (id, kind, task, content) in [
-            ("expected-correction", "attempt-expected", None, expected),
-            (
-                "usage-correction-fixture",
-                "attempt-usage",
-                Some(task.clone()),
-                json!({}),
-            ),
-        ] {
-            location
-                .store
-                .publish(&EvidenceRecord {
-                    schema_version: 1,
-                    event_id: id.into(),
-                    operation_id: attempt.into(),
-                    run_id: run.clone(),
-                    plan_generation: Some(location.scope.clone()),
-                    task_id: task,
-                    attempt_id: Some(attempt.into()),
-                    parent_attempt_id: None,
-                    phase: "implement".into(),
-                    source_kind: kind.into(),
-                    source_version: "1".into(),
-                    recorded_at_unix_ms: epoch_ms,
-                    content_hash: value_digest(&content).unwrap(),
-                    content,
-                })
-                .unwrap();
-        }
-        let native_log = location.task_dir.join(format!(
-            "{start:010}-000000000-000000-{task}-implement-codex.log"
-        ));
-        let stream = json!({"type":"thread.started","thread_id":"correction-session"});
-        let complete = format!("GAL-DISPATCH-LOG v1\nattempt_id: {attempt}\ntimestamp_start: epoch+{start}s\ntimestamp_end: epoch+{start}s\nexecutor: codex\nphase: implement\ntask_id: {task}\ngit_head: {}\nexit_code: 0\nterminal_state: completed\nsession_id: correction-session\nroute_digest: {}\nworkdir_dirty_at_dispatch: []\n---STDOUT---\n{stream}\n---STDERR---\n", &sources.final_commit[..8], sources.retry_attempt.route_digest);
-        put(repo, &native_log, complete.as_bytes()).unwrap();
-        assert!(matches!(
-            select(&prompt).unwrap(),
-            VerificationSelection::Ordinary
-        ));
-        for altered in [
-            complete.replace("terminal_state: completed", "terminal_state: no-writeback"),
-            complete.replace(
-                "terminal_state: completed",
-                "terminal_state: timeout-midrun",
-            ),
-            complete.replace("terminal_state: completed", "terminal_state: started"),
-            complete.replace("task_id: ", "task_id: different-"),
-            complete.replace("attempt_id: correction", "attempt_id: unbound-correction"),
-            complete.replace(
-                "session_id: correction-session",
-                "session_id: other-session",
-            ),
-            complete.replace("[]", "[\"product.txt\"]"),
-            complete.replace(
-                &sources.retry_attempt.route_digest,
-                &format!("sha256:{}", "b".repeat(64)),
-            ),
-            complete.replace("terminal_state:", "evidence_contract: v2\nterminal_state:"),
-            complete.replace(&format!("epoch+{start}s"), "epoch+5s"),
-        ] {
-            fs::write(repo.join(&native_log), &altered).unwrap();
-            assert!(select(&prompt).is_err(), "{altered}");
-        }
-        fs::write(repo.join(&native_log), &complete).unwrap();
-        let candidate_receipt = repo.join(&receipt);
-        fs::write(&candidate_receipt, "Changed candidate receipt.\n").unwrap();
-        assert!(select(&prompt).err().unwrap().contains("publication"));
-        fs::write(candidate_receipt, &retained[1]).unwrap();
-        let newest = location.task_dir.join(format!(
-            "{:010}-000000000-000000-{task}-implement-codex.log",
-            start + 1
-        ));
-        put(
-            repo,
-            &newest,
-            complete
-                .replace("attempt_id: correction", "attempt_id: receipt-only")
-                .replace(&format!("epoch+{start}s"), &format!("epoch+{}s", start + 1))
-                .replace("terminal_state: completed", "terminal_state: no-writeback")
-                .as_bytes(),
-        )
-        .unwrap();
-        assert!(select(&prompt)
-            .err()
-            .unwrap()
-            .contains("invalid routed completed attempt"));
-        fs::remove_file(repo.join(newest)).unwrap();
-        let pin = location.pin_path();
-        let pin_bytes = read_text(repo, &pin).unwrap();
-        fs::write(repo.join(&pin), pin_bytes.replace(run, "wrong-run")).unwrap();
-        assert!(select(&prompt).is_err());
-        fs::write(repo.join(pin), pin_bytes).unwrap();
-        let implementation_bytes = read(repo, implementation_receipt).unwrap();
-        fs::write(
-            repo.join(implementation_receipt),
-            "Changed historical receipt.\n",
-        )
-        .unwrap();
-        assert!(select(&prompt).is_err());
-        fs::write(repo.join(implementation_receipt), implementation_bytes).unwrap();
-        fs::write(repo.join("outside.txt"), "Outside scope.\n").unwrap();
-        assert!(select(&prompt).err().unwrap().contains("clean product"));
-        git(&["add", "outside.txt"]);
-        git(&["commit", "-qm", "out of scope"]);
-        let out_of_scope = prompt.replace(&corrected, &git(&["rev-parse", "HEAD"]));
-        fs::write(repo.join(prompt_path), &out_of_scope).unwrap();
-        assert!(select(&out_of_scope)
-            .err()
-            .unwrap()
-            .contains("boundary rejected product path"));
-        assert_eq!(
-            [read(repo, &mirror).unwrap(), read(repo, &receipt).unwrap()],
-            retained
-        );
-        drop(lease);
-        fs::remove_file(repo.join(native_log)).unwrap();
-        git(&["reset", "--hard", &sources.final_commit]);
-        fs::write(repo.join(prompt_path), original_prompt).unwrap();
-    }
-}
+mod tests;

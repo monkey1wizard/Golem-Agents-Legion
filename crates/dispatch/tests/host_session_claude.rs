@@ -153,7 +153,10 @@ fn claude_synthetic_different_cwd_candidate_is_skipped() {
 fn claude_synthetic_no_matching_cwd_returns_cwd_mismatch() {
     let (h, w, d) = setup();
     rewrite(&d, |s| s.replace(&fixture_cwd(&w), "/wrong/path"));
-    assert_eq!(run(&h, &w, "implement"), Err(HostSessionError::CwdMismatch));
+    assert_eq!(
+        run(&h, &w, "implement"),
+        Err(HostSessionError::cwd_mismatch(&w, "/wrong/path"))
+    );
 }
 
 #[test]
@@ -272,4 +275,26 @@ fn claude_traversal_reference_cannot_select_forged_record() {
         ),
         Err(HostSessionError::InvalidReference)
     );
+}
+#[test]
+fn claude_synthetic_session_started_in_a_subdirectory_of_the_worktree_passes() {
+    let (h, w, d) = setup();
+    fs::create_dir_all(w.join(".git")).unwrap();
+    let sub = w.join("crates/a");
+    fs::create_dir_all(&sub).unwrap();
+    rewrite(&d, |s| s.replace(&fixture_cwd(&w), &fixture_cwd(&sub)));
+    assert_eq!(run(&h, &w, "implement").unwrap().session_id, "a1");
+}
+#[test]
+fn claude_synthetic_session_of_a_nested_worktree_is_refused() {
+    let (h, w, d) = setup();
+    fs::create_dir_all(w.join(".git")).unwrap();
+    let nested = w.join(".dev/worktree/nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join(".git"), "gitdir: elsewhere\n").unwrap();
+    rewrite(&d, |s| s.replace(&fixture_cwd(&w), &fixture_cwd(&nested)));
+    assert!(matches!(
+        run(&h, &w, "implement"),
+        Err(HostSessionError::CwdMismatch { .. })
+    ));
 }

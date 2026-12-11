@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
+mod common;
+
 fn gal() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_gal"))
+    common::cargo_built_gal_path().to_path_buf()
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -27,9 +30,8 @@ fn invoke_from(
     let old_path = std::env::var_os("PATH").unwrap_or_default();
     let mut paths = vec![bin.to_path_buf()];
     paths.extend(std::env::split_paths(&old_path));
-    Command::new(gal())
+    common::gal_command_at!(&gal(), "invoke")
         .current_dir(caller_dir)
-        .args(["invoke"])
         .args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -50,9 +52,8 @@ fn invoke_with_stdin(
     let old_path = std::env::var_os("PATH").unwrap_or_default();
     let mut paths = vec![bin.to_path_buf()];
     paths.extend(std::env::split_paths(&old_path));
-    let mut child = Command::new(gal())
+    let mut child = common::gal_command_at!(&gal(), "invoke")
         .current_dir(caller_dir)
-        .args(["invoke"])
         .args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -609,10 +610,9 @@ fn invoke_publishes_usage_before_caller_reads_and_closes_stdout() {
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
-    let mut child = Command::new(gal())
+    let mut child = common::gal_command_at!(&gal(), "invoke")
         .current_dir(&workdir)
         .args([
-            "invoke",
             "--executor",
             "claude",
             "--task",
@@ -743,10 +743,9 @@ fn invoke_missing_executor_stores_gap_without_usage_snapshot() {
         })
         .collect();
     assert!(!paths.is_empty());
-    let output = Command::new(gal())
+    let output = common::gal_command_at!(&gal(), "invoke")
         .current_dir(&workdir)
         .args([
-            "invoke",
             "--executor",
             "claude",
             "--task",

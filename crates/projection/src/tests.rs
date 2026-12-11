@@ -2574,7 +2574,7 @@ fn claude_registration_snapshot_routes_and_records_command_ownership() {
         replace: true,
     };
 
-    let report = run_update_commands(&opts).unwrap();
+    let _report = run_update_commands(&opts).unwrap();
     assert!(!home.join(".claude/commands/my-command.md").exists());
     assert!(user_cmd.is_file());
     assert_eq!(fs::read_to_string(&user_cmd).unwrap(), "user content");
@@ -4744,6 +4744,163 @@ fn opencode_health_check_reports_malformed_lockfile() {
 }
 
 #[test]
+fn update_skills_opencode_skips_orchestrated_only_agents() {
+    let (_temp, repo_root, source_root, home) = fixture_roots();
+    write_agent_fixture(&source_root, "helper", "green");
+    write_agent_fixture(&source_root, "golem-implementer", "red");
+    let opencode_agents = home.join(".config").join("opencode").join("agents");
+
+    let opts = SkillUpdateOptions {
+        repo_root: repo_root.clone(),
+        sources: vec![ProjectionSource {
+            root: source_root.clone(),
+            id: "gal-core".into(),
+            persistent: true,
+        }],
+        user_home: home.clone(),
+        selected_runtimes: vec!["opencode".into()],
+        registration_snapshot: RegistrationSnapshot::observe(&home),
+        dry_run: false,
+        replace: true,
+    };
+    run_update_skills(&opts).unwrap();
+
+    assert!(opencode_agents.join("helper.md").exists());
+    assert!(
+        !opencode_agents.join("golem-implementer.md").exists(),
+        "orchestrated-only role must not be projected to opencode"
+    );
+}
+
+#[test]
+fn update_skills_opencode_prunes_previously_projected_orchestrated_only_agent() {
+    let (_temp, repo_root, source_root, home) = fixture_roots();
+    write_agent_fixture(&source_root, "helper", "green");
+    write_agent_fixture(&source_root, "golem-implementer", "red");
+    let opencode_agents = home.join(".config").join("opencode").join("agents");
+
+    let first_opts = SkillUpdateOptions {
+        repo_root: repo_root.clone(),
+        sources: vec![ProjectionSource {
+            root: source_root.clone(),
+            id: "removed-source".into(),
+            persistent: true,
+        }],
+        user_home: home.clone(),
+        selected_runtimes: vec!["opencode".into()],
+        registration_snapshot: RegistrationSnapshot::observe(&home),
+        dry_run: false,
+        replace: true,
+    };
+    run_update_skills(&first_opts).unwrap();
+    let stale_agent = opencode_agents.join("golem-implementer.md");
+    fs::write(
+        &stale_agent,
+        format!("{GAL_MANAGED_FILE_HEADER}\nstale body\n"),
+    )
+    .unwrap();
+
+    let active_opts = SkillUpdateOptions {
+        sources: vec![ProjectionSource {
+            root: source_root.clone(),
+            id: "active-source".into(),
+            persistent: true,
+        }],
+        ..first_opts
+    };
+    let report = run_update_skills(&active_opts).unwrap();
+
+    assert!(
+        !opencode_agents.join("golem-implementer.md").exists(),
+        "previously projected orchestrated-only agent must be pruned"
+    );
+    assert!(report
+        .removed_paths
+        .contains(&opencode_agents.join("golem-implementer.md")));
+    assert!(opencode_agents.join("helper.md").exists());
+}
+
+#[test]
+fn update_skills_opencode_removes_lockfile_recorded_orchestrated_only_agent_from_installed_source()
+{
+    use crate::support::{ManagedArtifactRegistry, MANAGED_OPENCODE_AGENT_PATHS};
+
+    let (_temp, repo_root, source_root, home) = fixture_roots();
+    write_agent_fixture(&source_root, "helper", "green");
+    let opencode_agents = home.join(".config").join("opencode").join("agents");
+    fs::create_dir_all(&opencode_agents).unwrap();
+    let recorded_agent = opencode_agents.join("golem-implementer.md");
+    fs::write(&recorded_agent, "stale body\n").unwrap();
+    let user_agent = opencode_agents.join("golem-tester.md");
+    fs::write(&user_agent, "user-owned body\n").unwrap();
+
+    let lockfile = home.join(".gal").join("state").join("plugins.lock.json");
+    fs::create_dir_all(lockfile.parent().unwrap()).unwrap();
+    let mut seed_report = ProjectionReport::default();
+    let mut registry = ManagedArtifactRegistry::load(&lockfile, &mut seed_report);
+    registry.mark_with_source(MANAGED_OPENCODE_AGENT_PATHS, &recorded_agent, "gal-core");
+    registry.persist(false, &mut seed_report).unwrap();
+
+    let opts = SkillUpdateOptions {
+        repo_root: repo_root.clone(),
+        sources: vec![ProjectionSource {
+            root: source_root.clone(),
+            id: "gal-core".into(),
+            persistent: true,
+        }],
+        user_home: home.clone(),
+        selected_runtimes: vec!["opencode".into()],
+        registration_snapshot: RegistrationSnapshot::observe(&home),
+        dry_run: false,
+        replace: true,
+    };
+    let report = run_update_skills(&opts).unwrap();
+
+    assert!(
+        !recorded_agent.exists(),
+        "lockfile-recorded orchestrated-only agent must be removed even when its source stays installed"
+    );
+    assert!(report.removed_paths.contains(&recorded_agent));
+    let lockfile_text = fs::read_to_string(&lockfile).unwrap();
+    let lockfile_json: Value = serde_json::from_str(&lockfile_text).unwrap();
+    let recorded_paths = lockfile_json["_galProjection"][MANAGED_OPENCODE_AGENT_PATHS]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !recorded_paths.iter().any(|path| path
+            .as_str()
+            .is_some_and(|path| path.contains("golem-implementer"))),
+        "lockfile entry for the removed orchestrated-only agent must be dropped"
+    );
+    assert_eq!(
+        fs::read_to_string(&user_agent).unwrap(),
+        "user-owned body\n",
+        "unrecorded user file with a role name must survive"
+    );
+}
+
+#[test]
+fn opencode_health_check_reports_orchestrated_only_agent_in_inventory() {
+    let tmp = TempDir::new().unwrap();
+    let opencode_root = tmp.path().join("opencode");
+    let canonical = tmp.path().join("canonical");
+    let lockfile = tmp.path().join("lock.json");
+    write_canonical_root(&canonical, "gal-status", "golem-architect", Some("purple"));
+
+    let orchestrated_agent = opencode_root.join("agents").join("golem-implementer.md");
+    write_opencode_lockfile(&lockfile, &[orchestrated_agent.to_str().unwrap()], &[]);
+
+    let findings =
+        OpenCodeProjectionHealthCheck::new(opencode_root, Some(lockfile), canonical).check();
+    assert!(findings.iter().any(|finding| {
+        finding.message.contains(
+            "OpenCode agent 'golem-implementer' is orchestrated-only but has lockfile attribution",
+        )
+    }));
+}
+
+#[test]
 fn opencode_health_check_reports_missing_canonical_inventory() {
     let tmp = TempDir::new().unwrap();
     let opencode_root = tmp.path().join("opencode");
@@ -5162,8 +5319,8 @@ fn finalize_lifecycle_contracts_are_projected_with_scenario_clauses() {
 
     for required in [
         "gal pipeline <execution-prompt> --phase finalize-review",
-        "Only a dispatch marker that reads `reason=no-routing`",
-        "`Review Independence: DEGRADED_SAME_RUNTIME`",
+        "Neither holds: `gal pipeline --phase finalize-review` exits non-zero",
+        "`Review Independence: DEGRADED_HOST_SUBAGENT`",
         "`Review Independence: full`",
         "Every other failure stops finalize with no same-runtime fallback.",
         "The orchestrator runs doc-sync under the STEWARD contract and dispatches no STEWARD executor.",
@@ -5252,7 +5409,7 @@ fn finalize_lifecycle_contracts_are_projected_with_scenario_clauses() {
         "Normal `/gal pipeline` lands a verified plan with no second routine approval.",
         "Human acceptance is separate from landing authority",
         "A read-only terminal-reverify never chains into finalize.",
-        "Only a genuinely absent AUDITOR route (`reason=no-routing`) permits the in-process review",
+        "Neither holds: `gal pipeline --phase finalize-review` exits non-zero and runs no review.",
         "A **mechanical check** has a fixed result and runs as a test engine unit.",
         "Never restart the ordinary pipeline on a `DONE` prompt.",
     ] {

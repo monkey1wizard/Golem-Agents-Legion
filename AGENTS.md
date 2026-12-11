@@ -52,7 +52,6 @@ The following repo-local skills are available by name. Read the corresponding `<
 - `mcp-builder` - `plugins/gal-core/skills/mcp-builder/SKILL.md`
 - `opencli-research` - `plugins/gal-core/skills/opencli-research/SKILL.md`
 - `result-pattern` - `plugins/gal-core/skills/result-pattern/SKILL.md`
-- `skill-creator` - `plugins/gal-core/skills/skill-creator/SKILL.md`
 - `structured-logging` - `plugins/gal-core/skills/structured-logging/SKILL.md`
 - `text-flowcharts` - `plugins/gal-core/skills/text-flowcharts/SKILL.md`
 - `verification-map` - `plugins/gal-core/skills/verification-map/SKILL.md`
@@ -105,6 +104,7 @@ GAL is a document-driven AI working system for solo developers who want a stable
     "cargo test --workspace",
     "cargo clippy --workspace",
     "cargo fmt --check",
+    "gal comment-gate",
     "node tools/writing/check.mjs --required",
     "node tools/writing/check-recurring.mjs"
   ],
@@ -139,10 +139,10 @@ Portable source-of-truth repository. Tracked contracts live in `plugins/gal-core
 - Keep cross-runtime behavior aligned across Copilot, Antigravity CLI, Codex CLI, and Claude Code — command drift breaks the control plane.
 - Treat repo-owned Markdown files as the durable workflow state — temporary runtime output must not replace `.dev/` or plan files.
 - Generated adapters must come from tracked templates and the `gal` binary, not hand-edited machine-local outputs.
-- Prefer `jj` here: `jj commit`, `jj bookmark`, `jj new <a> <b>` to merge, `jj workspace` for concurrent work. Never squash or rebase. The repo is Git-colocated for GitHub. GAL itself must keep supporting `git` users.
+- Prefer `jj` here: `jj commit`, `jj bookmark`, `jj new <a> <b>` to merge, `jj workspace` for concurrent work. Never squash or rebase. The repo is Git-colocated for GitHub. GAL itself must keep supporting `git` users. <!-- allow: git-integration -->
 - Never re-present a scope the owner has already set as a smaller phased option. Sequence large work internally, but do not offer scope reduction ("phase 2", deferred deletion, an unasked KEEP list) as a choice.
 - Iterate with `cargo check -p <crate> --message-format=short`. Run `cargo build` only when a binary is needed, and never before `cargo test` or `cargo clippy`.
-- Run only the test targets for the change with `cargo test -p <crate>`, set `RUST_TEST_THREADS=8`, and keep each unit at most 300 s. Full `cargo test --workspace` is only for release and merge checks.
+- Run only the test targets for the change with `cargo test -p <crate>`, and keep each unit at most 300 s. Set `RUST_TEST_THREADS=16` when one session runs tests alone. Set `RUST_TEST_THREADS=8` in each session when two or three sessions run tests at the same time. Full `cargo test --workspace` is only for release and merge checks.
 - Run clippy once before commit, not after every edit.
 
 ### Response Style

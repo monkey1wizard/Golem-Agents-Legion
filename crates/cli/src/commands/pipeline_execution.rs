@@ -4,6 +4,7 @@ use std::{fs, process::Command};
 use fs2::FileExt;
 #[cfg(windows)]
 use gal_foundation::validated_repo_path::FileIdentityToken;
+use pipeline::support::worktree_root::strip_windows_verbatim_prefix;
 use sha2::{Digest, Sha256};
 
 #[derive(Debug)]
@@ -134,10 +135,7 @@ fn build_and_publish(
     let built = cargo_target.join("debug/gal");
     let digest = sha256(&built)?;
     let destination = generations.join(&digest);
-    #[cfg(windows)]
-    let executable_name = "gal.exe";
-    #[cfg(not(windows))]
-    let executable_name = "gal";
+    let executable_name = EXECUTABLE_NAME;
     let executable = destination.join(executable_name);
 
     if destination.exists() {
@@ -179,6 +177,147 @@ fn build_and_publish(
         let _ = fs::remove_dir_all(&staging);
     }
     publish
+}
+
+#[cfg(windows)]
+const EXECUTABLE_NAME: &str = "gal.exe";
+#[cfg(not(windows))]
+const EXECUTABLE_NAME: &str = "gal";
+
+// The integration tests that include this file call none of these, so they must not warn there.
+#[allow(unused_imports)]
+pub(crate) use retained::{
+    private_generation_path, read_bound_executable, retain_executable, retained_executable_path,
+};
+
+#[allow(dead_code)]
+mod retained {
+    use super::*;
+
+    fn is_sha256_hex(text: &str) -> bool {
+        text.len() == 64
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }
+
+    /// Path where `worktree` publishes its private generation with `sha256`:
+    /// `<worktree>/target/gal-pipeline/bin/<sha256>/gal[.exe]`.
+    pub(crate) fn private_generation_path(worktree: &Path, sha256: &str) -> PathBuf {
+        worktree
+            .join("target/gal-pipeline/bin")
+            .join(sha256)
+            .join(EXECUTABLE_NAME)
+    }
+
+    /// Path of the read-only copy of the executable with `sha256` that outlives its worktree:
+    /// `<git-common-dir>/gal/retained-bin/<sha256>/gal[.exe]`.
+    pub(crate) fn retained_executable_path(common: &Path, sha256: &str) -> PathBuf {
+        common
+            .join("gal/retained-bin")
+            .join(sha256)
+            .join(EXECUTABLE_NAME)
+    }
+
+    /// Keep a read-only, hash-addressed copy of the bound executable at `source` below the Git common
+    /// directory, so evidence bound to it can still be rehashed after its worktree is removed. An
+    /// existing copy must hold the same bytes, and is never replaced.
+    pub(crate) fn retain_executable(
+        common: &Path,
+        source: &Path,
+        sha256: &str,
+    ) -> Result<PathBuf, GenerationError> {
+        let retained = retained_executable_path(common, sha256);
+        let destination = retained
+            .parent()
+            .expect("a retained executable has a hash directory");
+        if !is_sha256_hex(sha256) {
+            return Err(GenerationError::Io {
+                operation: "validate retained executable hash",
+                path: destination.to_path_buf(),
+                message: "not a lowercase SHA-256".into(),
+            });
+        }
+        let check = |path: &Path| -> Result<(), GenerationError> {
+            let observed = self::sha256(path)?;
+            if observed != sha256 {
+                return Err(GenerationError::InvalidExisting {
+                    path: path.to_path_buf(),
+                    expected: sha256.to_owned(),
+                    observed,
+                });
+            }
+            Ok(())
+        };
+        if destination.exists() {
+            check(&retained)?;
+            return Ok(retained);
+        }
+        check(source)?;
+        let generations = destination.parent().expect("a hash directory has a parent");
+        fs::create_dir_all(generations).map_err(|error| {
+            io_error("create retained executable directory", generations, error)
+        })?;
+        let staging = generations.join(format!(".staging-{}-{sha256}", std::process::id()));
+        if staging.exists() {
+            fs::remove_dir_all(&staging)
+                .map_err(|error| io_error("remove stale staging directory", &staging, error))?;
+        }
+        fs::create_dir(&staging)
+            .map_err(|error| io_error("create staging directory", &staging, error))?;
+        let staged = staging.join(EXECUTABLE_NAME);
+        let publish = (|| {
+            fs::copy(source, &staged)
+                .map_err(|error| io_error("copy executable to staging", &staged, error))?;
+            check(&staged)?;
+            let mut permissions = fs::metadata(&staged)
+                .map_err(|error| io_error("read staged executable", &staged, error))?
+                .permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&staged, permissions)
+                .map_err(|error| io_error("make retained executable read-only", &staged, error))?;
+            match fs::rename(&staging, destination) {
+                Ok(()) => Ok(()),
+                // Another process retained the same bytes first.
+                Err(_) if destination.exists() => check(&retained),
+                Err(error) => Err(io_error("publish retained executable", destination, error)),
+            }
+        })();
+        if staging.exists() {
+            let _ = make_writable_and_remove(&staging);
+        }
+        publish.map(|()| retained)
+    }
+
+    fn make_writable_and_remove(directory: &Path) -> std::io::Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            let mut permissions = fs::metadata(&path)?.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(&path, permissions)?;
+        }
+        fs::remove_dir_all(directory)
+    }
+
+    /// Bytes of the bound executable that evidence records at `recorded` with `sha256`. After its
+    /// worktree is gone, the retained copy below `common` answers for it. The caller compares the
+    /// bytes with `sha256`.
+    pub(crate) fn read_bound_executable(
+        recorded: &Path,
+        sha256: &str,
+        common: Option<&Path>,
+    ) -> std::io::Result<Vec<u8>> {
+        match fs::read(recorded) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => match common {
+                Some(common) if is_sha256_hex(sha256) => {
+                    fs::read(retained_executable_path(common, sha256))
+                }
+                _ => Err(error),
+            },
+            result => result,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,16 +416,9 @@ fn normalize_windows_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
-pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let value = path.to_string_lossy();
-        if let Some(stripped) = value.strip_prefix(r"\\?\") {
-            return PathBuf::from(stripped);
-        }
-    }
-    path.to_path_buf()
-}
+// `tests/usage_lifecycle.rs` includes this file with `#[path]` and calls it through this path.
+#[allow(unused_imports)]
+pub(crate) use pipeline::support::worktree_root::is_gal_source_checkout;
 
 /// Render a path for execution bindings and receipts: drop the Windows
 /// verbatim prefix, then use `/` separators. Every writer and comparer of
@@ -295,59 +427,6 @@ pub(crate) fn binding_path_text(path: &Path) -> String {
     strip_windows_verbatim_prefix(path)
         .to_string_lossy()
         .replace('\\', "/")
-}
-
-/// True when `dir` is the root of a GAL source checkout, identified by the
-/// CLI package name in `crates/cli/Cargo.toml`.
-pub(crate) fn is_gal_source_checkout(dir: &Path) -> bool {
-    let manifest = dir.join("crates/cli/Cargo.toml");
-    let Ok(contents) = fs::read_to_string(manifest) else {
-        return false;
-    };
-    let mut in_package = false;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            in_package = line == "[package]";
-        } else if in_package {
-            if let Some((key, value)) = line.split_once('=') {
-                if key.trim() == "name" {
-                    return value.trim().trim_matches('"') == "gal-cli";
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Resolve the canonical worktree root for a starting directory: the nearest
-/// ancestor that is a GAL source checkout, else the git top-level of `start`,
-/// else `start` itself.
-pub(crate) fn resolve_worktree_root(start: &Path) -> PathBuf {
-    if let Some(root) = start.ancestors().find(|dir| is_gal_source_checkout(dir)) {
-        return root.to_path_buf();
-    }
-    let toplevel = Command::new("git")
-        .arg("-C")
-        .arg(strip_windows_verbatim_prefix(start))
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty());
-    if let Some(toplevel) = toplevel {
-        if let Ok(canonical) = fs::canonicalize(&toplevel) {
-            return strip_windows_verbatim_prefix(&canonical);
-        }
-    }
-    start.to_path_buf()
-}
-
-/// Worktree root for the current process directory.
-pub(crate) fn current_worktree_root() -> std::io::Result<PathBuf> {
-    std::env::current_dir().map(|cwd| resolve_worktree_root(&cwd))
 }
 
 fn contains(root: &Path, path: &Path) -> bool {
@@ -530,6 +609,7 @@ pub(crate) fn identify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pipeline::support::worktree_root::resolve_worktree_root;
     use tempfile::TempDir;
 
     #[test]
@@ -555,6 +635,47 @@ mod tests {
             binding_path_text(Path::new("/worktree/target/gal")),
             "/worktree/target/gal"
         );
+    }
+
+    #[test]
+    fn retained_executable_answers_for_a_removed_generation() {
+        let tmp = TempDir::new().unwrap();
+        let common = tmp.path().join("common");
+        let generation = tmp.path().join("worktree/target/gal-pipeline/bin/x/gal");
+        fs::create_dir_all(generation.parent().unwrap()).unwrap();
+        fs::write(&generation, b"bound bytes").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"bound bytes"));
+
+        assert!(matches!(
+            retain_executable(&common, &generation, &"0".repeat(64)),
+            Err(GenerationError::InvalidExisting { .. })
+        ));
+        assert!(retain_executable(&common, &generation, "not-a-hash").is_err());
+        let retained = retain_executable(&common, &generation, &digest).unwrap();
+        assert_eq!(retained, retained_executable_path(&common, &digest));
+        assert!(fs::metadata(&retained).unwrap().permissions().readonly());
+        // Retaining again keeps the same copy.
+        assert_eq!(
+            retain_executable(&common, &generation, &digest).unwrap(),
+            retained
+        );
+
+        fs::remove_file(&generation).unwrap();
+        assert_eq!(
+            read_bound_executable(&generation, &digest, Some(&common)).unwrap(),
+            b"bound bytes"
+        );
+        assert!(read_bound_executable(&generation, &digest, None).is_err());
+        assert!(read_bound_executable(&generation, "../escape", Some(&common)).is_err());
+        assert!(!common
+            .join("gal/retained-bin")
+            .read_dir()
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".staging")));
     }
 
     fn git(dir: &Path, args: &[&str]) -> bool {

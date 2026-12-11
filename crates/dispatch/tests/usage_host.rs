@@ -1,8 +1,9 @@
 use dispatch::dispatch::DispatchQuota;
 use dispatch::host_session::{HostKind, HostSessionError, HostSessionRef};
 use dispatch::host_usage::{
-    collect, unverified_host_observation, HostRoots, HostUsageCursor, HostUsageError,
-    HostUsagePage, HostUsageRole, PageStatus, UsageWindow,
+    agy_usage_from_transcript, collect, copilot_usage_from_events, opencode_usage_from_export,
+    unverified_host_observation, HostRoots, HostUsageCursor, HostUsageError, HostUsagePage,
+    HostUsageRole, PageStatus, UsageWindow,
 };
 use dispatch::usage::{Availability, TokenMetric, UsageObservation};
 use serde_json::{json, Value};
@@ -440,9 +441,14 @@ fn codex_identity_and_lineage_mismatches_are_rejected() {
         &window(),
         None,
     );
-    assert_eq!(
-        cwd_mismatch,
-        Err(HostUsageError::Session(HostSessionError::CwdMismatch))
+    let expected = fs::canonicalize(&elsewhere).unwrap().display().to_string();
+    assert!(
+        matches!(
+            &cwd_mismatch,
+            Err(HostUsageError::Session(HostSessionError::CwdMismatch { expected: path, .. }))
+                if *path == expected
+        ),
+        "{cwd_mismatch:?}"
     );
 }
 
@@ -782,4 +788,313 @@ fn unverified_host_reports_unsupported_counters_not_zero() {
         Availability::Unsupported { .. }
     ));
     assert_eq!(observation.identity.executor.as_deref(), Some("opencode"));
+}
+
+#[test]
+fn opencode_usage_reads_child_tokens() {
+    let export = json!({
+        "info": {
+            "id": "ses_child01",
+            "parentID": "ses_parent01",
+            "model": "anthropic/claude-haiku-5-5",
+            "tokens": {
+                "input": 120,
+                "output": 30,
+                "cache": {"read": 400, "write": 15}
+            }
+        },
+        "messages": []
+    })
+    .to_string();
+    let observation = opencode_usage_from_export(&export).expect("export with tokens reads");
+    let tokens = &observation.tokens;
+    assert_eq!(counter(&tokens.input), 120);
+    assert_eq!(counter(&tokens.output), 30);
+    assert_eq!(counter(&tokens.cached_input), 400);
+    assert_eq!(counter(&tokens.cache_write), 15);
+    assert_unsupported(&tokens.reasoning, "reasoning");
+    assert_eq!(
+        observation.models.observed.as_deref(),
+        Some("anthropic/claude-haiku-5-5")
+    );
+    assert_eq!(observation.identity.executor.as_deref(), Some("opencode"));
+}
+
+#[test]
+fn opencode_usage_without_tokens_is_unverified() {
+    let export = json!({
+        "info": {"id": "ses_child01", "parentID": "ses_parent01"},
+        "messages": []
+    })
+    .to_string();
+    let observation = opencode_usage_from_export(&export).expect("export without tokens reads");
+    let tokens = &observation.tokens;
+    for (metric, name) in [
+        (&tokens.input, "input"),
+        (&tokens.output, "output"),
+        (&tokens.cached_input, "cached_input"),
+        (&tokens.cache_write, "cache_write"),
+    ] {
+        assert_unsupported(metric, name);
+    }
+    assert!(matches!(
+        observation.cost.value,
+        Availability::Unsupported { .. }
+    ));
+    assert_eq!(observation.identity.executor.as_deref(), Some("opencode"));
+}
+
+#[test]
+fn opencode_usage_partial_tokens_is_unverified() {
+    let export = json!({
+        "info": {
+            "id": "ses_child01",
+            "parentID": "ses_parent01",
+            "tokens": {"cache": {"read": 400}}
+        },
+        "messages": []
+    })
+    .to_string();
+    let observation = opencode_usage_from_export(&export).expect("partial tokens reads");
+    assert_unsupported(&observation.tokens.input, "input");
+    assert_unsupported(&observation.tokens.output, "output");
+}
+
+#[test]
+fn opencode_usage_non_numeric_tokens_is_malformed() {
+    let export = json!({
+        "info": {
+            "id": "ses_child01",
+            "parentID": "ses_parent01",
+            "tokens": {"input": "120", "output": 30}
+        },
+        "messages": []
+    })
+    .to_string();
+    assert!(matches!(
+        opencode_usage_from_export(&export),
+        Err(HostUsageError::MalformedRecord)
+    ));
+}
+
+#[test]
+fn opencode_usage_observes_object_model_forms() {
+    let cases = [
+        (
+            json!({"id": "claude-haiku-5-5", "providerID": "anthropic", "variant": "default"}),
+            Some("anthropic/claude-haiku-5-5"),
+        ),
+        (json!({"id": "claude-haiku-5-5"}), Some("claude-haiku-5-5")),
+        (Value::Null, None),
+    ];
+    for (model, expected) in cases {
+        let export = json!({
+            "info": {
+                "id": "ses_child01",
+                "parentID": "ses_parent01",
+                "model": model,
+                "tokens": {"input": 1, "output": 1}
+            },
+            "messages": []
+        })
+        .to_string();
+        let observation = opencode_usage_from_export(&export).expect("object model reads");
+        assert_eq!(observation.models.observed.as_deref(), expected);
+    }
+}
+
+#[test]
+fn opencode_usage_malformed_object_model_is_rejected() {
+    let export = json!({
+        "info": {
+            "id": "ses_child01",
+            "parentID": "ses_parent01",
+            "model": {"providerID": "anthropic"},
+            "tokens": {"input": 1, "output": 1}
+        },
+        "messages": []
+    })
+    .to_string();
+    assert_eq!(
+        opencode_usage_from_export(&export),
+        Err(HostUsageError::Session(HostSessionError::MalformedRecord))
+    );
+}
+
+fn copilot_events_text(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn copilot_usage_sums_agent_usage_records() {
+    let events = copilot_events_text(&[
+        json!({"type": "user.message", "agentId": "agent-a",
+            "data": {"source": "agent-parent01", "content": "write host_1_a"}}),
+        json!({"type": "session.usage_record", "agentId": "agent-a",
+            "data": {"usage": {"inputTokens": 100, "outputTokens": 20}}}),
+        json!({"type": "session.usage_record", "agentId": "agent-a",
+            "data": {"usage": {"inputTokens": 50, "outputTokens": 5}}}),
+        json!({"type": "session.usage_record", "agentId": "agent-b",
+            "data": {"usage": {"inputTokens": 9999, "outputTokens": 9999}}}),
+        json!({"type": "assistant.message", "agentId": "agent-a",
+            "data": {"model": "claude-haiku-5-5"}}),
+    ]);
+    let observation = copilot_usage_from_events(&events, "host_1_a").expect("copilot usage reads");
+    let tokens = &observation.tokens;
+    assert_eq!(counter(&tokens.input), 150);
+    assert_eq!(counter(&tokens.output), 25);
+    assert_unsupported(&tokens.cached_input, "cached_input");
+    assert_unsupported(&tokens.reasoning, "reasoning");
+    assert_eq!(
+        observation.models.observed.as_deref(),
+        Some("claude-haiku-5-5")
+    );
+    assert_eq!(observation.identity.executor.as_deref(), Some("copilot"));
+}
+
+#[test]
+fn copilot_usage_without_tokens_is_unverified() {
+    let events = copilot_events_text(&[
+        json!({"type": "user.message", "agentId": "agent-a",
+            "data": {"source": "agent-parent01", "content": "write host_1_a"}}),
+        json!({"type": "session.usage_record", "agentId": "agent-a", "data": {}}),
+    ]);
+    let observation =
+        copilot_usage_from_events(&events, "host_1_a").expect("record without usage reads");
+    let tokens = &observation.tokens;
+    for (metric, name) in [
+        (&tokens.input, "input"),
+        (&tokens.output, "output"),
+        (&tokens.cached_input, "cached_input"),
+        (&tokens.cache_write, "cache_write"),
+    ] {
+        assert_unsupported(metric, name);
+    }
+    assert_eq!(observation.identity.executor.as_deref(), Some("copilot"));
+    assert_eq!(
+        observation.source.source_version.as_deref(),
+        Some("host.unverified.v1")
+    );
+}
+
+const COPILOT_REF: &str = "3f2a9c1e-5b7d-4e8a-9c0f-1a2b3c4d5e6f";
+
+fn copilot_attempt_events(agent: &str, attempt: &str, input_tokens: u64) -> Vec<Value> {
+    vec![
+        json!({"type": "user.message", "agentId": agent,
+            "data": {"source": "agent-parent01", "content": format!("write {attempt}")}}),
+        json!({"type": "subagent.started", "agentId": agent, "timestamp": "2026-10-20T09:30:00.000Z",
+            "data": {"agentName": "general-purpose"}}),
+        json!({"type": "tool.execution_start", "agentId": agent, "data": {}}),
+        json!({"type": "tool.execution_complete", "agentId": agent,
+            "data": {"fileEdits": [{"path": "src/lib.rs"}]}}),
+        json!({"type": "session.usage_record", "agentId": agent,
+            "data": {"usage": {"inputTokens": input_tokens, "outputTokens": 2}}}),
+    ]
+}
+
+#[test]
+fn copilot_two_attempts_in_one_run_keep_distinct_cursor_epochs() {
+    let sandbox = Sandbox::new();
+    let mut events = vec![json!({"type": "session.start", "timestamp": WINDOW_START,
+        "data": {"context": {"cwd": sandbox.cwd()}}})];
+    events.extend(copilot_attempt_events("agent-a", "host_1_a", 10));
+    events.extend(copilot_attempt_events("agent-b", "host_1_b", 20));
+    let session = sandbox
+        .roots
+        .home
+        .join(".copilot/session-state")
+        .join(COPILOT_REF);
+    fs::create_dir_all(&session).unwrap();
+    fs::write(session.join("events.jsonl"), copilot_events_text(&events)).unwrap();
+    let reference = HostSessionRef::parse(&format!("copilot:{COPILOT_REF}")).unwrap();
+    let read = |attempt: &str| {
+        collect(
+            &reference,
+            &child(attempt),
+            &sandbox.work,
+            &sandbox.roots,
+            &window(),
+            None,
+        )
+        .expect("copilot attempt reads")
+    };
+    let first = read("host_1_a");
+    let second = read("host_1_b");
+    assert_eq!(counter(&only(&first).tokens.input), 10);
+    assert_eq!(counter(&only(&second).tokens.input), 20);
+    assert_ne!(
+        first.cursor.epoch, second.cursor.epoch,
+        "two attempts of one orchestrator session must not share a cursor identity"
+    );
+    let replay = collect(
+        &reference,
+        &child("host_1_a"),
+        &sandbox.work,
+        &sandbox.roots,
+        &window(),
+        Some(&first.cursor),
+    )
+    .expect("replay of the same attempt reads");
+    assert!(
+        replay.observations.is_empty(),
+        "a replay adds no observation"
+    );
+    let crossed = collect(
+        &reference,
+        &child("host_1_b"),
+        &sandbox.work,
+        &sandbox.roots,
+        &window(),
+        Some(&first.cursor),
+    );
+    assert!(
+        matches!(crossed, Err(HostUsageError::IdentityMismatch)),
+        "another attempt must not resume from this attempt's cursor"
+    );
+}
+
+fn agy_step(input: Option<u64>, output: Option<u64>) -> Value {
+    let mut step = json!({"type": "PLANNER_RESPONSE", "model": "claude-haiku-5-5"});
+    if let Some(input) = input {
+        step["input_tokens"] = json!(input);
+    }
+    if let Some(output) = output {
+        step["output_tokens"] = json!(output);
+    }
+    step
+}
+
+fn agy_transcript(steps: &[Value]) -> String {
+    steps
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn agy_usage_sums_step_tokens() {
+    let transcript = agy_transcript(&[agy_step(Some(10), Some(5)), agy_step(Some(20), Some(7))]);
+    let observation = agy_usage_from_transcript(&transcript).expect("agy transcript reads");
+    let tokens = &observation.tokens;
+    assert_eq!(counter(&tokens.input), 30);
+    assert_eq!(counter(&tokens.output), 12);
+    assert_eq!(
+        observation.models.observed.as_deref(),
+        Some("claude-haiku-5-5")
+    );
+    assert_eq!(observation.identity.executor.as_deref(), Some("agy"));
+}
+
+#[test]
+fn agy_usage_without_tokens_is_unverified() {
+    let transcript = agy_transcript(&[agy_step(Some(10), None), agy_step(None, None)]);
+    let observation = agy_usage_from_transcript(&transcript).expect("partial transcript reads");
+    assert_unsupported(&observation.tokens.input, "input");
+    assert_unsupported(&observation.tokens.output, "output");
 }

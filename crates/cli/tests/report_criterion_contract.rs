@@ -3,6 +3,9 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
+mod common;
+
 fn task(number: u32) -> String {
     format!("T-{number:02}")
 }
@@ -104,13 +107,13 @@ impl Fixture {
         } else {
             ".dev/plans/contract.prompt.md"
         };
-        let mut process = Command::new(env!("CARGO_BIN_EXE_gal"));
+        let mut process = common::gal_command!(command);
         process
             .current_dir(self.repo.path())
             .env("HOME", self.home.path())
             .env("USERPROFILE", self.home.path())
             .env_remove("GAL_ENTRY_RECOVERY")
-            .args([command, source]);
+            .arg(source);
         if terminal {
             process.arg("--terminal-reverify");
         }
@@ -237,12 +240,11 @@ fn format_repair_preserves_criteria_and_table_consumers() {
         .lines()
         .find_map(|line| line.strip_prefix("gate_attempt_id: "))
         .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command!("format-repair")
         .current_dir(fixture.repo.path())
         .env("HOME", fixture.home.path())
         .env("USERPROFILE", fixture.home.path())
         .args([
-            "format-repair",
             "--target",
             ".dev/plans/contract.prompt.md",
             "--receipt",
@@ -586,6 +588,11 @@ fn canonical_freeze_artifact_refuses_illegal_files_and_leaves_change_paths_out()
     let (_, manifest) = accepted.freeze();
     assert_eq!(manifest["files"][task(1)], json!(["product.json"]));
     assert!(!manifest["files"].to_string().contains("unrelated.json"));
+    // A root file with an unknown extension freezes through the `./` form,
+    // and the manifest stores the path without the prefix.
+    let root = Fixture::new(&original.replace("`product.json`", "`./go.mod`"));
+    let (_, manifest) = root.freeze();
+    assert_eq!(manifest["files"][task(1)], json!(["go.mod"]));
     for text in [
         original.replace("  - **Files**: `product.json`\n", "")
             + "\n## Files to Create or Modify\n- `product.json`\n",
@@ -598,23 +605,19 @@ fn canonical_freeze_artifact_refuses_illegal_files_and_leaves_change_paths_out()
         fixture.write(&text, &text);
         let (passed, receipt) = fixture.run("pipeline-preflight", false);
         assert!(!passed, "{receipt}");
-        // A Files field the parser refuses gets one row, from source parity.
-        // The freeze row reports what the parser accepts but freeze refuses.
-        match pipeline::task_spec::parse_plan_task_files(&text, &task(1)) {
-            Err(error) => {
-                let parity = check_row(&receipt, "criterion-source-parity");
-                assert!(parity.contains("| fail |"), "{receipt}");
-                assert!(parity.contains(&error.to_string()), "{receipt}");
-                assert!(
-                    !receipt.contains("| criterion-membership-freeze |"),
-                    "{receipt}"
-                );
-            }
-            Ok(_) => assert!(
-                check_row(&receipt, "criterion-membership-freeze").contains("| fail |"),
-                "{receipt}"
-            ),
+        // Source parity reads the criterion file set through the same rule
+        // the freeze applies, so a Files field the parser refuses and a path
+        // the freeze would refuse both fail there, in one row, before the
+        // freeze runs.
+        let parity = check_row(&receipt, "criterion-source-parity");
+        assert!(parity.contains("| fail |"), "{receipt}");
+        if let Err(error) = pipeline::task_spec::parse_plan_task_files(&text, &task(1)) {
+            assert!(parity.contains(&error.to_string()), "{receipt}");
         }
+        assert!(
+            !receipt.contains("| criterion-membership-freeze |"),
+            "{receipt}"
+        );
         assert!(!receipt.contains("criterion_manifest_sha256:"));
     }
 }

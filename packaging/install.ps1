@@ -194,7 +194,13 @@ try {
         Write-Host ''
     }
 
-    Write-Host 'Next steps:'
+    Write-Host 'PowerShell note: PowerShell has a built-in alias named gal (for Get-Alias).'
+    Write-Host 'It runs before any gal.exe on your PATH, so typing gal in PowerShell does not start GAL.'
+    Write-Host 'Run gal.exe instead, or remove the alias for the current session only:'
+    Write-Host '  Remove-Item Alias:gal -Force'
+    Write-Host 'This installer does not change your PowerShell profile.'
+    Write-Host ''
+    Write-Host 'Next steps (in PowerShell, type gal.exe where the examples say gal):'
     Write-Host '  gal refresh     -- project GAL onto your coding agents (run once after install)'
     Write-Host '  gal init        -- initialize GAL in a new repo'
     Write-Host '  gal --help      -- show all commands'

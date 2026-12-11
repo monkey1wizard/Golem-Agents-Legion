@@ -1,9 +1,7 @@
 use sha2::{Digest, Sha256};
-use std::process::Command;
 use tempfile::TempDir;
 
 mod common;
-use common::test_gal_exe;
 
 #[test]
 #[ignore = "requires the private source-plan inventory"]
@@ -41,10 +39,9 @@ fn every_source_plan_passes_diagram_format() {
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", plan_path.display()));
         let source_hash = format!("{:x}", Sha256::digest(&source));
         let receipt_path = receipts_dir.path().join(format!("receipt-{index}.md"));
-        let output = Command::new(test_gal_exe())
+        let output = common::gal_command!("planning-check")
             .current_dir(&repository_root)
             .args([
-                "planning-check",
                 plan_path.to_str().expect("plan path is not valid UTF-8"),
                 "--receipt",
                 receipt_path

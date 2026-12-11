@@ -12,8 +12,7 @@ mod init_repo;
 use commands::boundary_check::cmd_boundary_check;
 use commands::converge_check::cmd_pipeline_converge_check;
 use commands::dispatch::{
-    cmd_consult_script, cmd_dispatch, cmd_dispatch_script, cmd_pipeline, cmd_pipeline_log,
-    cmd_research,
+    cmd_consult_script, cmd_dispatch, cmd_dispatch_script, cmd_pipeline_log, cmd_research,
 };
 use commands::doctor::cmd_doctor;
 use commands::finalize_check::cmd_finalize_check;
@@ -22,6 +21,7 @@ use commands::invoke::cmd_invoke;
 use commands::lifecycle::cmd_update;
 use commands::marketplace_snapshot::cmd_marketplace_snapshot;
 use commands::pipeline_clean::cmd_pipeline_clean;
+use commands::pipeline_driver::cmd_pipeline;
 use commands::pipeline_handback_check::cmd_pipeline_handback_check;
 use commands::pipeline_host_hook::cmd_pipeline_host_hook;
 use commands::pipeline_preflight::cmd_pipeline_preflight;
@@ -37,8 +37,8 @@ use commands::release_notes::cmd_release_notes;
 use commands::restore::cmd_restore;
 use commands::state_merge::cmd_state_merge;
 use commands::system::{
-    cmd_commit_msg, cmd_filter_transform, cmd_init, cmd_naming_gate, cmd_render_adapters,
-    cmd_translation_freshness,
+    cmd_comment_gate, cmd_commit_msg, cmd_filter_transform, cmd_init, cmd_naming_gate,
+    cmd_render_adapters, cmd_translation_freshness,
 };
 use commands::test_engine::cmd_test_run;
 use commands::usage::cmd_usage;
@@ -90,7 +90,7 @@ fn trusted_handoff(args: &[String]) -> Option<i32> {
     // Downstream repositories keep using their installed executable. Identify
     // the source checkout by the CLI package identity in its manifest, from
     // any subdirectory of it.
-    let worktree = commands::pipeline_execution::resolve_worktree_root(&start);
+    let worktree = pipeline::support::worktree_root::resolve_worktree_root(&start);
     let recovery_prompt = match kind {
         CommandKind::PipelinePreflight => commands::pipeline_preflight::fresh_prompt_entry(args),
         CommandKind::Pipeline => commands::pipeline_driver::fresh_entry_prompt(args),
@@ -121,7 +121,7 @@ fn trusted_handoff(args: &[String]) -> Option<i32> {
     // Recovery applies to fresh prompt entries in linked checkouts even when
     // the installed CLI owns the executable. Only GAL source checkouts rebuild
     // and hand off to a private generation after a changed HEAD.
-    if !commands::pipeline_execution::is_gal_source_checkout(&worktree) {
+    if !pipeline::support::worktree_root::is_gal_source_checkout(&worktree) {
         if recovered_head {
             std::env::set_var("GAL_ENTRY_RECOVERY", "merged");
         }
@@ -174,13 +174,8 @@ fn trusted_handoff(args: &[String]) -> Option<i32> {
         eprintln!("gal: bound executable path/hash mismatch");
         return Some(1);
     }
-    let mut handoff = std::process::Command::new(&child);
-    handoff.args(args);
-    if recovered_head {
-        handoff.env("GAL_ENTRY_RECOVERY", "merged");
-    }
-    let output = match handoff.output() {
-        Ok(output) => output,
+    let status = match run_bound_child(&child, args, recovered_head) {
+        Ok(status) => status,
         Err(error) => {
             eprintln!(
                 "gal: cannot launch bound executable {}: {error}",
@@ -189,17 +184,28 @@ fn trusted_handoff(args: &[String]) -> Option<i32> {
             return Some(1);
         }
     };
-    let status = output.status.code().unwrap_or(1);
     eprintln!(
         "gal handoff: action={} child_path={} child_sha256={} exit_status={status}",
         args.first().map(String::as_str).unwrap_or_default(),
         child.display(),
         child_hash
     );
-    use std::io::Write;
-    let _ = std::io::stdout().write_all(&output.stdout);
-    let _ = std::io::stderr().write_all(&output.stderr);
     Some(status)
+}
+
+/// Runs the bound executable with this process's stdio, so its output reaches the terminal while
+/// it runs instead of after it exits, and returns its exit status.
+fn run_bound_child(
+    child: &std::path::Path,
+    args: &[String],
+    recovered_head: bool,
+) -> std::io::Result<i32> {
+    let mut handoff = std::process::Command::new(child);
+    handoff.args(args);
+    if recovered_head {
+        handoff.env("GAL_ENTRY_RECOVERY", "merged");
+    }
+    Ok(handoff.status()?.code().unwrap_or(1))
 }
 
 fn validate_private_executable(
@@ -266,6 +272,7 @@ fn handler_for(name: &str) -> Option<Handler> {
         "dispatch-script" => cmd_dispatch_script,
         "consult-script" => cmd_consult_script,
         "naming-gate" => cmd_naming_gate,
+        "comment-gate" => cmd_comment_gate,
         "finalize-check" => cmd_finalize_check,
         "format-repair" => cmd_format_repair,
         "pipeline-log" => cmd_pipeline_log,
@@ -384,6 +391,83 @@ mod tests {
             assert!(handoff_applies(kind, &[]));
         }
         assert!(handoff_applies(CommandKind::FormatRepair, &[]));
+    }
+
+    const HANDOFF_PROBE: &str = "GAL_HANDOFF_STREAM_PROBE";
+    const HANDOFF_RELEASE: &str = "GAL_HANDOFF_STREAM_RELEASE";
+    const HANDOFF_EARLY_LINE: &str = "handoff-stream-probe-early-line";
+
+    fn probe_args() -> Vec<String> {
+        [
+            "--exact",
+            "tests::handoff_stream_probe",
+            "--nocapture",
+            "--include-ignored",
+            "--test-threads=1",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    /// Process roles of the streaming test. As `parent` it hands off to a copy of itself in the
+    /// `child` role. As `child` it prints one line, then waits for the release file.
+    #[test]
+    #[ignore = "runs only as a subprocess of the handoff streaming test"]
+    fn handoff_stream_probe() {
+        let release = std::env::var_os(HANDOFF_RELEASE).map(std::path::PathBuf::from);
+        match std::env::var(HANDOFF_PROBE).as_deref() {
+            Ok("parent") => {
+                std::env::set_var(HANDOFF_PROBE, "child");
+                let exe = std::env::current_exe().unwrap();
+                assert_eq!(run_bound_child(&exe, &probe_args(), false).unwrap(), 0);
+            }
+            Ok("child") => {
+                use std::io::Write;
+                let mut out = std::io::stdout();
+                writeln!(out, "{HANDOFF_EARLY_LINE}").unwrap();
+                out.flush().unwrap();
+                let release = release.unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                while !release.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn bound_child_output_reaches_the_terminal_while_the_child_runs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let release = temp.path().join("release");
+        let captured = temp.path().join("stdout.txt");
+        let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(probe_args())
+            .env(HANDOFF_PROBE, "parent")
+            .env(HANDOFF_RELEASE, &release)
+            .stdout(std::fs::File::create(&captured).unwrap())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut streamed = false;
+        while std::time::Instant::now() < deadline {
+            if std::fs::read_to_string(&captured)
+                .unwrap_or_default()
+                .contains(HANDOFF_EARLY_LINE)
+            {
+                streamed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::fs::write(&release, "").unwrap();
+        let status = parent.wait().unwrap();
+        assert!(status.success(), "probe parent failed: {status}");
+        assert!(
+            streamed,
+            "the child's first line appeared only after the child exited"
+        );
     }
 
     #[test]
@@ -682,5 +766,86 @@ mod tests {
         let path = std::path::PathBuf::from("target/gal-pipeline/bin/invalid/gal");
         let result = validate_private_executable(&path, |_| Ok(Vec::new()));
         assert!(result.unwrap_err().contains("no valid hash directory"));
+    }
+
+    /// The subcommand names and handler modules read from the source of `handler_for` and
+    /// from the `use commands::...` lines above it.
+    fn handler_for_arms() -> std::collections::BTreeMap<String, String> {
+        let source = include_str!("main.rs");
+        let start = source
+            .find("\nfn handler_for(")
+            .expect("handler_for is defined in main.rs");
+        let end = start
+            + source[start..]
+                .find("_ => return None")
+                .expect("handler_for ends with a catch-all arm");
+        let mut module_of = std::collections::BTreeMap::new();
+        for statement in source[..start].split("use commands::").skip(1) {
+            let statement = statement.split(';').next().unwrap();
+            let (module, items) = statement.split_once("::").unwrap();
+            for item in items
+                .trim_matches(|c: char| c == '{' || c == '}' || c.is_whitespace())
+                .split(',')
+            {
+                let item = item.trim();
+                if !item.is_empty() {
+                    module_of.insert(item.to_owned(), module.trim().to_owned());
+                }
+            }
+        }
+        let mut arms = std::collections::BTreeMap::new();
+        for line in source[start..end].lines() {
+            let line = line.trim_start();
+            let Some(rest) = line.strip_prefix('"') else {
+                continue;
+            };
+            let Some((name, handler)) = rest.split_once("\" =>") else {
+                continue;
+            };
+            let function: String = handler
+                .trim_start()
+                .chars()
+                .skip_while(|c| !c.is_alphabetic() && *c != '_')
+                .collect::<String>()
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .find(|word| word.starts_with("cmd_"))
+                .expect("every handler_for arm names a cmd_ function")
+                .to_owned();
+            let module = module_of
+                .get(&function)
+                .unwrap_or_else(|| panic!("`{function}` is not imported from commands::<module>"));
+            arms.insert(name.to_owned(), module.clone());
+        }
+        arms
+    }
+
+    #[test]
+    fn command_registry_subcommands_equal_handler_for_arms() {
+        let registry: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/command-families.json"))
+                .expect("crates/cli/tests/command-families.json is valid JSON");
+        let registered: std::collections::BTreeMap<String, String> = registry["subcommands"]
+            .as_object()
+            .expect("subcommands is an object")
+            .iter()
+            .map(|(name, module)| (name.clone(), module.as_str().unwrap().to_owned()))
+            .collect();
+        assert_eq!(
+            registered,
+            handler_for_arms(),
+            "crates/cli/tests/command-families.json `subcommands` must map each handler_for arm to \
+             the commands/ module of its handler"
+        );
+        for name in registered.keys() {
+            assert!(handler_for(name).is_some(), "`{name}` has no handler");
+        }
+        for kind in CommandKind::ALL {
+            assert_eq!(
+                handler_for(kind.as_str()).is_some(),
+                registered.contains_key(kind.as_str()),
+                "`{}` differs between CommandKind::ALL and the registry",
+                kind.as_str()
+            );
+        }
     }
 }

@@ -100,23 +100,34 @@ impl ArtifactSnapshot {
     }
 }
 
-pub fn artifact_snapshot(repo: &Path, paths: &BTreeSet<String>) -> io::Result<ArtifactSnapshot> {
+/// Check the shape of one artifact path without touching the file system.
+///
+/// A valid path is non-empty, relative, uses only `/` separators, has only
+/// normal components (no `.`, `..`, root, or prefix), and holds no glob or
+/// drive characters. [`artifact_snapshot`] applies the same rule, so a gate
+/// that calls this function rejects exactly the paths the snapshot rejects.
+pub fn validate_artifact_path(name: &str) -> io::Result<()> {
     use std::path::Component;
+    if name.is_empty()
+        || name.contains(['*', '?', '[', ']', '\\', ':'])
+        || Path::new(name)
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid artifact path",
+        ));
+    }
+    Ok(())
+}
+
+pub fn artifact_snapshot(repo: &Path, paths: &BTreeSet<String>) -> io::Result<ArtifactSnapshot> {
     let root = fs::canonicalize(repo)?;
     let mut entries = std::collections::BTreeMap::new();
     for name in paths {
         let path = Path::new(name);
-        if name.is_empty()
-            || name.contains(['*', '?', '[', ']', '\\', ':'])
-            || path
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid artifact path",
-            ));
-        }
+        validate_artifact_path(name)?;
         let mut current = root.clone();
         let mut absent = false;
         for component in path.components() {

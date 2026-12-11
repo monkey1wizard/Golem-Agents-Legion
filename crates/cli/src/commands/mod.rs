@@ -2,7 +2,6 @@
 //! `run` (main.rs) dispatches to these `pub(crate)` handlers.
 
 pub(crate) mod boundary_check;
-pub(crate) mod cargo_test_commands;
 pub(crate) mod converge_check;
 pub(crate) mod dispatch;
 pub(crate) mod doctor;
@@ -13,7 +12,6 @@ pub(crate) mod finalize_hygiene;
 pub(crate) mod finalize_scope;
 pub(crate) mod format_repair;
 mod implementation_recovery;
-pub(crate) mod integration_branch;
 pub(crate) mod invoke;
 pub(crate) mod lifecycle;
 pub(crate) mod markdown_fence;
@@ -34,19 +32,19 @@ pub(crate) mod refresh;
 pub(crate) mod release;
 pub(crate) mod release_notes;
 pub(crate) mod report_capture;
+pub(crate) mod required_scope;
 pub(crate) mod restore;
+pub(crate) mod run_state;
 pub(crate) mod state_merge;
+pub(crate) mod support;
 pub(crate) mod system;
 pub(crate) mod test_engine;
 pub(crate) mod test_engine_build;
 pub(crate) mod test_engine_precheck;
 pub(crate) mod test_engine_selection;
-pub(crate) mod test_engine_units;
 pub(crate) mod test_evidence;
 pub(crate) mod test_evidence_index;
 pub(crate) mod test_evidence_query;
-pub(crate) mod test_plan_table;
-pub(crate) mod test_run_capacity;
 pub(crate) mod usage;
 pub(crate) mod usage_capture;
 

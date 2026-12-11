@@ -135,6 +135,23 @@ pub struct UsageStore {
     root: [&'static str; 3],
 }
 
+/// Lists the record identifiers of one kind in a run, page by page.
+pub fn record_ids<R: StoredRecord>(
+    store: &UsageStore,
+    run_id: &str,
+) -> Result<Vec<String>, StoreError> {
+    let mut ids = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = store.list_page::<R>(run_id, after.as_deref(), MAX_PAGE_LIMIT)?;
+        ids.extend(page.entries.into_iter().map(|entry| entry.record_id));
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => return Ok(ids),
+        }
+    }
+}
+
 impl UsageStore {
     /// Opens the store for a Git common directory. Nothing is created yet.
     pub fn open(common_dir: &Path) -> Result<Self, StoreError> {

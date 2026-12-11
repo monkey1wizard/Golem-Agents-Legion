@@ -1,8 +1,6 @@
-use std::process::Command;
 use tempfile::TempDir;
 
 mod common;
-use common::test_gal_exe;
 
 struct Outcome {
     exit_ok: bool,
@@ -14,10 +12,9 @@ fn run_planning_check(plan: &str, row_name: &str) -> Outcome {
     let plan_path = temp.path().join("plan.md");
     let receipt_path = temp.path().join("receipt.md");
     std::fs::write(&plan_path, plan).unwrap();
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("planning-check")
         .current_dir(temp.path())
         .args([
-            "planning-check",
             plan_path.to_str().unwrap(),
             "--receipt",
             receipt_path.to_str().unwrap(),

@@ -490,7 +490,7 @@ translated_at: 2026-06-02  # 這份產物最後一次改寫的日期
 
 新鮮度僅由 `source_commit` 承載，不由 `status` 承載。`status` 為下節定義的 Open Knowledge Format 生命週期鍵，僅接受 `draft`、`stable` 與 `deprecated` 三個值，翻譯產物不得將其改寫為 `current` 或 `stale`。
 
-`gal translation-freshness` 會掃描受管譯本，比對 `source_commit` 與來源文件的最新 commit，並回報 `current`、`stale`、`missing` 或 `unexpected`。驗證邏輯位於 `crates/cli/src/gal/translation.rs`，由 `crates/cli/src/commands/system.rs` 的 `cmd_translation_freshness` 呼叫。此指令不讀取 `status` 欄位。`PENDING` 一律視為尚未完成新鮮度簽核，不可偽稱已同步。
+`gal translation-freshness` 會掃描受管譯本，比對 `source_commit` 與來源文件的最新 commit，並回報 `current`、`stale`、`missing` 或 `unexpected`。驗證邏輯位於 `crates/gal-engine/src/translation.rs`，由 `crates/cli/src/commands/system.rs` 的 `cmd_translation_freshness` 呼叫。此指令不讀取 `status` 欄位。`PENDING` 一律視為尚未完成新鮮度簽核，不可偽稱已同步。
 
 由於 GAL 的 commit 需經人工審查後方能提交，剛同步完成的產物會先填寫 `PENDING`，待維護者提交後再補上真實的來源 commit。檢查機制會將其回報為 `stale`，以確保不被遺漏。落後於英文來源的譯本，仍須通過儲存庫的無效連結檢查，該檢查會掃描所有受追蹤的 Markdown 檔案，不因新鮮度差異而給予豁免。
 

@@ -4,6 +4,9 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::process::Command;
 
+#[path = "common/mod.rs"]
+mod common;
+
 #[test]
 fn ssh_smoke_writes_the_spec_target_and_fetches_the_same_receipt() {
     let root = tempfile::tempdir().unwrap();
@@ -84,9 +87,8 @@ fn main() {
     ] {
         fs::write(remote.join("payload"), payload).unwrap();
         let report = repo.join(format!("smoke-output-{name}"));
-        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        let output = common::gal_command!("doctor")
             .args([
-                "doctor",
                 "--executor-smoke",
                 "--transport",
                 "ssh",

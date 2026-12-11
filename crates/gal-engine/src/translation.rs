@@ -6,13 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The repo-relative path that is the sole semantic authority a locale
-/// terminology profile tracks freshness against (see `docs/glossary.md`
-/// "Semantic Authority vs. Locale Presentation Profiles").
+/// terminology profile tracks freshness against.
 const TERMINOLOGY_SOURCE: &str = "docs/glossary.md";
 
 /// Distinguishes the two kinds of artifact tracked under `docs/i18n/<lang>/`.
 /// A terminology profile is never treated as, or checked like, a full
-/// translation — see `docs/architecture.md` "Multilingual Translation Architecture".
+/// translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactKind {
     /// A full translation of one of the allowlisted canonical docs.

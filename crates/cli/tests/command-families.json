@@ -1,0 +1,546 @@
+{
+  "version": 1,
+  "subcommands": {
+    "update": "lifecycle",
+    "dispatch": "dispatch",
+    "pipeline": "pipeline_driver",
+    "doctor": "doctor",
+    "commit-msg": "system",
+    "clean": "system",
+    "smudge": "system",
+    "init": "system",
+    "render-adapters": "system",
+    "translation-freshness": "system",
+    "dispatch-script": "dispatch",
+    "consult-script": "dispatch",
+    "naming-gate": "system",
+    "comment-gate": "system",
+    "finalize-check": "finalize_check",
+    "format-repair": "format_repair",
+    "pipeline-log": "dispatch",
+    "pipeline-clean": "pipeline_clean",
+    "release": "release",
+    "release-notes": "release_notes",
+    "refresh": "refresh",
+    "pipeline-converge-check": "converge_check",
+    "pipeline-handback-check": "pipeline_handback_check",
+    "boundary-check": "boundary_check",
+    "pipeline-preflight": "pipeline_preflight",
+    "planning-check": "planning_check",
+    "prompt-check": "prompt_check",
+    "refining-check": "refining_check",
+    "restore": "restore",
+    "marketplace-snapshot": "marketplace_snapshot",
+    "state-merge": "state_merge",
+    "pipeline-host-hook": "pipeline_host_hook",
+    "research": "dispatch",
+    "usage": "usage",
+    "invoke": "invoke",
+    "quickfix-check": "quickfix_check",
+    "quickfix-run": "quickfix_run",
+    "quickfix-hook": "quickfix_hook",
+    "test-run": "test_engine"
+  },
+  "flags": [
+    "--version",
+    "--help"
+  ],
+  "aliases": {
+    "hook": "pipeline_host_hook",
+    "dev-apply": "refresh"
+  },
+  "spawns": {},
+  "targets": {
+    "command_registry_guard": {
+      "subcommands": [
+        "--version"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "converge_check": {
+      "subcommands": [
+        "init",
+        "pipeline",
+        "pipeline-converge-check",
+        "test-run"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "embedded_source_cli": {
+      "subcommands": [
+        "doctor",
+        "init",
+        "pipeline",
+        "refresh",
+        "render-adapters"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "executor_smoke_receipt_contract": {
+      "subcommands": [
+        "doctor",
+        "init"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "finalize_check": {
+      "subcommands": [
+        "--version",
+        "finalize-check",
+        "init",
+        "pipeline",
+        "render-adapters",
+        "test-run"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "gate_receipt_binding": {
+      "subcommands": [
+        "--version",
+        "boundary-check",
+        "doctor",
+        "finalize-check",
+        "init",
+        "pipeline-clean",
+        "pipeline-converge-check",
+        "pipeline-handback-check",
+        "pipeline-preflight",
+        "planning-check",
+        "prompt-check",
+        "quickfix-check",
+        "refining-check",
+        "refresh"
+      ],
+      "prepare": [],
+      "unchecked_launch": false,
+      "reads": [
+        "plugins/gal-core"
+      ]
+    },
+    "init_existing_files_cli": {
+      "subcommands": [
+        "init"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "invoke_cli": {
+      "subcommands": [
+        "init",
+        "invoke",
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "mermaid_document_contract": {
+      "subcommands": [],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "mermaid_plan_inventory": {
+      "subcommands": [
+        "planning-check"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "one_shot_dispatch_script": {
+      "subcommands": [
+        "consult-script",
+        "dispatch-script"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "one_shot_pipeline_cli": {
+      "subcommands": [
+        "init",
+        "pipeline",
+        "pipeline-handback-check"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "pipeline_continuity_cli": {
+      "subcommands": [
+        "--version",
+        "finalize-check",
+        "format-repair",
+        "init",
+        "pipeline",
+        "pipeline-clean",
+        "pipeline-converge-check",
+        "pipeline-handback-check",
+        "pipeline-preflight",
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "pipeline_entry_cli": {
+      "subcommands": [
+        "--help",
+        "boundary-check",
+        "doctor",
+        "finalize-check",
+        "init",
+        "naming-gate",
+        "pipeline",
+        "pipeline-converge-check",
+        "pipeline-handback-check",
+        "pipeline-preflight",
+        "planning-check",
+        "prompt-check",
+        "refining-check"
+      ],
+      "prepare": [],
+      "unchecked_launch": true,
+      "reads": [
+        "plugins/gal-core"
+      ]
+    },
+    "pipeline_execution_cli": {
+      "subcommands": [
+        "--help",
+        "--version",
+        "doctor",
+        "init",
+        "pipeline",
+        "pipeline-converge-check",
+        "pipeline-handback-check",
+        "pipeline-preflight",
+        "release",
+        "test-run"
+      ],
+      "prepare": [],
+      "unchecked_launch": true,
+      "reads": [
+        "plugins/gal-core"
+      ]
+    },
+    "pipeline_handback_check_cli": {
+      "subcommands": [
+        "boundary-check",
+        "doctor",
+        "finalize-check",
+        "format-repair",
+        "init",
+        "pipeline",
+        "pipeline-converge-check",
+        "pipeline-handback-check",
+        "pipeline-preflight"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "pipeline_host_hook": {
+      "subcommands": [
+        "pipeline",
+        "pipeline-host-hook"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "planning_check_source_shape": {
+      "subcommands": [
+        "planning-check"
+      ],
+      "prepare": [],
+      "unchecked_launch": false,
+      "reads": [
+        "plugins/gal-core/templates/plan.md"
+      ]
+    },
+    "preflight_check": {
+      "subcommands": [
+        "init",
+        "pipeline",
+        "pipeline-preflight",
+        "prompt-check"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "prompt_check_cli": {
+      "subcommands": [
+        "prompt-check"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "quickfix_check_cli": {
+      "subcommands": [
+        "init",
+        "quickfix-check"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "quickfix_hook_cli": {
+      "subcommands": [
+        "hook",
+        "init",
+        "quickfix-hook"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "quickfix_run_cli": {
+      "subcommands": [
+        "init",
+        "quickfix-run"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "refining_check_coverage": {
+      "subcommands": [
+        "clean",
+        "init",
+        "refining-check"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "refresh_isolation_cli": {
+      "subcommands": [
+        "dev-apply",
+        "refresh"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "release_notes_cli": {
+      "subcommands": [
+        "--version",
+        "init",
+        "release-notes"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "release_workflow_ci": {
+      "subcommands": [],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "render_adapters_cli": {
+      "subcommands": [
+        "--help",
+        "init",
+        "render-adapters"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "report_archive_lifecycle": {
+      "subcommands": [
+        "doctor",
+        "finalize-check",
+        "format-repair",
+        "init",
+        "pipeline",
+        "pipeline-clean",
+        "pipeline-handback-check",
+        "pipeline-preflight",
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "report_capture": {
+      "subcommands": [
+        "doctor",
+        "finalize-check",
+        "format-repair",
+        "init",
+        "pipeline",
+        "pipeline-clean",
+        "pipeline-handback-check",
+        "pipeline-host-hook",
+        "pipeline-preflight",
+        "planning-check",
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "report_corrections": {
+      "subcommands": [
+        "init",
+        "pipeline",
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "report_criterion_binding": {
+      "subcommands": [
+        "init",
+        "pipeline",
+        "pipeline-converge-check",
+        "pipeline-handback-check",
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "report_criterion_contract": {
+      "subcommands": [
+        "format-repair",
+        "init",
+        "pipeline-preflight",
+        "prompt-check",
+        "refining-check"
+      ],
+      "prepare": [],
+      "unchecked_launch": false,
+      "reads": [
+        "plugins/gal-core/templates/plan.md",
+        "plugins/gal-core/commands/refining-plan",
+        "plugins/gal-core/commands/plan-to-prompt"
+      ]
+    },
+    "task_grammar_consumers": {
+      "subcommands": [
+        "boundary-check",
+        "init",
+        "pipeline-converge-check",
+        "pipeline-preflight",
+        "prompt-check",
+        "refining-check"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "test_binary_copy": {
+      "subcommands": [
+        "--version"
+      ],
+      "prepare": [],
+      "unchecked_launch": true
+    },
+    "usage_capture": {
+      "subcommands": [
+        "dispatch"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "usage_capture_paths": {
+      "subcommands": [
+        "dispatch",
+        "dispatch-script",
+        "doctor",
+        "finalize-check",
+        "init",
+        "invoke",
+        "pipeline",
+        "research",
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "usage_contract": {
+      "subcommands": [
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false,
+      "reads": [
+        "plugins/gal-core/conventions/usage-accounting.md",
+        "plugins/gal-core/workflows/coding.md",
+        "plugins/gal-core/commands/gal",
+        "plugins/gal-core/commands/gal-pipeline",
+        "plugins/gal-core/commands/gal-finalize"
+      ]
+    },
+    "usage_lifecycle": {
+      "subcommands": [
+        "init",
+        "pipeline",
+        "pipeline-clean",
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "usage_live": {
+      "subcommands": [
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "usage_orchestrator_binding": {
+      "subcommands": [
+        "init",
+        "pipeline",
+        "pipeline-preflight",
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "usage_quota": {
+      "subcommands": [],
+      "prepare": [],
+      "unchecked_launch": false
+    },
+    "usage_quota_report": {
+      "subcommands": [
+        "init",
+        "usage"
+      ],
+      "prepare": [],
+      "unchecked_launch": false
+    }
+  },
+  "embedded_core_subcommands": [
+    "boundary-check",
+    "clean",
+    "comment-gate",
+    "commit-msg",
+    "consult-script",
+    "dispatch",
+    "dispatch-script",
+    "doctor",
+    "finalize-check",
+    "format-repair",
+    "init",
+    "marketplace-snapshot",
+    "naming-gate",
+    "pipeline",
+    "pipeline-converge-check",
+    "pipeline-handback-check",
+    "pipeline-log",
+    "pipeline-preflight",
+    "planning-check",
+    "prompt-check",
+    "quickfix-check",
+    "quickfix-hook",
+    "quickfix-run",
+    "refining-check",
+    "refresh",
+    "render-adapters",
+    "research",
+    "smudge",
+    "translation-freshness"
+  ],
+  "stamp_only_build_inputs": {
+    "package": "gal-cli",
+    "paths": [
+      "plugins/gal-core"
+    ],
+    "affects": [
+      "--version"
+    ]
+  }
+}

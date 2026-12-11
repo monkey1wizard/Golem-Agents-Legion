@@ -9,6 +9,9 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "common/mod.rs"]
+mod common;
+
 struct Fixture {
     repo: tempfile::TempDir,
     external: tempfile::TempDir,
@@ -46,8 +49,8 @@ impl Fixture {
     }
 
     fn call(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
-            .args(args)
+        common::gal_command_at!(common::cargo_built_gal_exe(), args[0])
+            .args(&args[1..])
             .current_dir(self.repo.path())
             .output()
             .unwrap()
@@ -615,6 +618,56 @@ fn archive_verifies_cleaned_host_attempts_with_shared_snapshot_path() {
 }
 
 #[test]
+fn archive_carries_a_tier_updates_file_of_one_or_two_lines() {
+    let one = "{\"old_tier\":\"light\",\"new_tier\":\"standard\",\"reason\":\"more work\",\"at_unix_ms\":1}
+";
+    let two = format!(
+        "{one}{}",
+        "{\"old_tier\":\"standard\",\"new_tier\":\"deep\",\"reason\":\"again\",\"at_unix_ms\":2}
+"
+    );
+    for (name, text) in [("two lines", two), ("one line", one.to_owned())] {
+        let fixture = Fixture::new();
+        let attempt = host_archive_attempt(&fixture, "host_1_1", "completed");
+        let audit = attempt.0.with_extension("tier-updates.ndjson");
+        fs::write(&audit, &text).unwrap();
+        let output = fixture.archive("worktree-remove");
+        let id = field(&output, "archive_proof_id");
+        let set = field(&output, "source_set_id");
+        field(
+            &fixture.verify(&id, &set, "archive-run", "worktree-remove"),
+            "terminal_operation_id",
+        );
+        let proof = fixture.proof(&id);
+        let entries: Vec<&Value> = proof["archive_set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["path"] == json!(audit))
+            .collect();
+        assert_eq!(entries.len(), 1, "{name}: {proof}");
+        let entry = entries[0];
+        assert_eq!(entry["class"], "live", "{name}");
+        assert_eq!(
+            entry["original_sha256"],
+            digest_bytes(text.as_bytes()),
+            "{name}"
+        );
+        assert_eq!(entry["original_length"], text.len(), "{name}");
+        if name == "two lines" {
+            // Not one JSON value, so the file is kept as written.
+            assert_eq!(entry["content"], text, "{name}");
+            assert_eq!(entry["archived_sha256"], entry["original_sha256"], "{name}");
+        } else {
+            // One JSON value, so the archive stores it re-serialized.
+            let stored: Value = serde_json::from_str(entry["content"].as_str().unwrap()).unwrap();
+            let written: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(stored, written, "{name}");
+        }
+    }
+}
+
+#[test]
 fn finalize_review_host_attempt_lifecycle() {
     use dispatch::host_attempt_state::HostAttemptState;
 
@@ -792,9 +845,8 @@ fn archived_sources_redact_credentials_headers_and_known_values() {
         raw,
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command_at!(common::cargo_built_gal_exe(), "finalize-check")
         .args([
-            "finalize-check",
             ".dev/plans/archive.prompt.md",
             "--archive",
             "--run",
@@ -1507,8 +1559,8 @@ fn worktree_then_main_cleanup_preserves_evidence_and_usage_identities() {
         .read("archive-run", "preserved-event")
         .unwrap();
     let call = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
-            .args(args)
+        common::gal_command_at!(common::cargo_built_gal_exe(), args[0])
+            .args(&args[1..])
             .current_dir(&worktree)
             .output()
             .unwrap()
@@ -2410,8 +2462,8 @@ fn removed_worktree_closeout() -> (Fixture, PathBuf, String) {
                 "receipt_sha256":digest_bytes(b"worktree receipt\n")}}),
     );
     let call = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
-            .args(args)
+        common::gal_command_at!(common::cargo_built_gal_exe(), args[0])
+            .args(&args[1..])
             .current_dir(&worktree)
             .output()
             .unwrap()
@@ -2950,6 +3002,44 @@ fn prepared_custody(
     worktree: &std::path::Path,
     outcome: &str,
 ) -> (PathBuf, Vec<(String, String)>) {
+    let executable = common::cargo_built_gal_path()
+        .to_path_buf()
+        .canonicalize()
+        .unwrap();
+    prepared_custody_bound(fixture, worktree, outcome, &executable, &|_| {}, &|_| {})
+}
+
+/// `prepared_custody` with a success handoff bound to `executable`. `adjust` changes the
+/// coordinator state after its guarded entry.
+fn prepared_custody_bound(
+    fixture: &Fixture,
+    worktree: &std::path::Path,
+    outcome: &str,
+    executable: &std::path::Path,
+    adjust: &dyn Fn(&mut pipeline::coordinator::CoordinatorState),
+    tamper: &dyn Fn(&mut Value),
+) -> (PathBuf, Vec<(String, String)>) {
+    prepared_custody_left_out(fixture, worktree, outcome, executable, adjust, tamper, None)
+}
+
+/// Where the test-run executable copy of `prepared_custody_left_out` lives in the live scope.
+const LEFT_OUT_COPY: &str = ".dev/pipeline/archive/task-a/test-runs/gal.exe";
+
+/// The bytes of the executable copy. The header makes it an executable image.
+const LEFT_OUT_BYTES: &[u8] = b"MZ\x90\0marker-bytes-of-the-copy";
+
+/// `prepared_custody_bound`. With `left_out`, the live scope also holds an unregistered
+/// executable copy below `test-runs`, and the terminal archive leaves it out: the saved selection
+/// lists it with its path, and the published manifest lists it without the path.
+fn prepared_custody_left_out(
+    fixture: &Fixture,
+    worktree: &std::path::Path,
+    outcome: &str,
+    executable: &std::path::Path,
+    adjust: &dyn Fn(&mut pipeline::coordinator::CoordinatorState),
+    tamper: &dyn Fn(&mut Value),
+    left_out: Option<&[u8]>,
+) -> (PathBuf, Vec<(String, String)>) {
     const END: u64 = 1_700_000_000_000;
     let head = Command::new("git")
         .current_dir(worktree)
@@ -2963,20 +3053,18 @@ fn prepared_custody(
         let text = path.to_string_lossy().replace('\\', "/");
         text.strip_prefix("//?/").unwrap_or(&text).to_owned()
     };
-    let executable = PathBuf::from(env!("CARGO_BIN_EXE_gal"))
-        .canonicalize()
-        .unwrap();
     let binding = pipeline::coordinator::ExecutionBinding {
         version: pipeline::coordinator::ExecutionBinding::VERSION,
         binding_scope: "coordinator:archive".into(),
         worktree_root: text(&root),
-        executable_path: text(&executable),
-        executable_sha256: digest_bytes(&fs::read(&executable).unwrap()),
+        executable_path: text(executable),
+        executable_sha256: digest_bytes(&fs::read(executable).unwrap()),
     };
     let mut state =
         pipeline::coordinator::CoordinatorState::new_legacy("archive", "prompt", "task", "test");
     state.activate_codex_stop_v1("activation".into()).unwrap();
     state.guarded_entry(binding.clone()).unwrap();
+    adjust(&mut state);
     let coordinator = serde_json::to_string(&state).unwrap();
     fs::write(scope.join("coordinator.json"), &coordinator).unwrap();
     let coordinator_path = scope
@@ -3033,20 +3121,18 @@ fn prepared_custody(
         json!({"original_sha256":digest_bytes(body.as_bytes()),
             "redacted_sha256":digest_bytes(body.as_bytes()),"redacted":body})
     };
-    publish(
-        "archive-run",
-        "pipeline-terminal",
-        json!({"run_id":"archive-run","plan_scope":"archive","source_worktree":root,
-            "outcome":outcome,"end_unix_ms":END,"cutoff_unix_ms":END,
-            "handoff":{"run_id":"archive-run","plan_scope":"archive","source_worktree":root,
-                "head":head,"binding_scope":binding.binding_scope,
-                "execution_binding_sha256":binding.digest().unwrap(),
-                "executable_path":binding.executable_path,
-                "executable_sha256":binding.executable_sha256,
-                "coordinator_revision":state.revision,
-                "coordinator":sealed(&files[0].1),"preflight":sealed(&files[1].1),
-                "handback":sealed(&files[2].1)}}),
-    );
+    let mut terminal = json!({"run_id":"archive-run","plan_scope":"archive","source_worktree":root,
+        "outcome":outcome,"end_unix_ms":END,"cutoff_unix_ms":END,
+        "handoff":{"run_id":"archive-run","plan_scope":"archive","source_worktree":root,
+            "head":head,"binding_scope":binding.binding_scope,
+            "execution_binding_sha256":binding.digest().unwrap(),
+            "executable_path":binding.executable_path,
+            "executable_sha256":binding.executable_sha256,
+            "coordinator_revision":state.revision,
+            "coordinator":sealed(&files[0].1),"preflight":sealed(&files[1].1),
+            "handback":sealed(&files[2].1)}});
+    tamper(&mut terminal["handoff"]);
+    publish("archive-run", "pipeline-terminal", terminal);
 
     let summary = "# Execution summary\n";
     let item = |body: &str, source: Option<&str>| {
@@ -3064,8 +3150,23 @@ fn prepared_custody(
     }
     let manifest = json!({"schema_version":1,"identity":{"kind":"run","id":"archive-run"},
         "plan":"archive","end_unix_ms":END,"cutoff_unix_ms":END,"items":items});
+    let mut manifest = manifest;
     let mut selection = manifest.clone();
     selection["source_worktree"] = json!(root);
+    if let Some(bytes) = left_out {
+        let copy = root.join(LEFT_OUT_COPY);
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::write(&copy, bytes).unwrap();
+        let entry =
+            json!({"label":LEFT_OUT_COPY,"sha256":digest_bytes(bytes),"length":bytes.len()});
+        manifest["left_out_executables"] = json!([entry.clone()]);
+        manifest["gaps"] = json!([format!(
+            "test-run executable copy left out: {LEFT_OUT_COPY}"
+        )]);
+        selection["left_out_executables"] = json!([{"path":copy,"label":LEFT_OUT_COPY,
+            "sha256":digest_bytes(bytes),"length":bytes.len()}]);
+        selection["gaps"] = manifest["gaps"].clone();
+    }
     publish("archive-run", "archive-selection", selection);
     let mut published = manifest;
     for item in published["items"].as_object_mut().unwrap().values_mut() {
@@ -3093,57 +3194,73 @@ fn prepared_custody(
     (path, files)
 }
 
+const ARCHIVED_HANDBACK: &str = ".dev/pipeline/archive/pipeline-handback-check.receipt.md";
+
+fn doctor_verifies(fixture: &Fixture, receipt: &str, expected: &str) -> Output {
+    fixture.call(&[
+        "doctor",
+        "--verify-receipt",
+        receipt,
+        "--expect-scope",
+        expected,
+    ])
+}
+
+fn doctor_accepted(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn doctor_rejected(output: Output, reason: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains(reason), "{reason}: {stderr}");
+}
+
 #[test]
-fn report_reader_handback_and_doctor_accept_only_a_verified_success_handoff() {
+fn report_reader_handback_and_doctor_accept_a_verified_success_handoff() {
     let fixture = Fixture::new();
-    let (archive, files) = archived_custody_fixture(&fixture, "goal-verified");
+    let (_, files) = archived_custody_fixture(&fixture, "goal-verified");
     let scope = fixture.repo.path().join(".dev/pipeline/archive");
-    let handback = ".dev/pipeline/archive/pipeline-handback-check.receipt.md";
-    let doctor = |receipt: &str, expected: &str| {
-        fixture.call(&[
-            "doctor",
-            "--verify-receipt",
-            receipt,
-            "--expect-scope",
-            expected,
-        ])
-    };
-    let accepted = |output: Output| {
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let rejected = |output: Output, reason: &str| {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert_eq!(output.status.code(), Some(1), "{stderr}");
-        assert!(stderr.contains(reason), "{reason}: {stderr}");
-    };
+    let handback = ARCHIVED_HANDBACK;
 
     // Both finalize paths verify the removed handback receipt and read its decision.
-    let stdout = accepted(doctor(handback, "coordinator:archive"));
+    let stdout = doctor_accepted(doctor_verifies(&fixture, handback, "coordinator:archive"));
     assert!(stdout.contains("decision: goal-verified"), "{stdout}");
     assert!(
         stdout.contains("voluntary_response_authorized: true"),
         "{stdout}"
     );
-    accepted(doctor(
+    doctor_accepted(doctor_verifies(
+        &fixture,
         ".dev/pipeline/archive/preflight.receipt.md",
         "coordinator:archive",
     ));
-    rejected(doctor(handback, "standalone"), "mismatch");
+    doctor_rejected(
+        doctor_verifies(&fixture, handback, "standalone"),
+        "mismatch",
+    );
     assert!(!scope.exists());
 
-    let check = || fixture.call(&["pipeline-handback-check", ".dev/plans/archive.prompt.md"]);
-    let stdout = accepted(check());
+    let stdout =
+        doctor_accepted(fixture.call(&["pipeline-handback-check", ".dev/plans/archive.prompt.md"]));
     assert!(stdout.contains("success_handoff_sha256: "), "{stdout}");
     let replayed = fs::read_to_string(fixture.repo.path().join(handback)).unwrap();
     assert_eq!(replayed, files[2].1);
     assert!(!scope.join("coordinator.json").exists());
-    accepted(doctor(handback, "coordinator:archive"));
+    doctor_accepted(doctor_verifies(&fixture, handback, "coordinator:archive"));
+}
 
+#[test]
+fn report_reader_doctor_refuses_a_tampered_handback_receipt() {
+    let fixture = Fixture::new();
+    let (_, files) = archived_custody_fixture(&fixture, "goal-verified");
+    let handback = ARCHIVED_HANDBACK;
+    fs::create_dir_all(fixture.repo.path().join(".dev/pipeline/archive")).unwrap();
     for (from, to, reason) in [
         ("head: ", "head: 0", "receipt"),
         (
@@ -3168,34 +3285,43 @@ fn report_reader_handback_and_doctor_accept_only_a_verified_success_handoff() {
             files[2].1.replacen(from, to, 1),
         )
         .unwrap();
-        rejected(doctor(handback, "coordinator:archive"), reason);
+        doctor_rejected(
+            doctor_verifies(&fixture, handback, "coordinator:archive"),
+            reason,
+        );
     }
-    fs::remove_file(fixture.repo.path().join(handback)).unwrap();
+}
 
+#[test]
+fn report_reader_handback_and_doctor_refuse_when_the_archive_is_unavailable() {
+    let fixture = Fixture::new();
+    let (archive, _) = archived_custody_fixture(&fixture, "goal-verified");
+    let scope = fixture.repo.path().join(".dev/pipeline/archive");
+    let handback = ARCHIVED_HANDBACK;
     fs::remove_file(&archive).unwrap();
-    rejected(
-        doctor(handback, "coordinator:archive"),
+    doctor_rejected(
+        doctor_verifies(&fixture, handback, "coordinator:archive"),
         "archive unavailable",
     );
-    rejected(check(), "archive unavailable");
+    doctor_rejected(
+        fixture.call(&["pipeline-handback-check", ".dev/plans/archive.prompt.md"]),
+        "archive unavailable",
+    );
     assert!(!fixture.repo.path().join(handback).exists());
     assert!(!scope.join("coordinator.json").exists());
+}
 
+#[test]
+fn report_reader_handback_and_doctor_refuse_a_handoff_without_success() {
     let failed = Fixture::new();
     archived_custody_fixture(&failed, "design-defect");
     for output in [
-        failed.call(&[
-            "doctor",
-            "--verify-receipt",
-            handback,
-            "--expect-scope",
-            "coordinator:archive",
-        ]),
+        doctor_verifies(&failed, ARCHIVED_HANDBACK, "coordinator:archive"),
         failed.call(&["pipeline-handback-check", ".dev/plans/archive.prompt.md"]),
     ] {
-        rejected(output, "no success handoff");
+        doctor_rejected(output, "no success handoff");
     }
-    assert!(!failed.repo.path().join(handback).exists());
+    assert!(!failed.repo.path().join(ARCHIVED_HANDBACK).exists());
 }
 
 #[test]
@@ -3258,9 +3384,985 @@ fn report_retired_run_refuses_a_handoff_from_another_gal_binary() {
     refused(output);
 }
 
+/// How `archived_custody_fixture_bound` prepares the retired run.
+/// Which commit a fixture's success handoff names as its verified head.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerifiedHead {
+    /// The commit that this test `gal` was built from, borrowed through a git alternate on this
+    /// repository's object store. The checkout's HEAD sits on top of it.
+    BuildCommit,
+    /// A fixture commit that the build commit does not contain. The alternate is still there, so
+    /// the build commit resolves.
+    Unrelated,
+    /// A fixture commit in a checkout that cannot resolve the build commit.
+    Unresolvable,
+}
+
+/// How `archived_custody_fixture_bound` prepares the retired run.
+struct Custody<'a> {
+    head: VerifiedHead,
+    /// Changes the coordinator before it is sealed into the handoff.
+    state: &'a dyn Fn(&mut pipeline::coordinator::CoordinatorState),
+    /// Changes the success handoff before it is published.
+    handoff: &'a dyn Fn(&mut Value),
+    /// Leaves the live scope in place with its files, so no file has to come from the handoff.
+    keep_scope: bool,
+}
+
+const CUSTODY: Custody<'static> = Custody {
+    head: VerifiedHead::BuildCommit,
+    state: &|_| {},
+    handoff: &|_| {},
+    keep_scope: false,
+};
+
+/// `archived_custody_fixture` with a success handoff bound to a private generation of the
+/// checkout. Returns that generation.
+///
+/// Every fixture needs the clean build commit of this test `gal`, because a dirty or missing one
+/// refuses a rebind before the check that a test means to reach. A fixture that borrows that
+/// commit needs it in this repository's object store. The test fails, and never skips, when
+/// either does not hold.
+fn archived_custody_fixture_bound(fixture: &Fixture, custody: &Custody) -> PathBuf {
+    fixture.commit_plans(&["init", "-q"]);
+    fixture.commit_plans(&["commit", "-q", "--allow-empty", "-m", "verified head"]);
+    let root = fixture.repo.path().canonicalize().unwrap();
+    let bound = private_generation(&root, b"");
+    let built_from = clean_build_commit();
+    if custody.head != VerifiedHead::Unresolvable {
+        borrow_build_commit(&root);
+    }
+    let tree = fixture.commit_plans(&["rev-parse", "HEAD^{tree}"]);
+    if custody.head == VerifiedHead::BuildCommit {
+        fixture.commit_plans(&["update-ref", "HEAD", built_from]);
+    }
+    let (_, files) = prepared_custody_bound(
+        fixture,
+        &root,
+        "goal-verified",
+        &bound,
+        custody.state,
+        custody.handoff,
+    );
+    if custody.head == VerifiedHead::BuildCommit {
+        let top = fixture.commit_plans(&[
+            "commit-tree",
+            &tree,
+            "-p",
+            built_from,
+            "-m",
+            "after the verified head",
+        ]);
+        fixture.commit_plans(&["update-ref", "HEAD", &top]);
+    }
+    let scope = root.join(".dev/pipeline/archive");
+    if custody.keep_scope {
+        for (name, body) in &files {
+            fs::write(scope.join(name), body).unwrap();
+        }
+    } else {
+        fs::remove_dir_all(scope).unwrap();
+    }
+    bound
+}
+
+/// The clean build commit of this test `gal`. Fails, and never skips, when there is none.
+fn clean_build_commit() -> &'static str {
+    let built_from = env!("GAL_GIT_COMMIT").trim_end_matches('#');
+    assert!(
+        !built_from.is_empty(),
+        "the test gal carries no build commit, so it cannot rebind: build it from a git checkout"
+    );
+    assert!(
+        !built_from.ends_with("-dirty"),
+        "the test gal was built from a tree with uncommitted changes outside .dev/, so it cannot \
+         rebind: commit, then rerun this test"
+    );
+    built_from
+}
+
+/// Lets the fixture repository at `root`, and every worktree of it, resolve the build commit of
+/// this test `gal` through a git alternate on this repository's object store.
+fn borrow_build_commit(root: &std::path::Path) {
+    let built_from = clean_build_commit();
+    let common = Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .unwrap();
+    let objects = PathBuf::from(String::from_utf8(common.stdout).unwrap().trim()).join("objects");
+    let alternates = root.join(".git/objects/info");
+    fs::create_dir_all(&alternates).unwrap();
+    fs::write(
+        alternates.join("alternates"),
+        format!("{}\n", objects.to_string_lossy().replace('\\', "/")),
+    )
+    .unwrap();
+    let found = Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "-e", &format!("{built_from}^{{commit}}")])
+        .status()
+        .unwrap();
+    assert!(
+        found.success(),
+        "the build commit {built_from} of the test gal is not in this repository's object store \
+         at {}: a shallow clone or a source tarball cannot run this test",
+        objects.display()
+    );
+}
+
+fn call_with(fixture: &Fixture, executable: &std::path::Path, args: &[&str]) -> Output {
+    common::gal_command_at!(executable, args[0])
+        .args(&args[1..])
+        .current_dir(fixture.repo.path())
+        .output()
+        .unwrap()
+}
+
+const ARCHIVE_PROMPT: &str = ".dev/plans/archive.prompt.md";
+const ARCHIVE_HANDBACK: &str = ".dev/pipeline/archive/pipeline-handback-check.receipt.md";
+
+fn accepted(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Asserts a refusal whose message contains every part of `reasons`.
+fn refused_with(output: Output, reasons: &[&str]) {
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    for reason in reasons {
+        assert!(stderr.contains(reason), "{reason}: {stderr}");
+    }
+}
+
+/// Runs `--retired-run` with a newer private generation of a fixture prepared by `custody`, and
+/// asserts the rebind refusal `reason`.
+fn rebind_refused(custody: &Custody, reason: &str) {
+    let fixture = Fixture::new();
+    archived_custody_fixture_bound(&fixture, custody);
+    let root = fixture.repo.path().canonicalize().unwrap();
+    let newer = private_generation(&root, b"a newer generation");
+    refused_with(
+        call_with(
+            &fixture,
+            &newer,
+            &["finalize-check", ARCHIVE_PROMPT, "--retired-run"],
+        ),
+        &["success handoff executable binding mismatch", reason],
+    );
+}
+
+fn binding_text(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    text.strip_prefix("//?/").unwrap_or(&text).to_owned()
+}
+
+/// A retired run that a newer generation verified, with the handback receipt replayed by that
+/// generation.
+struct Rebound {
+    fixture: Fixture,
+    root: PathBuf,
+    bound: PathBuf,
+    newer: PathBuf,
+}
+
+impl Rebound {
+    fn new(custody: &Custody) -> Self {
+        let fixture = Fixture::new();
+        let bound = archived_custody_fixture_bound(&fixture, custody);
+        let root = fixture.repo.path().canonicalize().unwrap();
+        let newer = private_generation(&root, b"a newer generation");
+        Self {
+            fixture,
+            root,
+            bound,
+            newer,
+        }
+    }
+
+    fn replay_handback(&self) -> String {
+        accepted(call_with(
+            &self.fixture,
+            &self.newer,
+            &["pipeline-handback-check", ARCHIVE_PROMPT],
+        ))
+    }
+
+    /// `gal doctor --verify-receipt` of `body` with the newer generation.
+    fn doctor(&self, body: &str) -> Output {
+        fs::create_dir_all(self.root.join(".dev/pipeline/archive")).unwrap();
+        fs::write(
+            self.root.join(".dev/pipeline/archive/later.receipt.md"),
+            body,
+        )
+        .unwrap();
+        call_with(
+            &self.fixture,
+            &self.newer,
+            &[
+                "doctor",
+                "--verify-receipt",
+                ".dev/pipeline/archive/later.receipt.md",
+                "--expect-scope",
+                "coordinator:archive",
+            ],
+        )
+    }
+
+    /// The handback receipt that the executable which ended the pipeline wrote.
+    fn earlier(&self) -> String {
+        fs::read_to_string(self.root.join(ARCHIVE_HANDBACK)).unwrap()
+    }
+
+    /// An envelope for `executable` with the scope and coordinator of the earlier receipt.
+    fn envelope(
+        &self,
+        executable: &std::path::Path,
+        rebind: Option<pipeline::receipt::envelope::ReceiptRebind>,
+    ) -> String {
+        let earlier = pipeline::receipt::parse_receipt_envelope(&self.earlier()).unwrap();
+        let binding = pipeline::coordinator::ExecutionBinding {
+            version: pipeline::coordinator::ExecutionBinding::VERSION,
+            binding_scope: "coordinator:archive".into(),
+            worktree_root: binding_text(&self.root),
+            executable_path: binding_text(executable),
+            executable_sha256: digest_bytes(&fs::read(executable).unwrap()),
+        };
+        pipeline::receipt::render_receipt_envelope(&pipeline::receipt::ReceiptEnvelope {
+            binding_scope: binding.binding_scope.clone(),
+            execution_binding_sha256: binding.digest().unwrap(),
+            executable_path: binding.executable_path.clone(),
+            executable_sha256: binding.executable_sha256.clone(),
+            plan_scope: earlier.plan_scope,
+            coordinator_path: earlier.coordinator_path,
+            success_handoff: None,
+            rebind,
+        })
+    }
+
+    /// The rebind that verifying the handoff derives.
+    fn rebind(&self) -> pipeline::receipt::envelope::ReceiptRebind {
+        pipeline::receipt::envelope::ReceiptRebind {
+            source: pipeline::receipt::envelope::REBIND_SOURCE_RETIRED_HANDOFF.into(),
+            from_executable_path: binding_text(&self.bound),
+            from_executable_sha256: digest_bytes(&fs::read(&self.bound).unwrap()),
+            to_executable_path: binding_text(&self.newer),
+            to_executable_sha256: digest_bytes(&fs::read(&self.newer).unwrap()),
+        }
+    }
+}
+
+#[test]
+fn report_retired_run_rebinds_to_a_newer_private_generation() {
+    let rebound = Rebound::new(&CUSTODY);
+    // The generation that ended the pipeline and a newer one both answer for the retired run.
+    for executable in [&rebound.bound, &rebound.newer] {
+        let output = call_with(
+            &rebound.fixture,
+            executable,
+            &["finalize-check", ARCHIVE_PROMPT, "--retired-run"],
+        );
+        assert_eq!(field(&output, "run_id"), "archive-run");
+    }
+    let stdout = rebound.replay_handback();
+    assert!(stdout.contains("success_handoff_sha256: "), "{stdout}");
+    // The replayed handback receipt keeps the bytes of the executable that ended the pipeline.
+    let stdout = accepted(call_with(
+        &rebound.fixture,
+        &rebound.newer,
+        &[
+            "doctor",
+            "--verify-receipt",
+            ARCHIVE_HANDBACK,
+            "--expect-scope",
+            "coordinator:archive",
+        ],
+    ));
+    assert!(
+        stdout.contains("receipt verified (coordinator:archive)"),
+        "{stdout}"
+    );
+    // A receipt that the newer generation writes names itself and carries the rebind lines.
+    let body = rebound.envelope(&rebound.newer, Some(rebound.rebind()));
+    assert!(body.contains("rebind_source: retired-handoff\n"), "{body}");
+    accepted(rebound.doctor(&body));
+}
+
+impl Rebound {
+    /// Runs the full finalize gate with the newer generation and `extra` arguments. Returns its
+    /// output and the receipt that `gal` wrote.
+    fn finalize_gate(&self, extra: &[&str]) -> (String, String) {
+        fs::write(
+            self.root.join(".dev/project.md"),
+            "## Tech Stack\n<!-- gal:authoritative-check -->\n```json\n{\n  \"command\": [\"git --version\"]\n}\n```\n",
+        )
+        .unwrap();
+        let mut args = vec!["finalize-check", ARCHIVE_PROMPT];
+        args.extend_from_slice(extra);
+        let output = call_with(&self.fixture, &self.newer, &args);
+        let receipt = fs::read_to_string(
+            self.root
+                .join(".dev/pipeline/archive/finalize-check.receipt.md"),
+        )
+        .unwrap_or_default();
+        let report = format!(
+            "{}{}{receipt}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        (report, receipt)
+    }
+}
+
+#[test]
+fn report_rebind_documentation_custody_accepts_a_rebound_handoff() {
+    let rebound = Rebound::new(&CUSTODY);
+    let (report, _) = rebound.finalize_gate(&[]);
+    // The selection reads the archived documentation custody, because the live scope is gone.
+    assert!(
+        !report.contains("archived documentation custody refused"),
+        "{report}"
+    );
+    assert!(
+        report.contains("| verification-selection | pass |"),
+        "{report}"
+    );
+}
+
+const MERGE_STEP: &str = ".dev/pipeline/archive/merge-step.receipt.md";
+
+impl Rebound {
+    /// Runs the merge step with the newer generation under the coordinator scope, and returns the
+    /// receipt that `gal` wrote.
+    fn merge_step(&self) -> String {
+        fs::write(
+            self.root.join(".dev/project.md"),
+            "## Tech Stack\n<!-- gal:authoritative-check -->\n```json\n{\n  \"command\": [\"git --version\"]\n}\n```\n",
+        )
+        .unwrap();
+        let head = self.fixture.commit_plans(&["rev-parse", "HEAD"]);
+        let output = call_with(
+            &self.fixture,
+            &self.newer,
+            &[
+                "finalize-check",
+                ARCHIVE_PROMPT,
+                "--integration-merge",
+                &head,
+                "--scope",
+                "coordinator:archive",
+                "--receipt",
+                MERGE_STEP,
+            ],
+        );
+        fs::read_to_string(self.root.join(MERGE_STEP)).unwrap_or_else(|error| {
+            panic!(
+                "{error}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+
+    /// `finalize-check --landing-ready` with the newer generation, which reads the merge-step
+    /// receipt back. Returns its stderr.
+    fn landing_ready(&self) -> String {
+        // The landing branch is the integration branch, main.
+        self.fixture
+            .commit_plans(&["update-ref", "refs/heads/main", "HEAD"]);
+        let output = call_with(
+            &self.fixture,
+            &self.newer,
+            &[
+                "finalize-check",
+                ARCHIVE_PROMPT,
+                "--landing-ready",
+                "--scope",
+                "coordinator:archive",
+                "--receipt",
+                MERGE_STEP,
+            ],
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+}
+
+#[test]
+fn report_rebind_merge_step_read_back_accepts_a_rebound_receipt() {
+    let rebound = Rebound::new(&CUSTODY);
+    let receipt = rebound.merge_step();
+    assert!(
+        receipt.contains("rebind_source: retired-handoff\n"),
+        "{receipt}"
+    );
+    // The envelope verifies under the rebind, so the read reaches the receipt's own outcome. The
+    // merge step's checks are not under test here, and this fixture's merge step does not pass.
+    let stderr = rebound.landing_ready();
+    assert!(
+        stderr.contains("no usable merged_head: the receipt does not pass"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("mismatch"), "{stderr}");
+}
+
+#[test]
+fn report_rebind_merge_step_read_back_refuses_a_receipt_of_another_run() {
+    let rebound = Rebound::new(&CUSTODY);
+    let receipt = rebound.merge_step();
+    // A receipt of another run of the same scope cites another success handoff.
+    let cited = receipt
+        .lines()
+        .find_map(|line| line.strip_prefix("success_handoff_sha256: "))
+        .unwrap_or_else(|| panic!("{receipt}"))
+        .to_owned();
+    let other = digest_bytes(b"the success handoff of another run");
+    fs::write(
+        rebound.root.join(MERGE_STEP),
+        receipt.replace(
+            &format!("success_handoff_sha256: {cited}\n"),
+            &format!("success_handoff_sha256: {other}\n"),
+        ),
+    )
+    .unwrap();
+    let stderr = rebound.landing_ready();
+    assert!(stderr.contains("no usable merged_head"), "{stderr}");
+    assert!(!stderr.contains("the receipt does not pass"), "{stderr}");
+}
+
+#[test]
+fn report_rebind_strict_caller_refuses_a_rebound_finalize_receipt() {
+    let rebound = Rebound::new(&CUSTODY);
+    let (report, receipt) = rebound.finalize_gate(&["--scope", "coordinator:archive"]);
+    assert!(
+        receipt.contains("rebind_source: retired-handoff\n"),
+        "{report}"
+    );
+    let attempt = receipt
+        .lines()
+        .find_map(|line| line.strip_prefix("gate_attempt_id: "))
+        .unwrap_or_else(|| panic!("{receipt}"));
+    // format-repair is not finalize, so it reads the success handoff strictly.
+    let output = call_with(
+        &rebound.fixture,
+        &rebound.newer,
+        &[
+            "format-repair",
+            "--target",
+            ARCHIVE_PROMPT,
+            "--receipt",
+            ".dev/pipeline/archive/finalize-check.receipt.md",
+            "--repair-id",
+            "leading-bom",
+            "--gate",
+            "finalize",
+            "--mode",
+            "full",
+            "--attempt",
+            attempt,
+            "--round",
+            "0",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("success handoff executable binding mismatch"),
+        "{stderr}"
+    );
+    // The strict reader refuses before any rebind is derived, so no rebind reason follows.
+    assert!(!stderr.contains("binding mismatch:"), "{stderr}");
+}
+
+#[test]
+fn report_rebind_finalize_receipt_that_gal_writes_carries_the_rebind_lines() {
+    let rebound = Rebound::new(&CUSTODY);
+    // A coordinator-scoped receipt binds the coordinator, so only it carries a rebind.
+    let (report, receipt) = rebound.finalize_gate(&["--scope", "coordinator:archive"]);
+    let rebind = rebound.rebind();
+    let lines = format!(
+        "rebind_source: retired-handoff\nrebind_from_executable_path: {}\n\
+         rebind_from_executable_sha256: {}\nrebind_to_executable_path: {}\n\
+         rebind_to_executable_sha256: {}\n",
+        rebind.from_executable_path,
+        rebind.from_executable_sha256,
+        rebind.to_executable_path,
+        rebind.to_executable_sha256,
+    );
+    assert!(receipt.contains(&lines), "{report}");
+    // The receipt names the running generation, and its envelope parses with the same rebind.
+    let envelope = pipeline::receipt::parse_receipt_envelope(&receipt).unwrap();
+    assert_eq!(envelope.executable_path, rebind.to_executable_path);
+    assert_eq!(envelope.rebind, Some(rebind));
+    // Doctor verifies the receipt that gal wrote, as written.
+    accepted(call_with(
+        &rebound.fixture,
+        &rebound.newer,
+        &[
+            "doctor",
+            "--verify-receipt",
+            ".dev/pipeline/archive/finalize-check.receipt.md",
+            "--expect-scope",
+            "coordinator:archive",
+        ],
+    ));
+}
+
+/// A boundary walk whose success handoff binds the private generation that ended the pipeline,
+/// while a newer private generation of the source worktree runs the finalize steps there. The
+/// handoff's verified head is the build commit of this test `gal`, so the newer generation
+/// rebinds. Returns the fixture, the source worktree, the terminal ZIP and the newer generation.
+fn rebound_walk_fixture() -> (Fixture, PathBuf, PathBuf, PathBuf) {
+    let built_from = clean_build_commit();
+    let mut before = String::new();
+    let (fixture, worktree, zip) = boundary_walk_fixture_bound("goal-verified", |worktree| {
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(worktree)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let common = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        borrow_build_commit(std::path::Path::new(&common).parent().unwrap());
+        before = git(&["rev-parse", "HEAD"]);
+        // The pipeline ended with the build commit checked out, so the handoff verifies it.
+        git(&["update-ref", "HEAD", built_from]);
+        private_generation(worktree, b"")
+    });
+    // Finalize continues on a commit that contains the verified head and the branch's own
+    // history, with the tree that the worktree holds.
+    let tree = fixture.commit_plans(&["rev-parse", &format!("{before}^{{tree}}")]);
+    let top = fixture.commit_plans(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        built_from,
+        "-p",
+        &before,
+        "-m",
+        "after the verified head",
+    ]);
+    fixture.commit_plans(&["update-ref", "refs/heads/boundary-feature", &top]);
+    let newer = private_generation(&worktree, b"a newer generation");
+    (fixture, worktree, zip, newer)
+}
+
+#[test]
+fn report_rebind_finalize_boundaries_accept_a_rebound_handoff() {
+    let (fixture, worktree, zip, newer) = rebound_walk_fixture();
+    let main = fixture.repo.path().canonicalize().unwrap();
+    let original = digest_bytes(&fs::read(&zip).unwrap());
+
+    // Only a finalize begin names a run, so no other phase reaches the finalize admission. An
+    // internal begin of another phase on a retired run is refused before any handoff is read:
+    // `report_terminal_retired_run_keeps_documentation_state_and_preflight_starts_anew`.
+    let other = fixture.boundary_begin_with(&newer, &worktree, "planning");
+    let stderr = String::from_utf8_lossy(&other.stderr).into_owned();
+    assert!(!other.status.success(), "{stderr}");
+    assert!(stderr.contains("usage: gal usage begin"), "{stderr}");
+
+    // `usage begin --phase finalize` admits the retired run through the rebound handoff.
+    let operation = field(
+        &fixture.boundary_begin_with(&newer, &worktree, "finalize"),
+        "operation_id",
+    );
+    fixture.boundary_end_with(&newer, &worktree, &operation);
+
+    // The worktree-remove archive and its verification read the rebound handoff in the source
+    // worktree.
+    let archived = fixture.boundary_archive_with(&newer, &worktree, "worktree-remove", None);
+    let removal = field(&archived, "archive_proof_id");
+    field(
+        &fixture.boundary_verify_with(&newer, &worktree, "worktree-remove", &archived),
+        "terminal_operation_id",
+    );
+    assert_eq!(digest_bytes(&fs::read(&zip).unwrap()), original);
+
+    // After removal, the main checkout's gal lands and cleans the run with the same ZIP.
+    fixture.commit_plans(&["worktree", "remove", "--force", worktree.to_str().unwrap()]);
+    let later = field(&fixture.boundary_begin(&main), "operation_id");
+    fixture.boundary_end(&main, &later);
+    let landing = fixture.boundary_proof(&main, "pipeline-clean", Some(&removal));
+    fixture.commit_plans(&["rm", "-q", "-r", ".dev/plans"]);
+    fixture.commit_plans(&["commit", "-qm", "close the plan"]);
+    let cleaned = fixture.clean(&landing);
+    field(&cleaned, "terminal_operation_id");
+    let record = fixture.terminal(&cleaned, "completed");
+    assert!(record["verification_close_range"].is_object(), "{record}");
+    assert_eq!(digest_bytes(&fs::read(&zip).unwrap()), original);
+}
+
+/// A copy of the test `gal` at its private generation path whose baked build commit reads
+/// `marker`. Only the padded build-commit field changes.
+fn generation_built_from(worktree: &std::path::Path, marker: &str) -> PathBuf {
+    let field = env!("GAL_GIT_COMMIT");
+    assert_eq!(
+        field.len(),
+        48,
+        "the build-commit field is not padded: {field}"
+    );
+    let replacement = format!("{marker:#<48}");
+    let image = fs::read(common::cargo_built_gal_path()).unwrap();
+    let mut bytes = Vec::with_capacity(image.len());
+    let mut found = 0;
+    let mut rest = image.as_slice();
+    while let Some(at) = rest
+        .windows(field.len())
+        .position(|window| window == field.as_bytes())
+    {
+        bytes.extend_from_slice(&rest[..at]);
+        bytes.extend_from_slice(replacement.as_bytes());
+        rest = &rest[at + field.len()..];
+        found += 1;
+    }
+    bytes.extend_from_slice(rest);
+    assert!(found > 0, "the test gal holds no build-commit field");
+    let name = common::cargo_built_gal_path()
+        .file_name()
+        .unwrap()
+        .to_owned();
+    let directory = worktree
+        .join("target/gal-pipeline/bin")
+        .join(digest_bytes(&bytes));
+    fs::create_dir_all(&directory).unwrap();
+    write_executable(&directory.join(&name), &bytes);
+    directory.join(name).canonicalize().unwrap()
+}
+
+/// Runs `--retired-run` with a generation whose build commit reads `marker`, over a fixture that
+/// the clean build commit would rebind.
+fn built_from_refused(marker: &str, reason: &str) {
+    let fixture = Fixture::new();
+    archived_custody_fixture_bound(&fixture, &CUSTODY);
+    let root = fixture.repo.path().canonicalize().unwrap();
+    let generation = generation_built_from(&root, marker);
+    refused_with(
+        call_with(
+            &fixture,
+            &generation,
+            &["finalize-check", ARCHIVE_PROMPT, "--retired-run"],
+        ),
+        &["success handoff executable binding mismatch", reason],
+    );
+}
+
+#[test]
+fn report_rebind_refuses_a_generation_built_from_a_dirty_tree() {
+    let built_from = env!("GAL_GIT_COMMIT").trim_end_matches('#');
+    built_from_refused(&format!("{built_from}-dirty"), "uncommitted changes");
+}
+
+#[test]
+fn report_rebind_refuses_a_generation_without_a_build_commit() {
+    built_from_refused("", "carries no build commit");
+}
+
+#[test]
+fn report_rebind_refuses_a_head_that_the_build_commit_does_not_contain() {
+    rebind_refused(
+        &Custody {
+            head: VerifiedHead::Unrelated,
+            ..CUSTODY
+        },
+        "not built from a commit that contains the verified head",
+    );
+}
+
+#[test]
+fn report_rebind_refuses_an_unresolvable_build_commit() {
+    rebind_refused(
+        &Custody {
+            head: VerifiedHead::Unresolvable,
+            ..CUSTODY
+        },
+        "the build commit of the running generation is not in this repository",
+    );
+}
+
+#[test]
+fn report_rebind_refuses_a_generation_outside_the_private_directory() {
+    let fixture = Fixture::new();
+    archived_custody_fixture_bound(&fixture, &CUSTODY);
+    let root = fixture.repo.path().canonicalize().unwrap();
+    let newer = private_generation(&root, b"a newer generation");
+    let outside = root
+        .join("elsewhere")
+        .join(newer.parent().unwrap().file_name().unwrap());
+    fs::create_dir_all(&outside).unwrap();
+    let outside = outside.join(newer.file_name().unwrap());
+    fs::copy(&newer, &outside).unwrap();
+    refused_with(
+        call_with(
+            &fixture,
+            &outside,
+            &["finalize-check", ARCHIVE_PROMPT, "--retired-run"],
+        ),
+        &[
+            "success handoff executable binding mismatch",
+            "not a private generation",
+        ],
+    );
+}
+
+#[test]
+fn report_rebind_refuses_a_generation_whose_directory_names_another_hash() {
+    let fixture = Fixture::new();
+    archived_custody_fixture_bound(&fixture, &CUSTODY);
+    let root = fixture.repo.path().canonicalize().unwrap();
+    let newer = private_generation(&root, b"a newer generation");
+    let misnamed = root.join("target/gal-pipeline/bin").join("0".repeat(64));
+    fs::create_dir_all(&misnamed).unwrap();
+    let misnamed = misnamed.join(newer.file_name().unwrap());
+    fs::copy(&newer, &misnamed).unwrap();
+    refused_with(
+        call_with(
+            &fixture,
+            &misnamed,
+            &["finalize-check", ARCHIVE_PROMPT, "--retired-run"],
+        ),
+        &[
+            "success handoff executable binding mismatch",
+            "not a private generation",
+        ],
+    );
+}
+
+#[test]
+fn report_rebind_refuses_an_active_attempt() {
+    rebind_refused(
+        &Custody {
+            state: &|state| {
+                state.active_attempt = Some(pipeline::coordinator::ActiveAttempt {
+                    attempt_id: "attempt".into(),
+                    task_id: "task".into(),
+                    phase: "implement".into(),
+                    process_id: None,
+                    process_birth: None,
+                    dispatch_claimed: false,
+                    route_binding: None,
+                })
+            },
+            ..CUSTODY
+        },
+        "safe segment",
+    );
+}
+
+#[test]
+fn report_rebind_refuses_an_unconsumed_checkpoint() {
+    rebind_refused(
+        &Custody {
+            state: &|state| {
+                state.checkpoint = Some(pipeline::coordinator::SemanticCheckpoint {
+                    checkpoint_id: "checkpoint".into(),
+                    revision: state.revision,
+                    task_id: "task".into(),
+                    phase: "implement".into(),
+                    prompt_sha256: "0".repeat(64),
+                    execution_binding_sha256: "0".repeat(64),
+                    commit: None,
+                    kind: pipeline::coordinator::CheckpointKind::TaskQuality,
+                    consumed_receipt_id: None,
+                })
+            },
+            ..CUSTODY
+        },
+        "safe segment",
+    );
+}
+
+#[test]
+fn report_rebind_refuses_a_pending_projection() {
+    rebind_refused(
+        &Custody {
+            state: &|state| state.pending_projection_id = Some("projection".into()),
+            ..CUSTODY
+        },
+        "safe segment",
+    );
+}
+
+#[test]
+fn report_rebind_refuses_a_handoff_without_a_coordinator() {
+    rebind_refused(
+        &Custody {
+            handoff: &|handoff| handoff["coordinator"] = Value::Null,
+            ..CUSTODY
+        },
+        "holds no coordinator",
+    );
+}
+
+#[test]
+fn report_rebind_refuses_a_tampered_handoff_binding_digest() {
+    rebind_refused(
+        &Custody {
+            handoff: &|handoff| handoff["execution_binding_sha256"] = json!("0".repeat(64)),
+            ..CUSTODY
+        },
+        "",
+    );
+}
+
+#[test]
+fn report_rebind_refuses_a_tampered_handoff_executable_hash() {
+    rebind_refused(
+        &Custody {
+            handoff: &|handoff| handoff["executable_sha256"] = json!("0".repeat(64)),
+            ..CUSTODY
+        },
+        "",
+    );
+}
+
+#[test]
+fn report_rebind_doctor_refuses_rebind_lines_naming_another_running_executable() {
+    let rebound = Rebound::new(&CUSTODY);
+    rebound.replay_handback();
+    let mut forged = rebound.rebind();
+    forged.to_executable_sha256 = "f".repeat(64);
+    refused_with(
+        rebound.doctor(&rebound.envelope(&rebound.newer, Some(forged))),
+        &["receipt execution identity mismatch"],
+    );
+}
+
+#[test]
+fn report_rebind_doctor_refuses_rebind_lines_naming_another_original_executable() {
+    let rebound = Rebound::new(&CUSTODY);
+    rebound.replay_handback();
+    let mut forged = rebound.rebind();
+    forged.from_executable_sha256 = "f".repeat(64);
+    refused_with(
+        rebound.doctor(&rebound.envelope(&rebound.newer, Some(forged))),
+        &["receipt execution identity mismatch"],
+    );
+}
+
+#[test]
+fn report_rebind_doctor_refuses_a_newer_receipt_without_rebind_lines() {
+    let rebound = Rebound::new(&CUSTODY);
+    rebound.replay_handback();
+    refused_with(
+        rebound.doctor(&rebound.envelope(&rebound.newer, None)),
+        &["receipt execution identity mismatch"],
+    );
+}
+
+#[test]
+fn report_rebind_doctor_refuses_an_old_receipt_naming_a_third_executable() {
+    let rebound = Rebound::new(&CUSTODY);
+    rebound.replay_handback();
+    let third = private_generation(&rebound.root, b"a third generation");
+    refused_with(
+        rebound.doctor(&rebound.envelope(&third, None)),
+        &["coordinator execution binding mismatch"],
+    );
+}
+
+#[test]
+fn report_rebind_doctor_refuses_an_old_receipt_without_a_retired_handoff() {
+    // The live scope stays, so no success handoff answers and nothing is rebound.
+    let rebound = Rebound::new(&Custody {
+        keep_scope: true,
+        ..CUSTODY
+    });
+    refused_with(
+        rebound.doctor(&rebound.earlier()),
+        &["coordinator execution binding mismatch"],
+    );
+}
+
+#[test]
+fn report_rebind_doctor_refuses_an_old_receipt_of_another_run() {
+    let rebound = Rebound::new(&CUSTODY);
+    rebound.replay_handback();
+    refused_with(
+        rebound.doctor(&format!("run_id: another-run\n{}", rebound.earlier())),
+        &["receipt run_id differs from the success handoff"],
+    );
+}
+
+#[test]
+fn report_rebind_doctor_refuses_an_old_receipt_of_another_scope() {
+    let rebound = Rebound::new(&CUSTODY);
+    rebound.replay_handback();
+    let body = rebound
+        .earlier()
+        .replace(
+            "binding_scope: coordinator:archive\n",
+            "binding_scope: coordinator:other\n",
+        )
+        .replace("plan_scope: archive\n", "plan_scope: other\n");
+    refused_with(rebound.doctor(&body), &["receipt verification failed"]);
+}
+
 /// A verified goal that ran in a linked worktree on its own branch, with its ZIP in the primary
 /// checkout and its live scope still in place.
 fn boundary_walk_fixture(outcome: &str) -> (Fixture, PathBuf, PathBuf) {
+    let executable = common::cargo_built_gal_path()
+        .to_path_buf()
+        .canonicalize()
+        .unwrap();
+    boundary_walk_fixture_bound(outcome, |_| executable)
+}
+
+/// A copy of the test `gal` at the private generation path of `worktree`, where a source
+/// worktree pipeline publishes the executable that it binds. `extra` bytes after the image give
+/// the copy another SHA-256 without changing what it runs.
+/// Writes a copy of the test gal that the tests start. On Unix `fs::write` creates the file
+/// without an execute bit, and starting it would fail with `PermissionDenied`.
+fn write_executable(path: &std::path::Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn private_generation(worktree: &std::path::Path, extra: &[u8]) -> PathBuf {
+    let mut bytes = fs::read(common::cargo_built_gal_path()).unwrap();
+    bytes.extend_from_slice(extra);
+    let name = common::cargo_built_gal_path()
+        .file_name()
+        .unwrap()
+        .to_owned();
+    let directory = worktree
+        .join("target/gal-pipeline/bin")
+        .join(digest_bytes(&bytes));
+    fs::create_dir_all(&directory).unwrap();
+    write_executable(&directory.join(&name), &bytes);
+    directory.join(name).canonicalize().unwrap()
+}
+
+/// `boundary_walk_fixture` with a success handoff bound to the executable that `bind` returns for
+/// the linked worktree.
+fn boundary_walk_fixture_bound(
+    outcome: &str,
+    bind: impl FnOnce(&std::path::Path) -> PathBuf,
+) -> (Fixture, PathBuf, PathBuf) {
+    boundary_walk_fixture_left_out(outcome, bind, None)
+}
+
+/// `boundary_walk_fixture_bound`, and with `left_out` the live scope also holds the executable
+/// copy that the terminal archive left out (see `prepared_custody_left_out`).
+fn boundary_walk_fixture_left_out(
+    outcome: &str,
+    bind: impl FnOnce(&std::path::Path) -> PathBuf,
+    left_out: Option<&[u8]>,
+) -> (Fixture, PathBuf, PathBuf) {
     let fixture = Fixture::new();
     fixture.commit_plans(&["init", "-q"]);
     fixture.commit_plans(&["symbolic-ref", "HEAD", "refs/heads/main"]);
@@ -3278,7 +4380,16 @@ fn boundary_walk_fixture(outcome: &str) -> (Fixture, PathBuf, PathBuf) {
     let worktree = worktree.canonicalize().unwrap();
     let scope = worktree.join(".dev").join("pipeline").join("archive");
     fs::create_dir_all(&scope).unwrap();
-    let (zip, files) = prepared_custody(&fixture, &worktree, outcome);
+    let executable = bind(&worktree);
+    let (zip, files) = prepared_custody_left_out(
+        &fixture,
+        &worktree,
+        outcome,
+        &executable,
+        &|_| {},
+        &|_| {},
+        left_out,
+    );
     for (name, body) in files {
         fs::write(scope.join(name), body).unwrap();
     }
@@ -3294,8 +4405,17 @@ fn boundary_walk_fixture(outcome: &str) -> (Fixture, PathBuf, PathBuf) {
 
 impl Fixture {
     fn boundary_call(&self, root: &std::path::Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
-            .args(args)
+        self.boundary_call_with(common::cargo_built_gal_path(), root, args)
+    }
+
+    fn boundary_call_with(
+        &self,
+        executable: &std::path::Path,
+        root: &std::path::Path,
+        args: &[&str],
+    ) -> Output {
+        common::gal_command_at!(executable, args[0])
+            .args(&args[1..])
             .current_dir(root)
             .output()
             .unwrap()
@@ -3303,6 +4423,16 @@ impl Fixture {
 
     fn boundary_archive(
         &self,
+        root: &std::path::Path,
+        boundary: &str,
+        prior: Option<&str>,
+    ) -> Output {
+        self.boundary_archive_with(common::cargo_built_gal_path(), root, boundary, prior)
+    }
+
+    fn boundary_archive_with(
+        &self,
+        executable: &std::path::Path,
         root: &std::path::Path,
         boundary: &str,
         prior: Option<&str>,
@@ -3321,13 +4451,24 @@ impl Fixture {
         if let Some(prior) = prior {
             args.extend(["--prior-proof", prior]);
         }
-        self.boundary_call(root, &args)
+        self.boundary_call_with(executable, root, &args)
     }
 
     fn boundary_verify(&self, root: &std::path::Path, boundary: &str, archived: &Output) -> Output {
+        self.boundary_verify_with(common::cargo_built_gal_path(), root, boundary, archived)
+    }
+
+    fn boundary_verify_with(
+        &self,
+        executable: &std::path::Path,
+        root: &std::path::Path,
+        boundary: &str,
+        archived: &Output,
+    ) -> Output {
         let id = field(archived, "archive_proof_id");
         let set = field(archived, "source_set_id");
-        self.boundary_call(
+        self.boundary_call_with(
+            executable,
             root,
             &[
                 "finalize-check",
@@ -3363,13 +4504,23 @@ impl Fixture {
     }
 
     fn boundary_begin(&self, root: &std::path::Path) -> Output {
-        self.boundary_call(
+        self.boundary_begin_with(common::cargo_built_gal_path(), root, "finalize")
+    }
+
+    fn boundary_begin_with(
+        &self,
+        executable: &std::path::Path,
+        root: &std::path::Path,
+        phase: &str,
+    ) -> Output {
+        self.boundary_call_with(
+            executable,
             root,
             &[
                 "usage",
                 "begin",
                 "--phase",
-                "finalize",
+                phase,
                 "--run",
                 "archive-run",
                 "--worktree",
@@ -3381,7 +4532,17 @@ impl Fixture {
     }
 
     fn boundary_end(&self, root: &std::path::Path, operation: &str) {
-        let output = self.boundary_call(
+        self.boundary_end_with(common::cargo_built_gal_path(), root, operation);
+    }
+
+    fn boundary_end_with(
+        &self,
+        executable: &std::path::Path,
+        root: &std::path::Path,
+        operation: &str,
+    ) {
+        let output = self.boundary_call_with(
+            executable,
             root,
             &[
                 "usage",
@@ -3563,6 +4724,132 @@ fn report_boundary_both_deletion_boundaries_reuse_one_terminal_zip() {
     assert!(saved.contains("boundary-cleanup"), "{saved}");
     assert_eq!(archives(), 1);
     assert_eq!(digest_bytes(&fs::read(&zip).unwrap()), original);
+}
+
+#[test]
+fn report_boundary_worktree_removal_retains_the_bound_executable() {
+    let (fixture, worktree, _) =
+        boundary_walk_fixture_bound("goal-verified", |root| private_generation(root, b""));
+    let executable = private_generation(&worktree, b"");
+    let sha256 = digest_bytes(&fs::read(&executable).unwrap());
+    let call = |args: &[&str]| {
+        common::gal_command_at!(&executable, args[0])
+            .args(&args[1..])
+            .current_dir(&worktree)
+            .output()
+            .unwrap()
+    };
+    let root = worktree.to_str().unwrap();
+    let boundary = [
+        "--run",
+        "archive-run",
+        "--source-worktree",
+        root,
+        "--boundary",
+        "worktree-remove",
+    ];
+    let mut archive = vec![
+        "finalize-check",
+        ".dev/plans/archive.prompt.md",
+        "--archive",
+    ];
+    archive.extend(boundary);
+    let archived = call(&archive);
+    assert!(
+        archived.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archived.stderr)
+    );
+    let id = field(&archived, "archive_proof_id");
+    let set = field(&archived, "source_set_id");
+    let mut verify = vec![
+        "finalize-check",
+        "--verify-archive",
+        "--archive-proof",
+        &id,
+        "--source-set",
+        &set,
+    ];
+    verify.extend(boundary);
+    field(&call(&verify), "terminal_operation_id");
+
+    let retained = fixture
+        .repo
+        .path()
+        .join(".git/gal/retained-bin")
+        .join(&sha256)
+        .join(executable.file_name().unwrap());
+    assert!(
+        retained.is_file(),
+        "the worktree-remove boundary kept no copy of the bound executable"
+    );
+    assert!(fs::metadata(&retained).unwrap().permissions().readonly());
+
+    fixture.commit_plans(&["worktree", "remove", "--force", root]);
+    assert!(!executable.exists());
+    assert_eq!(digest_bytes(&fs::read(&retained).unwrap()), sha256);
+}
+
+#[test]
+fn report_terminal_archive_of_another_generation_verifies_with_the_bound_one() {
+    let (fixture, worktree, zip) =
+        boundary_walk_fixture_bound("goal-verified", |root| private_generation(root, b""));
+    let bound = private_generation(&worktree, b"");
+    let newer = private_generation(&worktree, b"a newer generation");
+    assert_ne!(
+        digest_bytes(&fs::read(&bound).unwrap()),
+        digest_bytes(&fs::read(&newer).unwrap())
+    );
+    // The terminal archive stopped before it saved a selection or wrote the ZIP.
+    let records = fixture
+        .repo
+        .path()
+        .join(".git/gal/evidence/v1/archive-run/evidence");
+    for suffix in ["record", "manifest"] {
+        fs::remove_file(records.join(format!("archive-selection.{suffix}.json"))).unwrap();
+    }
+    fs::remove_file(&zip).unwrap();
+    let run = |executable: &std::path::Path, args: &[&str]| {
+        let output = common::gal_command_at!(executable, args[0])
+            .args(&args[1..])
+            .current_dir(&worktree)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            executable.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let prompt = ".dev/plans/archive.prompt.md";
+    let terminal = ["--boundary", "pipeline-terminal", "--run", "archive-run"];
+
+    // A newer generation completes the archive, and the bound one verifies the result.
+    let mut archive = vec!["finalize-check", prompt, "--archive"];
+    archive.extend(terminal);
+    let assembled = field(&run(&newer, &archive), "evidence_zip");
+    let mut verify = vec![
+        "finalize-check",
+        "--verify-archive",
+        "--source-worktree",
+        worktree.to_str().unwrap(),
+    ];
+    verify.extend(terminal);
+    let verified = run(&bound, &verify);
+    assert_eq!(field(&verified, "evidence_zip"), assembled);
+    assert_eq!(
+        field(&verified, "evidence_zip_sha256"),
+        digest_bytes(&fs::read(&assembled).unwrap())
+    );
+    assert_eq!(
+        field(
+            &run(&bound, &["finalize-check", prompt, "--retired-run"]),
+            "run_id"
+        ),
+        "archive-run"
+    );
 }
 
 #[test]
@@ -3799,8 +5086,8 @@ fn report_boundary_main_cleanup_refuses_uncovered_sources_writers_and_lost_custo
 impl Fixture {
     /// Runs gal on the repository with a home directory outside it.
     fn lifecycle_call(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
-            .args(args)
+        common::gal_command_at!(common::cargo_built_gal_exe(), args[0])
+            .args(&args[1..])
             .current_dir(self.repo.path())
             .env("HOME", self.external.path())
             .env("USERPROFILE", self.external.path())
@@ -4101,8 +5388,8 @@ fn archive_two_plans_in_one_worktree_follow_the_skill_order() {
     let worktree = fs::canonicalize(worktree).unwrap();
     let spelled = worktree.to_str().unwrap();
     let call = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
-            .args(args)
+        common::gal_command_at!(common::cargo_built_gal_exe(), args[0])
+            .args(&args[1..])
             .current_dir(&worktree)
             .output()
             .unwrap()
@@ -4231,4 +5518,320 @@ fn archive_member_with_prior(fixture: &Fixture, scope: &str, run: &str, prior: &
         "--prior-proof",
         prior,
     ])
+}
+
+#[test]
+fn worktree_remove_archive_holds_the_full_mode_finalize_receipt() {
+    let fixture = Fixture::new();
+    let receipt = fixture
+        .repo
+        .path()
+        .join(".dev/pipeline/archive/finalize-check.receipt.md");
+    let text =
+        "| verification-selection | pass | — | {\"documentation_commands\":[\"echo docs\"]} |\n";
+    fs::write(&receipt, text).unwrap();
+    let id = field(&fixture.archive("worktree-remove"), "archive_proof_id");
+    let proof = fixture.proof(&id);
+    let held = proof["archive_set"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| {
+            source["path"].as_str().is_some_and(|path| {
+                path.replace('\\', "/")
+                    .ends_with(".dev/pipeline/archive/finalize-check.receipt.md")
+            })
+        })
+        .unwrap_or_else(|| panic!("receipt not in archive set: {proof}"));
+    assert_eq!(held["original_sha256"], digest_bytes(text.as_bytes()));
+    assert_eq!(held["content"], text, "{held}");
+}
+
+/// D-52: a receipt that the gate wrote in the worktree stays readable from the evidence store
+/// after the worktree is removed, because the worktree-remove proof saved its body.
+#[test]
+fn report_boundary_worktree_removal_saves_the_full_mode_finalize_receipt() {
+    let (fixture, worktree, _zip) = boundary_walk_fixture("goal-verified");
+    let text =
+        "| verification-selection | pass | — | {\"documentation_commands\":[\"echo docs\"]} |\n";
+    fs::write(
+        worktree.join(".dev/pipeline/archive/finalize-check.receipt.md"),
+        text,
+    )
+    .unwrap();
+    let removal = fixture.boundary_proof(&worktree, "worktree-remove", None);
+    let proof = fixture.proof(&removal);
+    assert_eq!(proof["schema_version"], 3);
+    let listed = proof["archive_set"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|source| {
+            source["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("finalize-check.receipt.md"))
+                && source["original_sha256"] == digest_bytes(text.as_bytes())
+        });
+    assert!(listed, "{proof}");
+    let saved: String = fixture
+        .boundary_records()
+        .iter()
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect();
+    assert!(saved.contains("documentation_commands"), "{saved}");
+}
+
+/// What happens to the removed worktree's proof before main runs the hygiene-only check.
+#[derive(Clone, Copy)]
+enum RemovedWorktree {
+    Plain,
+    Revoked,
+    Unverified,
+    HeadLeftHistory,
+    StillThere,
+}
+
+/// Runs the worktree-to-main flow of D-52: the worktree holds a full-mode receipt that selected
+/// one documentation command, a worktree-remove proof is taken and verified, the worktree is
+/// removed, and main reviews a prompt that cites only that command while its config declares two.
+/// Returns the `finalize-review-shape` row and stderr of `finalize-check --hygiene-only` on main,
+/// with the proof id.
+fn removed_worktree_hygiene(case: RemovedWorktree) -> (String, String, String, Fixture, PathBuf) {
+    let (fixture, worktree, _zip) = boundary_walk_fixture("goal-verified");
+    let main = fixture.repo.path().canonicalize().unwrap();
+    fs::write(
+        worktree.join(".dev/pipeline/archive/finalize-check.receipt.md"),
+        "| verification-selection | pass | — | {\"documentation_commands\":[\"node --version\"]} |\n",
+    )
+    .unwrap();
+    let proof = fixture.boundary_proof(&worktree, "worktree-remove", None);
+    if !matches!(case, RemovedWorktree::StillThere) {
+        fixture.commit_plans(&["worktree", "remove", "--force", worktree.to_str().unwrap()]);
+        assert!(!worktree.exists());
+    }
+    let archive = main.join(".git/gal/archive/v1");
+    match case {
+        RemovedWorktree::Revoked => {
+            fs::create_dir_all(archive.join("revoked")).unwrap();
+            fs::write(archive.join("revoked").join(format!("{proof}.json")), "{}").unwrap();
+        }
+        RemovedWorktree::Unverified => {
+            fs::remove_file(archive.join("verified").join(format!("{proof}.json"))).unwrap();
+        }
+        RemovedWorktree::HeadLeftHistory => {
+            fixture.commit_plans(&[
+                "commit",
+                "-q",
+                "--amend",
+                "--allow-empty",
+                "-m",
+                "rewritten",
+            ]);
+        }
+        RemovedWorktree::Plain | RemovedWorktree::StillThere => {}
+    }
+    let l4 = json!({
+        "new-trust-boundaries": {"result":"pass","reason":"reviewed","evidence":[".dev/plans/archive.prompt.md:1"]},
+        "guard-preservation": {"result":"pass","reason":"reviewed","evidence":[".dev/plans/archive.prompt.md:1"]},
+    });
+    let task = ["T", "01"].join("-");
+    fs::write(
+        main.join(".dev/plans/archive.prompt.md"),
+        format!(
+            "# Archive\n\n## Tasks\n\n- [x] {task} — fixture\n\n## Requirements\n\n- [ ] R1 — fixture requirement\n\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| content-check | documentation | Inspect the guide | {task} |\n\n## Review Results\n\n### Finalize Review 2026-11-28\n\n| Requirement | L1 | L2 | L3 | L4 |\n| --- | --- | --- | --- | --- |\n| R1 | PASS — diff docs/guide.rst, output of node --version | PASS — file exists | PASS — wired | PASS — {l4} |\n\nReview Independence: full\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        main.join(".dev/project.md"),
+        "<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"git --version\"],\"documentation\":{\"paths\":[\"docs/\"],\"command\":[\"node --version\",\"git --version\"]}}\n```\n",
+    )
+    .unwrap();
+    let output = fixture.boundary_call(
+        &main,
+        &[
+            "finalize-check",
+            ".dev/plans/archive.prompt.md",
+            "--hygiene-only",
+        ],
+    );
+    let receipt =
+        fs::read_to_string(main.join(".dev/pipeline/archive/finalize-check.hygiene.receipt.md"))
+            .unwrap_or_else(|error| panic!("no hygiene receipt: {error}"));
+    let row = receipt
+        .lines()
+        .find(|line| line.contains("finalize-review-shape"))
+        .unwrap_or_else(|| panic!("no finalize-review-shape row: {receipt}"))
+        .to_owned();
+    (
+        row,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        proof,
+        fixture,
+        main,
+    )
+}
+
+#[test]
+fn report_boundary_hygiene_on_main_reads_the_selection_after_the_worktree_is_removed() {
+    let (row, stderr, proof, _fixture, _main) = removed_worktree_hygiene(RemovedWorktree::Plain);
+    assert!(row.contains("| pass |"), "{row}");
+    assert!(
+        stderr.contains("run archive-run") && stderr.contains(&format!("proof {proof}")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn report_boundary_hygiene_on_main_ignores_a_proof_that_does_not_qualify() {
+    for case in [
+        RemovedWorktree::Revoked,
+        RemovedWorktree::Unverified,
+        RemovedWorktree::HeadLeftHistory,
+        RemovedWorktree::StillThere,
+    ] {
+        let name = match case {
+            RemovedWorktree::Revoked => "revoked",
+            RemovedWorktree::Unverified => "unverified",
+            RemovedWorktree::HeadLeftHistory => "head left history",
+            _ => "worktree still there",
+        };
+        let (row, stderr, _proof, _fixture, _main) = removed_worktree_hygiene(case);
+        assert!(row.contains("| fail |"), "{name}: {row}");
+        assert!(!stderr.contains("through proof"), "{name}: {stderr}");
+    }
+}
+
+/// D-53: after the hygiene-only check read the selection from the proof, the Sequence 5 main
+/// proof and the archive-bound cleanup still pass with nothing put back by hand. The check for
+/// registered sources that no archive covers stays as it is.
+#[test]
+fn report_boundary_main_proof_and_cleanup_follow_the_hygiene_read_on_main() {
+    let (row, _stderr, removal, fixture, main) = removed_worktree_hygiene(RemovedWorktree::Plain);
+    assert!(row.contains("| pass |"), "{row}");
+    let later = field(&fixture.boundary_begin(&main), "operation_id");
+    fixture.boundary_end(&main, &later);
+    let landing = fixture.boundary_proof(&main, "pipeline-clean", Some(&removal));
+    fixture.commit_plans(&["rm", "-q", "-r", "-f", ".dev/plans"]);
+    fixture.commit_plans(&["commit", "-qm", "close the plan"]);
+    let cleaned = fixture.clean(&landing);
+    field(&cleaned, "terminal_operation_id");
+    let record = fixture.terminal(&cleaned, "completed");
+    assert_eq!(record["cleanup_result"], "removed", "{record}");
+    assert!(!main.join(".dev/pipeline/archive").exists());
+}
+
+/// The worktree-remove archive, its verification, the removal of the worktree, the main proof
+/// and the bound cleanup of a run whose terminal archive left out an executable copy. With
+/// `main_copy`, the same file also sits in the scope on main at the time of the main proof.
+/// Returns the stderr of the worktree-remove archive, the output of the main proof and the
+/// cleanup output, with the fixture and the main root.
+fn left_out_boundary_chain(
+    main_copy: bool,
+) -> (String, Option<Output>, Option<Output>, Fixture, PathBuf) {
+    let (fixture, worktree, zip) = boundary_walk_fixture_left_out(
+        "goal-verified",
+        |_| {
+            common::cargo_built_gal_path()
+                .to_path_buf()
+                .canonicalize()
+                .unwrap()
+        },
+        Some(LEFT_OUT_BYTES),
+    );
+    let main = fixture.repo.path().canonicalize().unwrap();
+    // The terminal ZIP holds no copy of the executable and lists it without its local path.
+    let entries = zip_entry_names(&zip);
+    assert!(
+        entries.iter().all(|name| !name.contains("gal.exe")),
+        "{entries:?}"
+    );
+    let archived = fixture.boundary_archive(&worktree, "worktree-remove", None);
+    let stderr = String::from_utf8_lossy(&archived.stderr).into_owned();
+    let removal = field(&archived, "archive_proof_id");
+    field(
+        &fixture.boundary_verify(&worktree, "worktree-remove", &archived),
+        "terminal_operation_id",
+    );
+    // The line names the copy by its local path, which has the platform separators.
+    let native = LEFT_OUT_COPY.replace('/', std::path::MAIN_SEPARATOR_STR);
+    assert!(
+        stderr.contains("archive: left-out executable copy")
+            && stderr.contains(&native)
+            && stderr.contains(&format!("sha256={}", digest_bytes(LEFT_OUT_BYTES))),
+        "{stderr}"
+    );
+    fixture.commit_plans(&["worktree", "remove", "--force", worktree.to_str().unwrap()]);
+    assert!(!worktree.exists());
+    if main_copy {
+        let copy = main.join(LEFT_OUT_COPY);
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::write(&copy, LEFT_OUT_BYTES).unwrap();
+    }
+    let later = field(&fixture.boundary_begin(&main), "operation_id");
+    fixture.boundary_end(&main, &later);
+    let proof = fixture.boundary_archive(&main, "pipeline-clean", Some(&removal));
+    if !proof.status.success() {
+        return (stderr, Some(proof), None, fixture, main);
+    }
+    let landing = field(&proof, "archive_proof_id");
+    let verified = fixture.boundary_verify(&main, "pipeline-clean", &proof);
+    if !verified.status.success() {
+        return (stderr, Some(verified), None, fixture, main);
+    }
+    fixture.commit_plans(&["rm", "-q", "-r", "-f", ".dev/plans"]);
+    fixture.commit_plans(&["commit", "-qm", "close the plan"]);
+    let cleaned = fixture.clean(&landing);
+    (stderr, Some(proof), Some(cleaned), fixture, main)
+}
+
+fn zip_entry_names(path: &std::path::Path) -> Vec<String> {
+    let mut reader = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+    (0..reader.len())
+        .map(|index| reader.by_index(index).unwrap().name().unwrap().into_owned())
+        .collect()
+}
+
+/// D-36: the terminal archive left an executable copy out of the ZIP. The worktree-remove
+/// archive and its verification accept the copy, which the saved selection lists by path and
+/// digest. The main proof and the bound cleanup then follow, and the scope on main is removed.
+#[test]
+fn report_boundary_left_out_copy_passes_the_worktree_archive_and_the_main_cleanup() {
+    let (stderr, proof, cleaned, _fixture, main) = left_out_boundary_chain(false);
+    assert!(stderr.contains("left-out executable copy"), "{stderr}");
+    let proof = proof.unwrap();
+    assert!(
+        proof.status.success(),
+        "{}",
+        String::from_utf8_lossy(&proof.stderr)
+    );
+    let cleaned = cleaned.unwrap();
+    assert!(
+        cleaned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    field(&cleaned, "terminal_operation_id");
+    assert!(!main.join(".dev/pipeline/archive").exists());
+}
+
+/// D-36: a copy of the same file in the scope on main is not the file that the saved selection
+/// lists, because the selection names the path in the source worktree. The main proof refuses it
+/// as a non-text source and deletes nothing.
+#[test]
+fn report_boundary_left_out_copy_in_the_main_scope_is_refused_and_stays() {
+    let (_stderr, proof, cleaned, _fixture, main) = left_out_boundary_chain(true);
+    let proof = proof.unwrap();
+    assert_eq!(proof.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&proof.stderr).into_owned();
+    assert!(
+        message.contains("non-text archive source")
+            && message.contains(&LEFT_OUT_COPY.replace('/', std::path::MAIN_SEPARATOR_STR)),
+        "{message}"
+    );
+    assert!(cleaned.is_none());
+    let copy = main.join(LEFT_OUT_COPY);
+    assert_eq!(fs::read(&copy).unwrap(), LEFT_OUT_BYTES);
+    assert!(main.join(".dev/pipeline/archive/task-a/test-runs").is_dir());
+    assert!(main.join(".dev/pipeline/archive").is_dir());
 }

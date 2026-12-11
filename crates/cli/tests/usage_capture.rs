@@ -133,41 +133,6 @@ fn conflicting_observation_content_is_refused_and_publishes_nothing() {
     assert_eq!(snapshot_ids(&store), before);
 }
 
-#[test]
-fn capture_log_reads_the_usage_block_and_skips_logs_without_it() {
-    let (directory, store) = store();
-    drop(store);
-    let common = directory.path();
-    let encoded = serde_json::to_string(&vec![output_observation(100)]).expect("encodes");
-    let log = directory.path().join("attempt.log");
-    fs::write(
-        &log,
-        format!(
-            "usage_extension:  v1\n\
-             usage_source:     fixture\n\
-             usage_collection: complete\n\
-             usage_evidence:   none\n\
-             usage_elapsed_ms: 5000\n\
-             usage_observations: {encoded}\n"
-        ),
-    )
-    .expect("log writes");
-
-    let report = usage_capture::capture_log(common, RUN, PLAN, "attempt-log", &log)
-        .expect("usage block captures")
-        .expect("usage block is present");
-    assert_eq!(report.new_observations, 1);
-    assert!(report.snapshot_id.is_some());
-
-    let plain = directory.path().join("plain.log");
-    fs::write(&plain, "usage_collection: not-attempted\n").expect("log writes");
-    let skipped = usage_capture::capture_log(common, RUN, PLAN, "plain", &plain).expect("no error");
-    assert_eq!(
-        skipped, None,
-        "a log without a usage block captures nothing"
-    );
-}
-
 /// An observation whose identity holds exactly the given fields, and whose models are null.
 fn observation_with_identity(identity: serde_json::Value) -> UsageObservation {
     let mut observation = output_observation(100);
@@ -175,13 +140,16 @@ fn observation_with_identity(identity: serde_json::Value) -> UsageObservation {
     observation
 }
 
-/// An executor log with the given header lines, then one usage block of the observations.
+/// An executor log with the given header lines, then one complete usage block of the
+/// observations, in the layout the dispatch writer uses.
 fn write_log(path: &Path, header: &str, observations: &[UsageObservation]) -> PathBuf {
     let encoded = serde_json::to_string(observations).expect("observations encode");
     fs::write(
         path,
         format!(
             "GAL-DISPATCH-LOG v1\n{header}usage_extension:  v1\n\
+             usage_collection: complete\n\
+             usage_elapsed_ms: 5000\n\
              usage_observations: {encoded}\n---STDOUT---\n"
         ),
     )
@@ -189,8 +157,91 @@ fn write_log(path: &Path, header: &str, observations: &[UsageObservation]) -> Pa
     path.to_path_buf()
 }
 
+/// Captures one attempt log through the production entry point. The temporary directory
+/// serves as both the git common directory and the workdir.
+fn capture_logged(directory: &Path, attempt_id: &str, log: &Path) {
+    usage_capture::capture_logged_attempt(
+        directory,
+        directory,
+        RUN,
+        PLAN,
+        attempt_id,
+        Some(log),
+        None,
+    )
+    .expect("the logged attempt captures");
+}
+
+/// The stored evidence of the latest usage snapshot of the run.
+fn latest_evidence(directory: &Path) -> (UsageStore, String, SnapshotEvidence) {
+    let store = UsageStore::open(directory).expect("store reopens");
+    let latest = usage_capture::record_ids::<UsageSnapshot>(&store, RUN)
+        .expect("snapshots list")
+        .into_iter()
+        .last()
+        .expect("snapshot published");
+    let evidence: SnapshotEvidence = store.read(RUN, &latest).expect("evidence reads");
+    (store, latest, evidence)
+}
+
+/// The attempt-usage evidence records of the run.
+fn attempt_usage_records(directory: &Path) -> Vec<pipeline::report::EvidenceRecord> {
+    let store = pipeline::report::EvidenceStore::open(directory).expect("evidence store opens");
+    store
+        .list_page(RUN, None, 256)
+        .expect("evidence lists")
+        .entries
+        .into_iter()
+        .map(|entry| store.read(RUN, &entry.record_id).expect("record reads"))
+        .filter(|record| record.source_kind == "attempt-usage")
+        .collect()
+}
+
 #[test]
-fn capture_log_fills_null_identity_from_the_header_and_allocates_the_task() {
+fn logged_attempt_with_a_usage_block_publishes_a_snapshot() {
+    let directory = TempDir::new().expect("temp dir");
+    let log = write_log(
+        &directory.path().join("attempt.log"),
+        "",
+        &[output_observation(100)],
+    );
+
+    capture_logged(directory.path(), "attempt-log", &log);
+
+    let (store, latest, evidence) = latest_evidence(directory.path());
+    assert_eq!(evidence.observations.len(), 1);
+    assert_eq!(rebuilt_output_total(&store, &latest), Some(100));
+}
+
+#[test]
+fn logged_attempt_without_a_usage_block_records_the_gap_and_publishes_no_snapshot() {
+    let directory = TempDir::new().expect("temp dir");
+    let log = directory.path().join("plain.log");
+    fs::write(&log, "GAL-DISPATCH-LOG v1\n---STDOUT---\n").expect("log writes");
+
+    capture_logged(directory.path(), "plain", &log);
+
+    let store = UsageStore::open(directory.path()).expect("store reopens");
+    let snapshots = usage_capture::record_ids::<UsageSnapshot>(&store, RUN).expect("list works");
+    assert!(
+        snapshots.is_empty(),
+        "a log without a usage block captures no usage"
+    );
+    let records = attempt_usage_records(directory.path());
+    assert_eq!(records.len(), 1, "the attempt still records its usage gap");
+    let content = &records[0].content;
+    assert_ne!(content["completeness"], "complete");
+    let reasons = content["reasons"].as_array().expect("reasons list");
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason == "usage block absent or attempt not started"),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn logged_attempt_fills_null_identity_from_the_header_and_allocates_the_task() {
     let directory = TempDir::new().expect("temp dir");
     let log = write_log(
         &directory.path().join("attempt.log"),
@@ -201,17 +252,9 @@ fn capture_log_fills_null_identity_from_the_header_and_allocates_the_task() {
         &[observation_with_identity(json!({}))],
     );
 
-    usage_capture::capture_log(directory.path(), RUN, PLAN, "attempt-log", &log)
-        .expect("usage block captures")
-        .expect("usage block is present");
+    capture_logged(directory.path(), "attempt-log", &log);
 
-    let store = UsageStore::open(directory.path()).expect("store reopens");
-    let latest = usage_capture::record_ids::<UsageSnapshot>(&store, RUN)
-        .expect("snapshots list")
-        .into_iter()
-        .last()
-        .expect("snapshot published");
-    let evidence: SnapshotEvidence = store.read(RUN, &latest).expect("evidence reads");
+    let (store, latest, evidence) = latest_evidence(directory.path());
     let identity = &evidence.observations[0].observation.identity;
     assert_eq!(identity.run_id.as_deref(), Some(RUN));
     assert_eq!(identity.plan_id.as_deref(), Some(PLAN));
@@ -244,7 +287,7 @@ fn capture_log_fills_null_identity_from_the_header_and_allocates_the_task() {
 }
 
 #[test]
-fn provider_supplied_identity_survives_and_none_header_stays_null() {
+fn logged_attempt_keeps_provider_identity_and_defaults_a_missing_phase() {
     let directory = TempDir::new().expect("temp dir");
     let log = write_log(
         &directory.path().join("attempt.log"),
@@ -256,21 +299,17 @@ fn provider_supplied_identity_survives_and_none_header_stays_null() {
         }))],
     );
 
-    usage_capture::capture_log(directory.path(), RUN, PLAN, "attempt-log", &log)
-        .expect("usage block captures")
-        .expect("usage block is present");
+    capture_logged(directory.path(), "attempt-log", &log);
 
-    let store = UsageStore::open(directory.path()).expect("store reopens");
-    let latest = usage_capture::record_ids::<UsageSnapshot>(&store, RUN)
-        .expect("snapshots list")
-        .into_iter()
-        .last()
-        .expect("snapshot published");
-    let evidence: SnapshotEvidence = store.read(RUN, &latest).expect("evidence reads");
+    let (_store, _latest, evidence) = latest_evidence(directory.path());
     let identity = &evidence.observations[0].observation.identity;
     assert_eq!(identity.session_id.as_deref(), Some("provider-session"));
     assert_eq!(identity.task_id.as_deref(), Some("provider-task"));
-    assert_eq!(identity.phase, None, "a missing header field stays null");
+    assert_eq!(
+        identity.phase.as_deref(),
+        Some("dispatch"),
+        "a missing header phase reads as the dispatch phase"
+    );
     assert_eq!(
         evidence.observations[0].observation.models.configured, None,
         "a missing actual_model stays null"
@@ -278,7 +317,7 @@ fn provider_supplied_identity_survives_and_none_header_stays_null() {
 }
 
 #[test]
-fn header_value_of_none_leaves_field_null() {
+fn logged_attempt_header_value_of_none_leaves_field_null() {
     let directory = TempDir::new().expect("temp dir");
     let log = write_log(
         &directory.path().join("attempt.log"),
@@ -289,23 +328,19 @@ fn header_value_of_none_leaves_field_null() {
         &[observation_with_identity(json!({}))],
     );
 
-    usage_capture::capture_log(directory.path(), RUN, PLAN, "attempt-log", &log)
-        .expect("usage block captures")
-        .expect("usage block is present");
+    capture_logged(directory.path(), "attempt-log", &log);
 
-    let store = UsageStore::open(directory.path()).expect("store reopens");
-    let latest = usage_capture::record_ids::<UsageSnapshot>(&store, RUN)
-        .expect("snapshots list")
-        .into_iter()
-        .last()
-        .expect("snapshot published");
-    let evidence: SnapshotEvidence = store.read(RUN, &latest).expect("evidence reads");
+    let (_store, _latest, evidence) = latest_evidence(directory.path());
     let identity = &evidence.observations[0].observation.identity;
     assert_eq!(identity.run_id.as_deref(), Some(RUN));
     assert_eq!(identity.plan_id.as_deref(), Some(PLAN));
     assert_eq!(identity.attempt_id.as_deref(), Some("attempt-log"));
     assert_eq!(identity.task_id, None, "header task_id: none stays null");
-    assert_eq!(identity.phase, None, "header phase: none stays null");
+    assert_eq!(
+        identity.phase.as_deref(),
+        Some("dispatch"),
+        "header phase: none reads as the dispatch phase"
+    );
     assert_eq!(
         identity.session_id, None,
         "header session_id: none stays null"
@@ -321,45 +356,32 @@ fn header_value_of_none_leaves_field_null() {
 }
 
 #[test]
-fn capturing_the_same_log_twice_adds_nothing() {
+fn logged_attempt_with_a_malformed_usage_block_records_malformed_and_publishes_no_snapshot() {
     let directory = TempDir::new().expect("temp dir");
-    let log = write_log(
-        &directory.path().join("attempt.log"),
-        "task_id:         task-a\nsession_id:      header-session\n",
-        &[observation_with_identity(json!({}))],
-    );
-
-    let first = usage_capture::capture_log(directory.path(), RUN, PLAN, "attempt-log", &log)
-        .expect("first capture")
-        .expect("usage block is present");
-    let replay = usage_capture::capture_log(directory.path(), RUN, PLAN, "attempt-log", &log)
-        .expect("replayed capture")
-        .expect("usage block is present");
-
-    assert_eq!(first.new_observations, 1);
-    assert_eq!(replay.new_observations, 0);
-    assert_eq!(replay.snapshot_id, None, "a replay publishes nothing");
-}
-
-#[test]
-fn malformed_usage_block_is_reported_and_publishes_nothing() {
-    let (directory, store) = store();
-    drop(store);
-    let common = directory.path();
     let log = directory.path().join("broken.log");
     fs::write(
         &log,
-        "usage_extension:  v1\nusage_observations: serialization failed: boom\n",
+        "GAL-DISPATCH-LOG v1\nusage_extension:  v1\nusage_collection: complete\n\
+         usage_observations: serialization failed: boom\n---STDOUT---\n",
     )
     .expect("log writes");
 
-    let error = usage_capture::capture_log(common, RUN, PLAN, "broken", &log)
-        .expect_err("a malformed block is an explicit error");
-    assert!(matches!(error, CaptureError::Log(_)), "{error}");
+    capture_logged(directory.path(), "broken", &log);
 
-    let store = UsageStore::open(common).expect("store reopens");
+    let store = UsageStore::open(directory.path()).expect("store reopens");
     let listed = usage_capture::record_ids::<UsageSnapshot>(&store, RUN);
     assert!(listed.expect("list works").is_empty());
     let missing = store.read::<SnapshotEvidence>(RUN, "snap-none");
     assert!(matches!(missing, Err(StoreError::NotFound(_))));
+    let records = attempt_usage_records(directory.path());
+    assert_eq!(records.len(), 1);
+    let content = &records[0].content;
+    assert_eq!(content["completeness"], "malformed");
+    let reasons = content["reasons"].as_array().expect("reasons list");
+    assert!(
+        reasons.iter().any(|reason| reason
+            .as_str()
+            .is_some_and(|text| text.starts_with("usage observations malformed:"))),
+        "{reasons:?}"
+    );
 }

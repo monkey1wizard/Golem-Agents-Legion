@@ -13,6 +13,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
+mod common;
+
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(repo)
@@ -201,14 +204,13 @@ impl Fixture {
     fn run(&self, mode: &str, phase: &str) -> Output {
         let mut paths = vec![executor().to_owned()];
         paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        Command::new(env!("CARGO_BIN_EXE_gal"))
+        common::gal_command!("pipeline")
             .current_dir(self.repo.path())
             .env("HOME", self.home.path())
             .env("USERPROFILE", self.home.path())
             .env("PATH", std::env::join_paths(paths).unwrap())
             .env("GEMINI_API_KEY", "fixture-key")
             .env("RECEIPT_MODE", mode)
-            .arg("pipeline")
             .arg(&self.prompt)
             .args(["--task", &self.task, "--phase", phase])
             .output()
@@ -257,11 +259,10 @@ impl Fixture {
 
     fn consumer(&self, command: &str) -> (Option<i32>, String) {
         let receipt = self.repo.path().join(".dev/pipeline/consumer.md");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gal"));
+        let mut cmd = common::gal_command!(command);
         cmd.current_dir(self.repo.path())
             .env("HOME", self.home.path())
             .env("USERPROFILE", self.home.path())
-            .arg(command)
             .arg(&self.prompt)
             .arg("--receipt")
             .arg(&receipt);
@@ -775,9 +776,9 @@ impl NonTestFixture {
     }
 
     fn cli(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
+        common::gal_command!(args[0])
             .current_dir(self.repo.path())
-            .args(args)
+            .args(&args[1..])
             .output()
             .unwrap()
     }
@@ -1271,4 +1272,196 @@ fn manifest_bound_registration_retains_membership_for_the_consumer() {
         "pass"
     );
     assert!(fixture.handback().contains("\"status\":\"pass\""));
+}
+
+/// The input of an orchestrator-check row that carries its own output.
+fn inline_input(fixture: &NonTestFixture, outcome: &str, output: &str) -> Value {
+    let mut input = fixture.input(outcome);
+    let map = input.as_object_mut().unwrap();
+    map.remove("evidence_refs");
+    map.remove("source_evidence_sha256");
+    map.insert(
+        "source_output".into(),
+        json!({"command":"inspect product.txt","output":output,"result":outcome}),
+    );
+    input
+}
+
+fn source_records(fixture: &NonTestFixture) -> Vec<EvidenceRecord> {
+    fixture
+        .records()
+        .into_iter()
+        .filter(|record| {
+            record
+                .event_id
+                .starts_with(&format!("source-{}-", fixture.operation))
+        })
+        .collect()
+}
+
+#[test]
+fn a_row_with_inline_output_registers_and_publishes_its_evidence() {
+    let fixture = NonTestFixture::new("orchestrator-check", "manual");
+    let output = fixture.register(&inline_input(&fixture, "pass", "assertion holds\n"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let evidence = source_records(&fixture);
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0].source_kind, "command-output");
+    assert_eq!(evidence[0].operation_id, fixture.operation);
+    assert_eq!(
+        evidence[0].content,
+        json!({"command":"inspect product.txt","output":"assertion holds\n","result":"pass"})
+    );
+    let id = &evidence[0].event_id;
+    assert_eq!(
+        id.len(),
+        format!("source-{}-", fixture.operation).len() + 16
+    );
+    let result = fixture
+        .records()
+        .into_iter()
+        .find(|record| record.event_id.starts_with("criterion-"))
+        .unwrap();
+    assert_eq!(result.content["evidence_refs"][0]["evidence_id"], json!(id));
+    assert!(result.content.get("source_output").is_none());
+    assert_eq!(fixture.status(), "pass");
+}
+
+#[test]
+fn an_empty_output_registers() {
+    let fixture = NonTestFixture::new("orchestrator-check", "manual");
+    let output = fixture.register(&inline_input(&fixture, "pass", ""));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(source_records(&fixture)[0].content["output"], json!(""));
+}
+
+#[test]
+fn source_output_with_evidence_refs_is_rejected() {
+    let fixture = NonTestFixture::new("orchestrator-check", "manual");
+    let before = fixture.records().len();
+    let mut input = inline_input(&fixture, "pass", "ok");
+    input["evidence_refs"] =
+        json!([{"evidence_id":"source-evidence","sha256":fixture.evidence_hash}]);
+    let output = fixture.register(&input);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be combined"));
+    let mut input = inline_input(&fixture, "pass", "ok");
+    input["source_evidence_sha256"] = json!(fixture.evidence_hash);
+    assert!(!fixture.register(&input).status.success());
+    assert_eq!(fixture.records().len(), before);
+}
+
+#[test]
+fn source_output_for_another_source_kind_is_rejected() {
+    let fixture = NonTestFixture::new("goal-verification", "manual");
+    let before = fixture.records().len();
+    let mut input = fixture.input("pass");
+    let map = input.as_object_mut().unwrap();
+    map.remove("evidence_refs");
+    map.remove("source_evidence_sha256");
+    map.insert(
+        "source_output".into(),
+        json!({"command":"inspect product.txt","output":"ok","result":"pass"}),
+    );
+    let output = fixture.register(&input);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("only allowed for orchestrator-check"));
+    assert_eq!(fixture.records().len(), before);
+}
+
+#[test]
+fn a_source_output_whose_result_differs_from_the_outcome_is_rejected() {
+    let fixture = NonTestFixture::new("orchestrator-check", "manual");
+    let before = fixture.records().len();
+    for (result, expected) in [
+        ("fail", "must equal outcome"),
+        ("ok", "must be pass, fail, not-run, unverified or unknown"),
+    ] {
+        let mut input = inline_input(&fixture, "pass", "ok");
+        input["source_output"]["result"] = json!(result);
+        let output = fixture.register(&input);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(fixture.records().len(), before);
+}
+
+#[test]
+fn a_refused_input_with_source_output_leaves_no_evidence_record() {
+    let fixture = NonTestFixture::new("orchestrator-check", "manual");
+    let before = fixture.records().len();
+    let mut unbegun = inline_input(&fixture, "pass", "ok");
+    unbegun["source_operation_id"] = json!("op-0123456789abcdef");
+    assert!(!fixture.register(&unbegun).status.success());
+    assert_eq!(fixture.records().len(), before, "unbegun operation");
+    fs::write(
+        fixture.repo.path().join("product.txt"),
+        "changed after the freeze\n",
+    )
+    .unwrap();
+    let changed = fixture.register(&inline_input(&fixture, "pass", "ok"));
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("artifact binding mismatch"));
+    assert_eq!(fixture.records().len(), before, "artifact binding mismatch");
+}
+
+#[test]
+fn a_retry_after_a_failed_result_write_registers_with_the_evidence_of_the_retry() {
+    let fixture = NonTestFixture::new("orchestrator-check", "manual");
+    // The first registration would take criterion-<op>-1. A different record already holds that
+    // id, so the result write fails after the evidence was published.
+    fixture.publish(
+        &format!("criterion-{}-1", fixture.operation),
+        &fixture.operation,
+        "criterion-block",
+        json!({"blocker":true}),
+    );
+    let failed = fixture.register(&inline_input(&fixture, "pass", "assertion holds"));
+    assert!(!failed.status.success());
+    let orphan = source_records(&fixture).len();
+    assert_eq!(
+        orphan, 1,
+        "the evidence stays after the failed result write"
+    );
+    // A record of that operation that carries result_sequence 1 moves the retry to 2.
+    fixture.publish(
+        "sequence-bump",
+        &fixture.operation,
+        "command-output",
+        json!({"result_sequence":1}),
+    );
+    let retried = fixture.register(&inline_input(&fixture, "pass", "assertion holds"));
+    assert!(
+        retried.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retried.stderr)
+    );
+    assert!(source_records(&fixture).len() >= orphan);
+    assert_eq!(fixture.status(), "pass");
+}
+
+#[test]
+fn source_output_for_an_unbegun_operation_is_rejected() {
+    let fixture = NonTestFixture::new("orchestrator-check", "manual");
+    let mut input = inline_input(&fixture, "pass", "ok");
+    input["source_operation_id"] = json!("op-0123456789abcdef");
+    let output = fixture.register(&input);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("source operation sequence unavailable"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

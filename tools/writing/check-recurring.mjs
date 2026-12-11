@@ -10,6 +10,28 @@ function revision(value) {
   return git("rev-parse", "--verify", "--end-of-options", `${value}^{commit}`).trim();
 }
 
+// A `*.prompt.md` file keeps verbatim receipt records under these two headings. The records may not
+// be edited without the owner, so their lines are not checked. The exemption ends at the next
+// heading of the same or a higher level. Everything else in the file stays checked.
+const RECORD_HEADINGS = new Set(["## Test Results", "## Review Results"]);
+
+function recordSectionLines(lines) {
+  const exempt = new Set();
+  let inside = false;
+  let fence = null;
+  lines.forEach((raw, index) => {
+    const line = raw.replace(/\r$/, "");
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (marker) {
+      if (!fence) fence = marker[0];
+      else if (marker[0] === fence) fence = null;
+    }
+    if (!fence && !marker && /^#{1,2}[ \t]/.test(line)) inside = RECORD_HEADINGS.has(line.trimEnd());
+    else if (inside) exempt.add(index + 1);
+  });
+  return exempt;
+}
+
 function main(args) {
   let base;
   let head = "HEAD";
@@ -39,6 +61,10 @@ function main(args) {
       }
     }
     if (typeof base !== "string" || !base || typeof head !== "string" || !head) throw new Error("event is missing revisions");
+  } else {
+    // gal test-run passes the range of the run, so the check reads the same diff on every machine.
+    if (!seen.has("--base") && process.env.GAL_TEST_RUN_BASE) base = process.env.GAL_TEST_RUN_BASE;
+    if (!seen.has("--head") && process.env.GAL_TEST_RUN_HEAD) head = process.env.GAL_TEST_RUN_HEAD;
   }
   head = revision(head);
   base = base ? revision(base) : git("merge-base", "main", head).trim();
@@ -55,6 +81,7 @@ function main(args) {
     const source = git("show", `${head}:${path}`);
     const ranges = proseRanges(source, path);
     const lines = source.split("\n");
+    const exempt = /\.prompt\.md$/i.test(path) ? recordSectionLines(lines) : new Set();
     const offsets = [];
     let offset = 0;
     for (const line of lines) { offsets.push(offset); offset += line.length + 1; }
@@ -67,6 +94,7 @@ function main(args) {
       if (!inHunk) continue;
       if (line.startsWith("+")) {
         const content = lines[lineNumber - 1] ?? "";
+        if (exempt.has(lineNumber)) { lineNumber++; continue; }
         if (!content.includes("<!-- allow: prose-semicolon -->")) {
           const start = offsets[lineNumber - 1];
           const found = [...content.matchAll(/[;；]/g)].some((match) => ranges.some(([a, b]) => start + match.index >= a && start + match.index < b));

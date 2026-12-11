@@ -1,0 +1,6 @@
+# Tests start `gal test-run` on small fixtures. Without a dedicated capacity directory, each of
+# those runs would take the machine-wide test slots under `~/.gal`, so the fixtures would wait
+# for each other and for real pipelines. A value that is already set wins, which keeps the
+# directory that an outer `gal test-run` gives to the units it starts.
+[env]
+GAL_TEST_RUN_CAPACITY_DIR = { value = "target/test-run-capacity", relative = true }

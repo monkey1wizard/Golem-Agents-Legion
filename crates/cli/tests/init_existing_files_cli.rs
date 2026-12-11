@@ -1,17 +1,19 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use tempfile::TempDir;
+
+#[path = "common/mod.rs"]
+mod common;
 
 fn run_gal(repo: &Path, args: &[&str]) -> (i32, String, String) {
     // Give every run its own home so `gal init` can never write the machine's
     // shared GAL home, which holds the embedded source and projections.
     let home = tempfile::tempdir().expect("create a fixture-owned home");
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command!(args[0])
         .current_dir(repo)
         .env("USERPROFILE", home.path())
         .env("HOME", home.path())
-        .args(args)
+        .args(&args[1..])
         .output()
         .expect("failed to spawn gal binary");
     (

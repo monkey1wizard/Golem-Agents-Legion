@@ -11,13 +11,34 @@
 //! production callers once xmachine (its only consumer) was retired, and was
 //! removed rather than adopted.
 
+pub mod attempt_evidence;
+pub mod converge_phase;
 pub mod coordinator;
+pub mod doc_config;
 pub mod failure_triage;
+pub mod finalize_command_run;
+pub mod finalize_evidence_view;
+pub mod finalize_mode;
+pub mod finalize_review;
+pub mod fix_round;
+pub mod format_repair_text;
+pub mod handback;
 pub mod loop_log;
+pub mod phase_failure;
+pub mod preflight_pin;
 pub mod projection_journal;
+pub mod prompt_checks;
+pub mod prompt_status;
+pub mod receipt;
+pub mod recovery_decision;
+pub mod repair_catalog;
 pub mod report;
+pub mod retry_handoff;
+pub mod stop_reason;
+pub mod support;
 pub mod task_spec;
 pub mod usage;
+pub mod working_tree_status;
 
 use thiserror::Error;
 

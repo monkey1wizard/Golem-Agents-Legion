@@ -181,9 +181,11 @@ fn codex_rejects_cwd_mismatch() {
     let (home, _) = setup();
     let other = home.path().join("elsewhere");
     fs::create_dir_all(&other).unwrap();
-    assert_eq!(
-        verify_fixture(&home, &other, "test"),
-        Err(HostSessionError::CwdMismatch)
+    let error = verify_fixture(&home, &other, "test").unwrap_err();
+    let expected = fs::canonicalize(&other).unwrap().display().to_string();
+    assert!(
+        matches!(&error, HostSessionError::CwdMismatch { expected: path, .. } if *path == expected),
+        "{error}"
     );
 }
 
@@ -364,5 +366,28 @@ fn codex_spawn_task_agent_message_binds_attempt_only_for_own_agent_path() {
     assert_eq!(
         rewrite("/root/someone_else"),
         Err(HostSessionError::AttemptIdNotInUserMessage)
+    );
+}
+
+#[test]
+fn codex_session_started_in_a_subdirectory_of_the_worktree_passes() {
+    let (home, cwd) = setup();
+    // The session started in `work`. The worktree is the directory above it.
+    fs::create_dir_all(home.path().join(".git")).unwrap();
+    assert_eq!(
+        verify_fixture(&home, home.path(), "implement")
+            .unwrap()
+            .session_id,
+        ROLLOUT
+    );
+    // A nested worktree of its own, marked by a `.git` file, is not part of the outer one.
+    fs::write(cwd.join(".git"), "gitdir: elsewhere\n").unwrap();
+    assert!(matches!(
+        verify_fixture(&home, home.path(), "implement"),
+        Err(HostSessionError::CwdMismatch { .. })
+    ));
+    assert_eq!(
+        verify_fixture(&home, &cwd, "implement").unwrap().session_id,
+        ROLLOUT
     );
 }

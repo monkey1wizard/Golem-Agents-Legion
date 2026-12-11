@@ -7,14 +7,17 @@
 //! `--ignored`, through the live acceptance rows of the plan test matrix.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
+
+#[path = "common/mod.rs"]
+mod common;
 
 const RUN_VARIABLE: &str = "GAL_USAGE_LIVE_RUN";
 const BINDING_VARIABLE: &str = "GAL_USAGE_LIVE_BINDING";
 
 fn gal(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_gal"))
-        .args(args)
+    common::gal_command!(args[0])
+        .args(&args[1..])
         .output()
         .expect("gal runs")
 }

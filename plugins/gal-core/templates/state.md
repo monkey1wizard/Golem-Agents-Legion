@@ -18,7 +18,7 @@
 
 ## Follow-ups
 
-<!-- Bounded to at most 5 rows. A row only leaves this table by promotion into a plan's own task list, never by deletion or expiry. Authority + Route-column semantic: conventions/token-budget.md § Bounded Session State (.dev/state.md). Do not restate that policy here. -->
+<!-- Bounded to at most 5 rows after a finalize write. A finalize write moves the excess rows to `.dev/research/follow-up-backlog.md`. Authority + Route-column semantic: conventions/token-budget.md § Bounded Session State (.dev/state.md). Do not restate that policy here. -->
 
 | Date | Origin | Finding | Route |
 | --- | --- | --- | --- |

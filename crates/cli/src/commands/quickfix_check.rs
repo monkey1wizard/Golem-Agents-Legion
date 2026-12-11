@@ -18,24 +18,25 @@
 //! Limits come from the `quickfix` key of `~/.gal/config/config.json`. A missing
 //! file or key means the defaults. A malformed key is an error with no fallback.
 
-use super::cargo_test_commands::{
-    cargo_impact_graph, number_units, CargoImpactSelection, SelectionUnit, UnitKind,
+use super::finalize_check::run_command_verbatim;
+use super::support::git::{run_git, run_git_env};
+use super::support::protected_paths::{
+    has_protected_paths_heading, is_under_protected_path, parse_protected_paths,
 };
-use super::finalize_check::{
-    locate_authoritative_commands, run_command_verbatim, CheckOutcome, CheckState, Receipt,
-};
-use super::finalize_scope::is_test_command;
-use super::quickfix_run::snapshot_tree;
+use super::support::test_command::is_test_command;
 use super::test_engine::{run_selected, testrun_ledger_id_covers, Issue, IssueKind, RunMode};
 use super::test_engine_build::ebuild_worktree_is_clean;
 use super::test_engine_selection::{
     affected_units, failed_selection_units, issue_from_text, run_selection, select_failures_from,
     selection_doc_units_issue, selection_empty_after_removals_issue, Selection, SelectionRequest,
 };
+use ::test_engine::cargo_test_commands::{
+    cargo_impact_graph, number_units, CargoImpactSelection, SelectionUnit, UnitKind,
+};
 use gal_engine::ExitCode;
-use regex::Regex;
+use pipeline::doc_config::locate_authoritative_commands;
+use pipeline::receipt::{CheckOutcome, CheckState, Receipt};
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -189,34 +190,6 @@ impl QuickfixEvaluation {
     }
 }
 
-pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    run_git_env(repo, args, &[])
-}
-
-/// Run `git` in `repo` with extra environment variables.
-pub(crate) fn run_git_env(
-    repo: &Path,
-    args: &[&str],
-    envs: &[(&str, &OsStr)],
-) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("git");
-    command.current_dir(repo).args(args);
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    let output = command
-        .output()
-        .map_err(|error| format!("cannot run git {}: {error}", args.join(" ")))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(output.stdout)
-}
-
 pub(crate) fn split_nul_paths(bytes: &[u8]) -> Vec<String> {
     bytes
         .split(|byte| *byte == 0)
@@ -289,69 +262,6 @@ fn count_changed_lines(repo: &Path, changed: &BTreeSet<String>) -> Result<u64, S
         }
     }
     Ok(total)
-}
-
-/// True when `project_md` has a `## Protected Paths` heading.
-pub(crate) fn has_protected_paths_heading(project_md: &str) -> bool {
-    project_md
-        .lines()
-        .any(|line| line.trim_end() == "## Protected Paths")
-}
-
-/// Backticked entries under the `## Protected Paths` heading.
-pub(crate) fn parse_protected_paths(project_md: &str) -> Vec<String> {
-    let mut in_section = false;
-    let mut section = String::new();
-    for line in project_md.lines() {
-        if line.starts_with("## ") {
-            in_section = line.trim_end() == "## Protected Paths";
-            continue;
-        }
-        if in_section {
-            section.push_str(line);
-            section.push('\n');
-        }
-    }
-    let ticks = Regex::new(r"`([^`\r\n]+)`").expect("static regex");
-    ticks
-        .captures_iter(&section)
-        .map(|capture| capture[1].trim().replace('\\', "/"))
-        .map(|entry| entry.trim_start_matches("./").to_string())
-        .filter(|entry| !entry.is_empty() && !entry.contains(char::is_whitespace))
-        .collect()
-}
-
-pub(crate) fn is_under_protected_path(path: &str, entry: &str) -> bool {
-    let entry = entry.trim_end_matches('/');
-    path == entry || path.starts_with(&format!("{entry}/"))
-}
-
-/// Protected Paths entries from the `.dev/project.md` committed at `commit`.
-/// Working-tree edits are ignored. Each failure names what went wrong.
-pub(crate) fn protected_paths_at(repo: &Path, commit: &str) -> Result<Vec<String>, String> {
-    let listing = run_git(
-        repo,
-        &["ls-tree", "--name-only", commit, "--", ".dev/project.md"],
-    )
-    .map_err(|error| format!("cannot read .dev/project.md at {commit}: {error}"))?;
-    if listing.iter().all(u8::is_ascii_whitespace) {
-        return Err(format!(".dev/project.md is missing at {commit}"));
-    }
-    let bytes = run_git(repo, &["show", &format!("{commit}:.dev/project.md")])
-        .map_err(|error| format!("cannot read .dev/project.md at {commit}: {error}"))?;
-    let text = String::from_utf8_lossy(&bytes);
-    if !has_protected_paths_heading(&text) {
-        return Err(format!(
-            ".dev/project.md at {commit} has no Protected Paths heading"
-        ));
-    }
-    let entries = parse_protected_paths(&text);
-    if entries.is_empty() {
-        return Err(format!(
-            ".dev/project.md at {commit} lists no path under Protected Paths"
-        ));
-    }
-    Ok(entries)
 }
 
 fn touched_paths(changed: &BTreeSet<String>, protected: &[String]) -> Vec<String> {
@@ -981,7 +891,7 @@ fn parse_receipt_argument(args: &[String]) -> Result<PathBuf, String> {
         match arg.as_str() {
             "--receipt" => {
                 let value = iter.next().ok_or("--receipt requires a path")?;
-                super::dispatch::reject_tracked_receipt_path(
+                pipeline::support::receipt_path::reject_tracked_receipt_path(
                     value,
                     &std::env::current_dir().map_err(|e| e.to_string())?,
                 )?;
@@ -1096,6 +1006,42 @@ pub(crate) fn cmd_quickfix_check(args: &[String]) -> ExitCode {
     }
 }
 
+const DEV_EXCLUDE_PATHSPEC: &str = ":(exclude).dev";
+
+/// Throwaway index file, removed when dropped.
+struct TemporaryIndex {
+    path: PathBuf,
+}
+
+impl Drop for TemporaryIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Write the working tree outside `.dev` as a tree object and return its id.
+///
+/// The tree is built in a temporary index file with a unique name inside
+/// `scratch_dir`, so the repository's own index is never touched.
+pub(crate) fn snapshot_tree(repo: &Path, scratch_dir: &Path) -> Result<String, String> {
+    let index = TemporaryIndex {
+        path: scratch_dir.join(format!(
+            "snapshot-{}.index",
+            crate::commands::support::clock::make_unique_suffix()
+        )),
+    };
+    let envs = [("GIT_INDEX_FILE", index.path.as_os_str())];
+    run_git_env(repo, &["read-tree", "HEAD"], &envs)?;
+    run_git_env(repo, &["add", "-A", "--", ".", DEV_EXCLUDE_PATHSPEC], &envs)?;
+    let written = run_git_env(repo, &["write-tree"], &envs)?;
+    let tree = String::from_utf8_lossy(&written).trim().to_string();
+    if crate::commands::support::git::is_object_id(&tree) {
+        Ok(tree)
+    } else {
+        Err(format!("git write-tree returned '{tree}'"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1114,6 +1060,7 @@ mod tests {
         }
     }
     use super::*;
+    use crate::commands::support::protected_paths::protected_paths_at;
 
     #[test]
     fn touched_paths_include_exact_and_children_but_not_siblings() {

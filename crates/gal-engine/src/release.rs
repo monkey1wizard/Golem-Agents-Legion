@@ -1,7 +1,7 @@
 //! Release artifact generation for `gal release`.
 //!
-//! Produces `checksums.txt` and `artifact-manifest.json` as defined in
-//! `docs/architecture.md` and `CONTRIBUTING.md`. In local dry-run mode the
+//! Produces `checksums.txt` and `artifact-manifest.json` in the format that
+//! `docs/architecture.md` and `CONTRIBUTING.md` describe. In local dry-run mode the
 //! module uses the current executable as the only asset; in CI the workflow
 //! feeds in the cross-compiled binaries and archives.
 //!

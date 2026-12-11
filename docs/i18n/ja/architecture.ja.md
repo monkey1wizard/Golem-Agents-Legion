@@ -484,7 +484,7 @@ translated_at: 2026-06-02  # 翻訳を更新した日付
 
 翻訳の鮮度は `status` ではなく `source_commit` に基づいて評価されます。`status` フィールドはドキュメントのライフサイクル成熟度（`draft`、`stable`、`deprecated`）を表すものであり、翻訳の鮮度を示す目的で使用してはいけません。
 
-`gal translation-freshness` コマンドは、`source_commit` と最新の Git コミット履歴を比較し、各ファイルを `current`、`stale`、`missing`、`unexpected` のいずれかとしてレポートします。検証ロジックは `crates/cli/src/gal/translation.rs` にあります。`crates/cli/src/commands/system.rs` の `cmd_translation_freshness` がこれを呼び出します。新しく作成されたドラフト翻訳は、英語正本の変更がマージされるまで `source_commit: PENDING` として記録されます。
+`gal translation-freshness` コマンドは、`source_commit` と最新の Git コミット履歴を比較し、各ファイルを `current`、`stale`、`missing`、`unexpected` のいずれかとしてレポートします。検証ロジックは `crates/gal-engine/src/translation.rs` にあります。`crates/cli/src/commands/system.rs` の `cmd_translation_freshness` がこれを呼び出します。新しく作成されたドラフト翻訳は、英語正本の変更がマージされるまで `source_commit: PENDING` として記録されます。
 
 ### Front Matter メタデータ仕様
 

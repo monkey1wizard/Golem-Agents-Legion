@@ -45,6 +45,89 @@ pub fn test_gal_exe() -> &'static Path {
     })
 }
 
+const COMMAND_FAMILIES_PATH: &str = "crates/cli/tests/command-families.json";
+const COMMAND_FAMILIES: &str = include_str!("../command-families.json");
+
+/// Builds a command that starts `gal` with `subcommand`, after checking that the integration
+/// test target `target` registered that subcommand in `command-families.json`.
+///
+/// A subcommand, an alias or a flag counts as registered when the target lists it. An
+/// unregistered one panics with the target, the subcommand and the registry path, before any
+/// process starts. The command runs on `test_gal_exe()`, so it uses the isolated binary copy.
+/// Call it through [`gal_command!`], which passes the target name.
+#[allow(dead_code)]
+pub fn gal_command_for(target: &str, subcommand: &str) -> std::process::Command {
+    gal_command_at_for(target, test_gal_exe(), subcommand)
+}
+
+/// The path of the `gal` binary that cargo built, before any isolated copy, for a test that
+/// starts it. A checked target passes it only as the first argument of [`gal_command_at!`], so
+/// the registry check runs. A target that starts it another way keeps `unchecked_launch`. A test
+/// that only copies, reads or digests the binary calls [`cargo_built_gal_path`].
+#[allow(dead_code)]
+pub fn cargo_built_gal_exe() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| PathBuf::from(env!("CARGO_BIN_EXE_gal")))
+}
+
+/// The path of the `gal` binary that cargo built, for a test that copies, reads or digests it and
+/// does not start it. A test that starts the binary uses [`cargo_built_gal_exe`] with
+/// [`gal_command_at!`] instead, which checks the registry.
+#[allow(dead_code)]
+pub fn cargo_built_gal_path() -> &'static Path {
+    cargo_built_gal_exe()
+}
+
+/// Builds a command that starts the copy of `gal` at `exe` with `subcommand`, after the same
+/// registry check as [`gal_command_for`]. Only a test that starts the copy itself may use it. A
+/// copy that a script, a fixture config, a `PATH` lookup or another process starts is not
+/// checked, so its target keeps `unchecked_launch`. Call it through [`gal_command_at!`].
+#[allow(dead_code)]
+pub fn gal_command_at_for(target: &str, exe: &Path, subcommand: &str) -> std::process::Command {
+    static REGISTRY: OnceLock<serde_json::Value> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| {
+        serde_json::from_str(COMMAND_FAMILIES)
+            .unwrap_or_else(|error| panic!("{COMMAND_FAMILIES_PATH} is malformed: {error}"))
+    });
+    let entry = registry["targets"].get(target).unwrap_or_else(|| {
+        panic!("test target `{target}` is not listed in {COMMAND_FAMILIES_PATH}")
+    });
+    let registered = entry["subcommands"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(subcommand)));
+    assert!(
+        registered,
+        "test target `{target}` starts gal subcommand `{subcommand}`, which is not registered \
+         for it in {COMMAND_FAMILIES_PATH}"
+    );
+    let mut command = std::process::Command::new(exe);
+    command.arg(subcommand);
+    command
+}
+
+/// `gal_command!("<subcommand>")` returns a `std::process::Command` on the isolated `gal`
+/// binary with the subcommand already added. It checks the registry for the calling test
+/// target, named by `CARGO_CRATE_NAME`, and panics when the target did not register it.
+#[allow(unused_macros)]
+macro_rules! gal_command {
+    ($subcommand:expr) => {
+        $crate::common::gal_command_for(env!("CARGO_CRATE_NAME"), $subcommand)
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use gal_command;
+
+/// `gal_command_at!(path, "<subcommand>")` returns a `std::process::Command` on the binary at
+/// `path` with the subcommand already added, after the registry check of `gal_command!`.
+#[allow(unused_macros)]
+macro_rules! gal_command_at {
+    ($path:expr, $subcommand:expr) => {
+        $crate::common::gal_command_at_for(env!("CARGO_CRATE_NAME"), $path, $subcommand)
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use gal_command_at;
+
 /// Returns one shared copy of `src` under `target_dir/gal-test-bin-<hash>/`.
 ///
 /// The hash covers the source path, size and mtime. An existing copy is reused.

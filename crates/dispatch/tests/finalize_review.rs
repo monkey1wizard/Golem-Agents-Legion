@@ -41,6 +41,20 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_secs(secs));
         }
     }
+    if let Ok(dir) = std::env::var("MOCK_BREAK_LOG_DIR") {
+        // Turn each attempt log into a non-empty directory so the terminal log write fails
+        // after this process has run.
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "log") {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::create_dir_all(&path);
+                    let _ = std::fs::write(path.join("keep"), "x");
+                }
+            }
+        }
+    }
     if let Ok(receipt_path) = std::env::var("MOCK_RECEIPT_WRITE_PATH") {
         let body = std::env::var("MOCK_RECEIPT_BODY")
             .unwrap_or_else(|_| "# Finalize Review\nVerdict: PASS\n".to_string());
@@ -130,6 +144,7 @@ impl TestEnv {
             "MOCK_RECEIPT_BODY",
             "MOCK_EXIT_CODE",
             "MOCK_SLEEP_SECS",
+            "MOCK_BREAK_LOG_DIR",
         ] {
             std::env::remove_var(key);
         }
@@ -204,6 +219,7 @@ impl Drop for TestEnv {
             "MOCK_RECEIPT_BODY",
             "MOCK_EXIT_CODE",
             "MOCK_SLEEP_SECS",
+            "MOCK_BREAK_LOG_DIR",
         ] {
             std::env::remove_var(key);
         }
@@ -347,12 +363,12 @@ fn only_the_auditor_route_is_selected() {
 
     let outcome = run_dispatch(&env.review_args(routing), "review spec");
 
-    assert_degraded_before_launch(&outcome, "no-routing");
+    assert_degraded_before_launch(&outcome, "routing-invalid");
     assert!(!env.receipt().exists());
 }
 
 #[test]
-fn genuinely_absent_routing_reports_no_routing() {
+fn genuinely_absent_routing_without_pin_stops() {
     let cases = [
         ("missing file", None),
         ("empty object", Some("{}")),
@@ -372,7 +388,7 @@ fn genuinely_absent_routing_reports_no_routing() {
             None => env.workdir.path().join("does-not-exist.json"),
         };
         let outcome = run_dispatch(&env.review_args(routing), "review spec");
-        assert_degraded_before_launch(&outcome, "no-routing");
+        assert_degraded_before_launch(&outcome, "routing-invalid");
         assert!(!label.is_empty());
     }
 }
@@ -525,4 +541,62 @@ fn nonzero_executor_exit_fails_even_with_a_receipt() {
 
     assert_ne!(outcome.exit_code, 0, "{}", describe(&outcome));
     assert_ne!(outcome.terminal_state, Some(TerminalState::Completed));
+}
+
+#[test]
+fn a_terminal_log_write_failure_after_the_run_does_not_claim_that_no_provider_started() {
+    let env = TestEnv::new();
+    env.executor_writes_receipt(
+        "# Finalize Review
+Verdict: PASS
+",
+    );
+    let log_dir = env.workdir.path().join("attempt-logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    std::env::set_var("MOCK_BREAK_LOG_DIR", &log_dir);
+    let mut args = env.review_args(env.auditor_routing());
+    args.log_dir_override = Some(log_dir);
+
+    let outcome = run_dispatch(&args, "review spec");
+
+    assert_eq!(outcome.exit_code, 2, "{}", describe(&outcome));
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("log-error"),
+        "{}",
+        describe(&outcome)
+    );
+    assert_eq!(
+        outcome.evidence.provider_started,
+        None,
+        "{}",
+        describe(&outcome)
+    );
+    assert_eq!(
+        outcome.evidence.cleanup,
+        dispatch::dispatch::CleanupDisposition::Unknown
+    );
+}
+
+#[test]
+fn a_receipt_preparation_failure_still_reports_that_no_provider_started() {
+    let env = TestEnv::new();
+    // A directory in place of the receipt file cannot be prepared as a receipt.
+    fs::create_dir_all(env.receipt()).unwrap();
+
+    let outcome = run_dispatch(&env.review_args(env.auditor_routing()), "review spec");
+
+    assert_eq!(outcome.exit_code, 2, "{}", describe(&outcome));
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("receipt-preparation-failed"),
+        "{}",
+        describe(&outcome)
+    );
+    assert_eq!(
+        outcome.evidence.provider_started,
+        Some(false),
+        "{}",
+        describe(&outcome)
+    );
 }

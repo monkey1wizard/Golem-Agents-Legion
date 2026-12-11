@@ -666,6 +666,7 @@ pub(crate) fn merge_plain_region(
     }
 }
 
+// comment-lint-allow C3: the date below is an example input, not a change history.
 /// Strict `YYYY-MM-DD` format check: four digits, `-`, two digits, `-`, two
 /// digits, month in `01..=12`, day in `01..=31`. This validates shape, not
 /// full calendar correctness (e.g. `2026-02-30` passes) — sufficient for a
@@ -725,13 +726,11 @@ pub(crate) struct StageContents {
 /// Run `git` in `workdir`, returning the raw output (no trimming — callers
 /// that need blob bytes exactly must not lose a trailing newline).
 fn run_git(workdir: &Path, args: &[&str]) -> Result<std::process::Output, StateMergeError> {
-    Command::new("git")
-        .current_dir(workdir)
-        .args(args)
-        .output()
-        .map_err(|e| StateMergeError::GitSpawnFailed {
+    crate::commands::support::git::run_git_in(workdir, args).map_err(|e| {
+        StateMergeError::GitSpawnFailed {
             message: e.to_string(),
-        })
+        }
+    })
 }
 
 /// Independently verify a merge is in progress and that the unmerged path

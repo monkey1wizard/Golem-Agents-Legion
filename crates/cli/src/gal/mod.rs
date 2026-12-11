@@ -6,9 +6,9 @@
 //! may `use` a management-tree crate (projection / mcp / gal_engine / setup /
 //! gal_foundation).
 
+pub mod comment_gate;
 pub mod commit_msg;
 pub mod git_filters;
 pub mod naming_gate;
 pub mod render;
 pub mod skill_discovery;
-pub mod translation;

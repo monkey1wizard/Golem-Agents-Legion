@@ -270,12 +270,12 @@ fn ssh_smoke_receipt_target(
 /// real `config.json#executorRouting` (the plan's real-path-fidelity
 /// requirement is about the *dispatch code path*, not the model choice) — a
 /// stale default here surfaces as a visible `CALL_FAILED`/log entry, never a
-/// silent skip. Kept in sync manually; see `docs/workflows.md`.
+/// silent skip. Kept in sync manually.
 ///
 /// The synthetic routing sets no `effort` key, and agy rejects a base slug
 /// arriving without one, so any agy slug with a tiered model line (Gemini,
 /// GPT-OSS) must carry that tier as a suffix — confirmed against `agy models`'
-/// own slug column, medium tier, 2026-09-03:
+/// own slug column, medium tier:
 ///   gemini-3.8-flash-medium     (verified PASS)
 ///   claude-sonnet-4-6           (verified PASS — Claude Sonnet 4.6 has no
 ///                                 effort tiers under agy, so no suffix)
@@ -401,13 +401,13 @@ pub fn smoke_one_agent(
         ..Default::default()
     };
 
-    let attempt_token = super::dispatch::new_attempt_token();
+    let attempt_token = crate::commands::run_state::attempt_token::new_attempt_token();
     let attempt_context = AttemptContext {
         attempt_token: Some(attempt_token.clone()),
         ..AttemptContext::default()
     };
     let outcome = dispatch::run::run_dispatch_with_context(&args, &spec, Some(&attempt_context));
-    super::dispatch::capture_attempt_usage(
+    crate::commands::run_state::attempt_usage::capture_attempt_usage(
         &args.workdir,
         None,
         &attempt_token,
@@ -849,13 +849,13 @@ pub fn ssh_one_agent(
     };
     let spec = assemble_smoke_spec(executor, &remote_receipt, generated);
 
-    let attempt_token = super::dispatch::new_attempt_token();
+    let attempt_token = crate::commands::run_state::attempt_token::new_attempt_token();
     let attempt_context = AttemptContext {
         attempt_token: Some(attempt_token.clone()),
         ..AttemptContext::default()
     };
     let outcome = dispatch::run::run_dispatch_with_context(&args, &spec, Some(&attempt_context));
-    super::dispatch::capture_attempt_usage(
+    crate::commands::run_state::attempt_usage::capture_attempt_usage(
         &args.workdir,
         None,
         &attempt_token,

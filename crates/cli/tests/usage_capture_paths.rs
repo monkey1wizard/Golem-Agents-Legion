@@ -18,6 +18,9 @@ use std::process::{Command, Output, Stdio};
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
+mod common;
+
 /// Usage block the fake `agy` executor prints, in the form the agy parser maps.
 const AGY_USAGE: &str = r#"{"conversation_id":"176f1141-b606-47aa-a47b-76f2a6147623","status":"SUCCESS","usage":{"input_tokens":120,"output_tokens":30,"thinking_tokens":5,"cache_read_tokens":40,"total_tokens":150}}"#;
 
@@ -86,9 +89,9 @@ impl Harness {
     }
 
     fn gal(&self, cwd: &Path, args: &[&str], stdin_text: Option<&str>) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gal"));
+        let mut command = common::gal_command!(args[0]);
         command
-            .args(args)
+            .args(&args[1..])
             .current_dir(cwd)
             .env("HOME", self.home.path())
             .env("USERPROFILE", self.home.path())
@@ -401,8 +404,8 @@ impl ReviewRepo {
     }
 
     fn gal(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
-            .args(args)
+        common::gal_command!(args[0])
+            .args(&args[1..])
             .current_dir(self.root())
             .env("HOME", self.home.path())
             .env("USERPROFILE", self.home.path())

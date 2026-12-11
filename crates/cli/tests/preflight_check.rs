@@ -5,7 +5,6 @@ use std::process::Command;
 use tempfile::{tempdir, TempDir};
 
 mod common;
-use common::test_gal_exe;
 
 fn tid(n: u32) -> String {
     format!("T-{n:02}")
@@ -73,9 +72,8 @@ impl PinHistoryFixture {
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
-        Command::new(test_gal_exe())
+        common::gal_command!("pipeline-preflight")
             .current_dir(self.repo.path())
-            .arg("pipeline-preflight")
             .arg(&self.prompt)
             .args(args)
             .output()
@@ -229,9 +227,8 @@ fn write_plan_and_state(repo: &Path, name: &str, prompt_text: &str) -> (PathBuf,
 }
 
 fn run_preflight(repo: &Path, prompt_path: &Path, receipt_path: &Path) -> (i32, String) {
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("pipeline-preflight")
         .current_dir(repo)
-        .args(["pipeline-preflight"])
         .arg(prompt_path)
         .args(["--receipt"])
         .arg(receipt_path)
@@ -303,10 +300,9 @@ fn canonical_freeze_accepts_contamination_and_rejects_invalid_files() {
 }
 
 fn run_preflight_after_recovery(repo: &Path, prompt_path: &Path, receipt_path: &Path) -> String {
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("pipeline-preflight")
         .current_dir(repo)
         .env("GAL_ENTRY_RECOVERY", "merged")
-        .args(["pipeline-preflight"])
         .arg(prompt_path)
         .args(["--receipt"])
         .arg(receipt_path)
@@ -321,9 +317,8 @@ fn run_preflight_after_recovery(repo: &Path, prompt_path: &Path, receipt_path: &
 }
 
 fn run_prompt_check(repo: &Path, prompt_path: &Path) -> std::process::Output {
-    Command::new(test_gal_exe())
+    common::gal_command!("prompt-check")
         .current_dir(repo)
-        .args(["prompt-check"])
         .arg(prompt_path)
         .output()
         .expect("failed to execute gal binary")
@@ -351,9 +346,9 @@ fn run_preflight_argument(
     prompt_argument: &str,
     receipt_path: &Path,
 ) -> std::process::Output {
-    Command::new(test_gal_exe())
+    common::gal_command!("pipeline-preflight")
         .current_dir(repo)
-        .args(["pipeline-preflight", prompt_argument, "--receipt"])
+        .args([prompt_argument, "--receipt"])
         .arg(receipt_path)
         .output()
         .expect("failed to execute gal binary")
@@ -409,9 +404,9 @@ fn terminal_reverify_receipt_path(repo: &Path, slug: &str) -> PathBuf {
 }
 
 fn run_terminal_reverify(repo: &Path, prompt_path: &Path) -> (i32, String) {
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("pipeline-preflight")
         .current_dir(repo)
-        .args(["pipeline-preflight", "--terminal-reverify"])
+        .args(["--terminal-reverify"])
         .arg(prompt_path)
         .output()
         .expect("failed to execute gal binary");
@@ -424,17 +419,17 @@ fn run_terminal_reverify(repo: &Path, prompt_path: &Path) -> (i32, String) {
 }
 
 fn run_terminal_reverify_argument(repo: &Path, prompt_argument: &str) -> std::process::Output {
-    Command::new(test_gal_exe())
+    common::gal_command!("pipeline-preflight")
         .current_dir(repo)
-        .args(["pipeline-preflight", "--terminal-reverify", prompt_argument])
+        .args(["--terminal-reverify", prompt_argument])
         .output()
         .expect("failed to execute gal binary")
 }
 
 fn run_terminal_reverify_output(repo: &Path, prompt_path: &Path) -> std::process::Output {
-    Command::new(test_gal_exe())
+    common::gal_command!("pipeline-preflight")
         .current_dir(repo)
-        .args(["pipeline-preflight", "--terminal-reverify"])
+        .args(["--terminal-reverify"])
         .arg(prompt_path)
         .output()
         .expect("failed to execute gal binary")
@@ -856,9 +851,8 @@ fn run_preflight_output(
     prompt_path: &Path,
     receipt_path: &Path,
 ) -> std::process::Output {
-    Command::new(test_gal_exe())
+    common::gal_command!("pipeline-preflight")
         .current_dir(repo)
-        .args(["pipeline-preflight"])
         .arg(prompt_path)
         .args(["--receipt"])
         .arg(receipt_path)
@@ -1170,4 +1164,398 @@ fn merge_conflict_aborts_and_restores_linked_worktree_state() {
         "linked value\n"
     );
     assert!(!prompt_path.exists());
+}
+
+fn host_mode_plan() -> String {
+    let task = tid(1);
+    let test_plan = format!("TP-{:02}", 1);
+    format!(
+        "# Contract\n\n## Requirements\n\n- [ ] R1 behavior\n\n## Status\n\nWorkflow: IMPLEMENT\nCurrent Task: {task}\n\n## Tasks\n\n- [ ] {task} behavior\n  - **Verification Impact**: `{{\"contract_docs\":false,\"code_logic\":true,\"cli_surface\":false,\"cross_boundary\":false}}`\n  - **Files**: `product.json`: see `helper`\n  - **Change**: Verify `unrelated.json`.\n  - **Acceptance**: Assertion holds.\n\n## Test Plan\n\n| ID | Type | Description | Covers | Criteria |\n| --- | --- | --- | --- | --- |\n| {test_plan} | unit | Behavior | {task} | [{{\"criterion_id\":\"behavior\",\"requirements\":[\"R1\"],\"gate_id\":\"verification\",\"pass_condition\":\"works\",\"source_kind\":\"test\",\"target\":null,\"security\":null}}] |\n\n## Verification Map\n\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {task} | unit | `cargo test` | pass | TESTER | output |\n\n## Test Results\n\n## Review Results\n\n### Architecture Review\nCLEAR\n### Business Review\nNot requested.\n### Design Review\nNot requested.\n### Engineering Review\nCLEAR\n\n<!-- ENG_REVIEW: CLEAR -->\n"
+    )
+}
+
+fn host_mode_repo(plan: &str) -> (TempDir, PathBuf) {
+    let repo = create_temp_repo();
+    std::fs::write(repo.path().join(".gitignore"), ".dev/\n").unwrap();
+    std::fs::write(repo.path().join("product.json"), "behavior\n").unwrap();
+    let (prompt, _) = write_plan_and_state(repo.path(), "host-mode", plan);
+    std::fs::write(repo.path().join(".dev/plans/host-mode.md"), plan).unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-qm", "fixture"]);
+    (repo, prompt)
+}
+
+fn run_host_preflight(repo: &Path, prompt: &Path, args: &[&str]) -> std::process::Output {
+    common::gal_command!("pipeline-preflight")
+        .current_dir(repo)
+        .arg(prompt)
+        .args(args)
+        .output()
+        .expect("failed to execute gal binary")
+}
+
+fn canonical_host_receipt(repo: &Path) -> PathBuf {
+    repo.join(".dev/pipeline/host-mode/preflight.receipt.md")
+}
+
+#[test]
+fn host_mode_defaults_follow_host() {
+    let cases: [(&str, &[&str], &str); 3] = [
+        ("claude", &[], "thin"),
+        ("codex", &[], "strict"),
+        ("claude", &["--host-mode", "strict"], "strict"),
+    ];
+    for (host, extra, expected) in cases {
+        let (repo, prompt) = host_mode_repo(&host_mode_plan());
+        let mut args = vec!["--host", host, "--dispatch", "host-subagent"];
+        args.extend_from_slice(extra);
+        let output = run_host_preflight(repo.path(), &prompt, &args);
+        assert!(
+            output.status.success(),
+            "{host} {extra:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt = std::fs::read_to_string(canonical_host_receipt(repo.path())).unwrap();
+        assert!(
+            receipt
+                .lines()
+                .any(|line| line == format!("host_mode: {expected}")),
+            "{host} {extra:?}: {receipt}"
+        );
+    }
+}
+
+#[test]
+fn host_mode_usage_errors() {
+    let (repo, prompt) = host_mode_repo(&host_mode_plan());
+    let usage = Some(64);
+    let output = run_host_preflight(
+        repo.path(),
+        &prompt,
+        &["--host", "claude", "--host-mode", "thin"],
+    );
+    assert_eq!(output.status.code(), usage);
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("--host-mode requires --dispatch host-subagent"));
+
+    let output = run_host_preflight(
+        repo.path(),
+        &prompt,
+        &[
+            "--host",
+            "codex",
+            "--dispatch",
+            "host-subagent",
+            "--host-mode",
+            "thin",
+        ],
+    );
+    assert_eq!(output.status.code(), usage);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("supported only for --host claude"));
+
+    std::fs::create_dir_all(canonical_host_receipt(repo.path()).parent().unwrap()).unwrap();
+    std::fs::write(
+        canonical_host_receipt(repo.path()),
+        "host: claude\ndispatch_mode: host-subagent\nrun_id: 1794990648-31668\nhost_mode: thin\n",
+    )
+    .unwrap();
+    let output = run_host_preflight(
+        repo.path(),
+        &prompt,
+        &[
+            "--host",
+            "claude",
+            "--dispatch",
+            "host-subagent",
+            "--host-mode",
+            "strict",
+        ],
+    );
+    assert_eq!(output.status.code(), usage);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("host mode switch"));
+}
+
+#[test]
+fn failed_preflight_strips_host_mode() {
+    let (repo, prompt) = host_mode_repo("# Plan\n\nNo tasks yet.\n");
+    let _ = run_host_preflight(
+        repo.path(),
+        &prompt,
+        &["--host", "claude", "--dispatch", "host-subagent"],
+    );
+    let receipt = std::fs::read_to_string(canonical_host_receipt(repo.path())).unwrap();
+    assert!(
+        !receipt.lines().any(|line| line.starts_with("host_mode: ")),
+        "{receipt}"
+    );
+}
+
+const HOST_MODE_SWITCH: &str = "host mode switch needs a new run_id and a fresh preflight";
+
+fn preflight_host_mode(
+    repo: &Path,
+    prompt: &Path,
+    host: &str,
+    extra: &[&str],
+) -> std::process::Output {
+    let mut args = vec!["--host", host, "--dispatch", "host-subagent"];
+    args.extend_from_slice(extra);
+    run_host_preflight(repo, prompt, &args)
+}
+
+fn assert_preflight_passes(output: &std::process::Output) {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_switch_refused(output: &std::process::Output) {
+    assert_eq!(output.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(HOST_MODE_SWITCH));
+}
+
+fn receipt_line(repo: &Path, prefix: &str) -> Option<String> {
+    std::fs::read_to_string(canonical_host_receipt(repo))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix).map(str::to_owned))
+}
+
+fn started_host_mode_run(extra: &[&str]) -> (TempDir, PathBuf, String) {
+    let (repo, prompt) = host_mode_repo(&host_mode_plan());
+    assert_preflight_passes(&preflight_host_mode(repo.path(), &prompt, "claude", extra));
+    let run = receipt_line(repo.path(), "run_id: ").expect("run_id");
+    (repo, prompt, run)
+}
+
+/// Turns a real strict receipt into the shape written before `host_mode` existed.
+fn drop_host_mode_line(repo: &Path) {
+    let path = canonical_host_receipt(repo);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.starts_with("host_mode: "))
+        .collect();
+    std::fs::write(path, kept.join("\n") + "\n").unwrap();
+    assert_eq!(receipt_line(repo, "host_mode: "), None);
+}
+
+fn assert_resumed_as(repo: &Path, run: &str, mode: &str) {
+    assert_eq!(receipt_line(repo, "run_id: ").as_deref(), Some(run));
+    assert_eq!(receipt_line(repo, "host_mode: ").as_deref(), Some(mode));
+}
+
+#[test]
+fn host_mode_flagless_resume_of_a_legacy_receipt_stays_strict() {
+    let (repo, prompt, run) = started_host_mode_run(&["--host-mode", "strict"]);
+    drop_host_mode_line(repo.path());
+    assert_preflight_passes(&preflight_host_mode(repo.path(), &prompt, "claude", &[]));
+    assert_resumed_as(repo.path(), &run, "strict");
+}
+
+#[test]
+fn host_mode_flagless_resume_keeps_an_explicit_strict_pin() {
+    let (repo, prompt, run) = started_host_mode_run(&["--host-mode", "strict"]);
+    for _ in 0..2 {
+        assert_preflight_passes(&preflight_host_mode(repo.path(), &prompt, "claude", &[]));
+        assert_resumed_as(repo.path(), &run, "strict");
+    }
+}
+
+#[test]
+fn host_mode_explicit_flag_equal_to_the_receipt_is_accepted() {
+    for mode in ["thin", "strict"] {
+        let flag = ["--host-mode", mode];
+        let (repo, prompt, run) = started_host_mode_run(&flag);
+        assert_preflight_passes(&preflight_host_mode(repo.path(), &prompt, "claude", &flag));
+        assert_resumed_as(repo.path(), &run, mode);
+    }
+}
+
+#[test]
+fn host_mode_explicit_differing_flag_is_refused() {
+    for (started, requested) in [("thin", "strict"), ("strict", "thin")] {
+        let (repo, prompt, _) = started_host_mode_run(&["--host-mode", started]);
+        let before = std::fs::read(canonical_host_receipt(repo.path())).unwrap();
+        assert_switch_refused(&preflight_host_mode(
+            repo.path(),
+            &prompt,
+            "claude",
+            &["--host-mode", requested],
+        ));
+        assert_eq!(
+            std::fs::read(canonical_host_receipt(repo.path())).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
+fn host_mode_inherited_thin_does_not_follow_a_host_change() {
+    let (repo, prompt, _) = started_host_mode_run(&[]);
+    assert_switch_refused(&preflight_host_mode(repo.path(), &prompt, "codex", &[]));
+    assert_eq!(
+        receipt_line(repo.path(), "host: ").as_deref(),
+        Some("claude")
+    );
+}
+
+#[test]
+fn host_mode_new_run_without_the_flag_takes_the_host_default() {
+    let (repo, prompt) = host_mode_repo(&host_mode_plan());
+    std::fs::create_dir_all(canonical_host_receipt(repo.path()).parent().unwrap()).unwrap();
+    assert!(!canonical_host_receipt(repo.path()).exists());
+    assert_preflight_passes(&preflight_host_mode(repo.path(), &prompt, "claude", &[]));
+    assert_eq!(
+        receipt_line(repo.path(), "host_mode: ").as_deref(),
+        Some("thin")
+    );
+}
+
+#[test]
+fn host_mode_survives_a_failed_preflight_of_the_same_run() {
+    for legacy in [false, true] {
+        let (repo, prompt, run) = started_host_mode_run(&["--host-mode", "strict"]);
+        if legacy {
+            drop_host_mode_line(repo.path());
+        }
+        let valid = std::fs::read_to_string(&prompt).unwrap();
+        std::fs::write(
+            &prompt,
+            valid.replace("## Verification Map", "## Removed Map"),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let failed = preflight_host_mode(repo.path(), &prompt, "claude", &[]);
+            assert_eq!(failed.status.code(), Some(1));
+            assert_eq!(receipt_line(repo.path(), "dispatch_mode: "), None);
+            assert_resumed_as(repo.path(), &run, "strict");
+        }
+        assert_switch_refused(&preflight_host_mode(
+            repo.path(),
+            &prompt,
+            "claude",
+            &["--host-mode", "thin"],
+        ));
+        std::fs::write(&prompt, valid).unwrap();
+        assert_preflight_passes(&preflight_host_mode(repo.path(), &prompt, "claude", &[]));
+        assert_resumed_as(repo.path(), &run, "strict");
+    }
+}
+
+#[test]
+fn host_mode_terminal_reverify_keeps_the_receipt_mode() {
+    for legacy in [false, true] {
+        let (repo, prompt, _) = started_host_mode_run(&["--host-mode", "strict"]);
+        if legacy {
+            drop_host_mode_line(repo.path());
+        }
+        let before = std::fs::read(canonical_host_receipt(repo.path())).unwrap();
+        let task = tid(1);
+        let done = std::fs::read_to_string(&prompt)
+            .unwrap()
+            .replace("Workflow: IMPLEMENT", "Workflow: DONE")
+            .replace(&format!("Current Task: {task}"), "Current Task: \u{2014}")
+            .replace(&format!("- [ ] {task}"), &format!("- [x] {task}"));
+        std::fs::write(&prompt, done).unwrap();
+        let reverify = |extra: &[&str]| {
+            let mut args = vec!["--terminal-reverify"];
+            args.extend_from_slice(extra);
+            preflight_host_mode(repo.path(), &prompt, "claude", &args)
+        };
+        assert_preflight_passes(&reverify(&[]));
+        assert_preflight_passes(&reverify(&["--host-mode", "strict"]));
+        assert_switch_refused(&reverify(&["--host-mode", "thin"]));
+        assert_eq!(
+            std::fs::read(canonical_host_receipt(repo.path())).unwrap(),
+            before
+        );
+    }
+}
+
+/// PATH with every directory that holds `name` removed, so the host check cannot find it.
+fn path_without(name: &str) -> std::ffi::OsString {
+    let original = std::env::var_os("PATH").unwrap_or_default();
+    let kept: Vec<PathBuf> = std::env::split_paths(&original)
+        .filter(|dir| !dir.join(name).is_file() && !dir.join(format!("{name}.exe")).is_file())
+        .collect();
+    std::env::join_paths(kept).unwrap()
+}
+
+/// PATH with a directory holding a stand-in `name` executable placed first.
+fn path_with_stub(name: &str, stub_dir: &Path) -> std::ffi::OsString {
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    std::fs::write(stub_dir.join(file), b"").unwrap();
+    let mut dirs = vec![stub_dir.to_path_buf()];
+    dirs.extend(std::env::split_paths(&path_without(name)));
+    std::env::join_paths(dirs).unwrap()
+}
+
+fn run_host_check_preflight(
+    repo: &Path,
+    prompt: &Path,
+    host: &str,
+    path: &std::ffi::OsStr,
+    agy_signal: Option<&str>,
+) -> (Option<i32>, String) {
+    let mut command = common::gal_command!("pipeline-preflight");
+    command
+        .current_dir(repo)
+        .arg(prompt)
+        .args(["--host", host, "--dispatch", "host-subagent"])
+        .env("PATH", path)
+        .env_remove("ANTIGRAVITY_LS_VERSION");
+    if let Some(signal) = agy_signal {
+        command.env("ANTIGRAVITY_LS_VERSION", signal);
+    }
+    let output = command.output().expect("failed to execute gal binary");
+    let receipt = std::fs::read_to_string(canonical_host_receipt(repo)).unwrap_or_default();
+    (output.status.code(), receipt)
+}
+
+#[test]
+fn preflight_agy_signal_gate_runs_through_the_command() {
+    for (signal, expected) in [
+        (None, "fail"),
+        (Some("app-1"), "fail"),
+        (Some("cli-1.5.22"), "pass"),
+    ] {
+        let (repo, prompt) = host_mode_repo(&host_mode_plan());
+        let stubs = tempdir().unwrap();
+        let path = path_with_stub("agy", stubs.path());
+        let (code, receipt) = run_host_check_preflight(repo.path(), &prompt, "agy", &path, signal);
+        assert!(
+            receipt.contains(&format!("| host-agy-signal | {expected} |")),
+            "{signal:?}: {receipt}"
+        );
+        assert!(
+            receipt.contains("| host-executable | pass |"),
+            "{signal:?}: {receipt}"
+        );
+        assert_eq!(code == Some(0), expected == "pass", "{signal:?}: {receipt}");
+    }
+}
+
+#[test]
+fn preflight_host_executable_gate_runs_through_the_command() {
+    let (repo, prompt) = host_mode_repo(&host_mode_plan());
+    let path = path_without("opencode");
+    let (code, receipt) = run_host_check_preflight(repo.path(), &prompt, "opencode", &path, None);
+    assert!(receipt.contains("| host-executable | fail |"), "{receipt}");
+    assert_ne!(code, Some(0), "{receipt}");
+
+    let (repo, prompt) = host_mode_repo(&host_mode_plan());
+    let stubs = tempdir().unwrap();
+    let path = path_with_stub("opencode", stubs.path());
+    let (code, receipt) = run_host_check_preflight(repo.path(), &prompt, "opencode", &path, None);
+    assert!(receipt.contains("| host-executable | pass |"), "{receipt}");
+    assert_eq!(code, Some(0), "{receipt}");
 }

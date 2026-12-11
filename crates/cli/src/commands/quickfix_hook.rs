@@ -12,14 +12,14 @@
 //! stored one, nothing changed since the previous check and the stop is allowed
 //! without running any check.
 
-use super::quickfix_check::{load_quickfix_config, run_git, run_git_env};
+use super::quickfix_check::load_quickfix_config;
 use super::quickfix_run::{open_attempt, OpenOutcome};
+use crate::commands::support::git::{run_git, run_git_env};
 use gal_engine::ExitCode;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_SESSION_NAME: usize = 64;
@@ -151,11 +151,7 @@ fn session_stem(session_id: &str) -> String {
 }
 
 fn unique_suffix() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("{}-{nanos}", std::process::id())
+    crate::commands::support::clock::make_unique_suffix()
 }
 
 fn is_object_id(text: &str) -> bool {

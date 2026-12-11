@@ -24,6 +24,8 @@ status: stable
 
 例如，GAL 儲存庫宣告 `"paths": ["README.md"]` 與 `"command": ["node tools/writing/check.mjs --required"]`。其他儲存庫可以宣告任何格式的合格文件。設定變更本身必須執行完整驗證。只有相同設定存在於可信任的基底、整合分支版本與目前版本時，文件路由才適用。缺少證據、混合或未涵蓋的變更、未提交的變更及其他無法證明符合資格的情況，仍使用完整驗證。快速修正仍使用完整的 `command` 清單。
 
+同一區塊可選擇加入 `pathChecks` 陣列，為沒有任何 Cargo 目標編譯、也不是文件的變更路徑宣告檢查。每一項都有非空的 `paths` 與 `command` 陣列，並可加入 `os` 陣列，值為 `windows`、`linux` 或 `macos`。路徑與指令的規則與 `documentation` 相同。每個文件檢查與路徑檢查的指令，都會從 `GAL_TEST_RUN_BASE` 與 `GAL_TEST_RUN_HEAD` 取得該次執行的差異範圍，所以比對版本的檢查在每台機器上都讀到同一段差異。只有在該次執行有 base 時，才會設定 `GAL_TEST_RUN_BASE`。test unit 不能啟動 shell，所以指令以 `cmd`、`powershell`、`pwsh`、`sh`、`bash`、`zsh` 或 `.cmd`、`.bat`、`.ps1` 檔案開頭的項目會視為格式錯誤。需要 shell 的檢查改由腳本啟動 shell，例如 GAL 儲存庫的 `node packaging/check-scripts.mjs install-sh`。當某一項涵蓋變更路徑時，`gal test-run` 會把它的指令當成 unit 執行，不再回報 `unclassified-path`。在 `os` 以外的平台上，該路徑改為記錄一則說明。release 會在每個平台執行屬於該平台的檢查。`gal test-run` 從該次執行的 head 版本讀取這個陣列。格式錯誤的項目會回報 scope gap。若會執行的項目涵蓋 `tools/writing/` 下所有變更檔案，檢查工具的測試會在同一次執行中執行，文件檢查也會一併執行。例如，GAL 儲存庫宣告了 `tools/writing/` 的 `node --test` 測試，以及安裝腳本的語法檢查。
+
 ## 本機設定檔 (config.json)
 
 GAL 的本機設定集中在 `~/.gal/config/config.json`。這些設定值僅屬於當前機器，請勿將本機設定值寫入任何受追蹤的文件、指令範本或原始碼檔案。已知設定鍵包含 `galSkills`、`memoryHarvest`、`executorRouting` 與 `hostSubagentModels`。勤務時間的行為不是 `config.json` 的物件。代理程式在本機設定啟用時，會套用 [working-hours.md](../../../plugins/gal-core/conventions/working-hours.md) 所描述的值。`crates/` 底下沒有任何 crate 會讀取這些值。GAL 會從各執行環境自身的設定偵測外掛註冊狀態。既有的 `pluginMode` 屬性已退役且會忽略，`gal doctor` 會將它列為過時鍵。`schemaVersion` 屬於 `plugins.lock.json`，不屬於 `config.json`。`enabledPlugins` 是 GitHub Copilot 自身 `settings.json` 的設定，GAL 會將它作為註冊依據讀取。

@@ -150,7 +150,7 @@ GAL transforms role definitions from `*.agent.md` into runtime-native agent or s
 | Claude Code | `agents/<name>.md` in the canonical root, with frontmatter limited to Claude keys and `tools` mapped to Claude names | `~/.gal/plugins/gal/agents/` | Loaded as plugin subagents. The canonical render does not apply the orchestrated-only list to this tree. |
 | OpenAI Codex | Flat `*.toml` without nested tables | `~/.codex/agents/<name>.toml` | Codex TOML subagents (`crates/projection/src/codex_agent.rs`). Orchestrated-only roles are skipped. |
 | Google Antigravity | Projected skills | `~/.gemini/antigravity-cli/skills/` | Skill directories only. Agents stay in the canonical root as `agy-agents/<name>.agent.md`, and no projection writes agent files here. Native agent support is unverified. |
-| opencode | `<name>.md` with `mode: subagent` front matter | `~/.config/opencode/agents/<name>.md` | Rendered via `render_opencode_agent`. |
+| opencode | `<name>.md` with `mode: subagent` front matter | `~/.config/opencode/agents/<name>.md` | Rendered via `render_opencode_agent`. Orchestrated-only roles are skipped. |
 | GitHub Copilot | `*.agent.md` mapped to Claude tool names | `~/.copilot/agents/<name>.agent.md` | Fallback files are projected unless GAL confirms plugin registration. Orchestrated-only roles are skipped. Command skills remain projected. |
 
 GAL detects registration from Copilot's `enabledPlugins` setting. Confirmed registration makes the plugin own agents. Missing or uncertain registration keeps fallback agents available. Uncertain evidence produces a warning. Registration changes take effect on the next refresh, and GAL only prunes or restores GAL-owned fallback files. User-owned collisions are preserved.

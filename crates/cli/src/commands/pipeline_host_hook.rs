@@ -1,11 +1,9 @@
 //! Bounded Codex host-hook bootstrap handshake.
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_EVENT: usize = 1024 * 1024;
@@ -18,13 +16,10 @@ const GRANT_TTL: u64 = 30;
 const MAX_STOPS: u64 = 3;
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    pipeline::usage::digest_bytes(bytes)
 }
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    crate::commands::support::clock::read_unix_seconds()
 }
 fn safe(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str)

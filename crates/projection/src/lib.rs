@@ -625,6 +625,16 @@ fn update_skills(ctx: &SkillContext, report: &mut ProjectionReport) -> Result<()
     }
 
     let opencode_agents = ctx.opencode_root().join("agents");
+    for role in ORCHESTRATED_ONLY_GOLEM_NAMES {
+        let stale = opencode_agents.join(format!("{role}.md"));
+        if !registry.is_managed(&stale) || !stale.is_file() {
+            continue;
+        }
+        if !ctx.opts.dry_run {
+            fs::remove_file(&stale)?;
+        }
+        report.removed_paths.push(stale);
+    }
     let mut opencode_agent_names: Vec<String> = Vec::new();
     for agent_path in &agent_paths {
         let raw = fs::read_to_string(agent_path)?;
@@ -634,6 +644,9 @@ fn update_skills(ctx: &SkillContext, report: &mut ProjectionReport) -> Result<()
             .and_then(OsStr::to_str)
             .unwrap_or("agent")
             .trim_end_matches(".agent");
+        if ORCHESTRATED_ONLY_GOLEM_NAMES.contains(&name) {
+            continue;
+        }
         let fname = format!("{name}.md");
         let target = opencode_agents.join(&fname);
         let content = render_opencode_agent(name, &frontmatter, &strip_frontmatter(&raw));

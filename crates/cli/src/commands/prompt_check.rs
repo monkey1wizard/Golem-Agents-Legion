@@ -4,16 +4,26 @@
 //! consumed by pipeline/finalize tooling. Missing anchors are receipt-visible and
 //! exit non-zero. Not a public `/gal` command.
 
-use super::dispatch::resolve_receipt_path;
-use super::finalize_check::{CheckOutcome, CheckState, Receipt};
+use super::finalize_check::ReceiptExitCode;
+use super::support::verification_map::{anchor_outcome, non_fenced_lines, verification_map_checks};
 use gal_engine::ExitCode;
-use serde_json::Value;
+use pipeline::receipt::{CheckOutcome, CheckState, Receipt};
+use pipeline::support::receipt_path::resolve_receipt_path;
 use std::path::{Path, PathBuf};
 
 /// The largest prompt in bytes that prompt generation may produce.
 pub(crate) const PROMPT_GENERATION_LIMIT: usize = 262_144;
 /// The largest prompt in bytes that a pipeline may execute.
 pub(crate) const PROMPT_RUNTIME_LIMIT: usize = 1_048_576;
+
+/// The size in bytes that the generation limit counts: the immutable contract text of the prompt,
+/// without the run records that execution appends. A prompt that is not UTF-8 counts whole.
+pub(crate) fn generation_size_bytes(prompt: &[u8]) -> usize {
+    match std::str::from_utf8(prompt) {
+        Ok(text) => pipeline::task_spec::immutable_contract_text(text).len(),
+        Err(_) => prompt.len(),
+    }
+}
 
 /// The `prompt-size` row of a prompt of `bytes` bytes under `limit`. No format repair covers it,
 /// so a failed row belongs to the owner.
@@ -142,7 +152,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--assemble-dry-run" => assemble_dry_run = true,
             "--receipt" => {
                 let value = it.next().ok_or("--receipt requires a path")?;
-                super::dispatch::reject_tracked_receipt_path(
+                pipeline::support::receipt_path::reject_tracked_receipt_path(
                     value,
                     &std::env::current_dir().map_err(|e| e.to_string())?,
                 )?;
@@ -168,36 +178,6 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         receipt,
         assemble_dry_run,
     })
-}
-
-fn anchor_outcome(name: &str, passed: bool, summary: &str) -> CheckOutcome {
-    CheckOutcome {
-        name: name.to_string(),
-        command: None,
-        state: if passed {
-            CheckState::Pass
-        } else {
-            CheckState::Fail
-        },
-        summary: summary.to_string(),
-    }
-}
-
-/// Lines outside any fenced code block, so an anchor mentioned inside a fence or
-/// as an inline `code span` can no longer spoof-pass.
-fn non_fenced_lines(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut in_fence = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if !in_fence {
-            out.push(line);
-        }
-    }
-    out
 }
 
 fn has_heading(lines: &[&str], heading: &str) -> bool {
@@ -245,271 +225,6 @@ fn retired_marker_outcome(prompt_text: &str) -> CheckOutcome {
             "prompt does not carry a retired contract marker"
         },
     )
-}
-
-const VERIFICATION_LAYERS: [&str; 4] = ["contract-doc", "unit", "cli", "integration"];
-
-fn has_duplicate_impact_keys(json: &str) -> bool {
-    let bytes = json.as_bytes();
-    let mut index = 1;
-    let mut keys = std::collections::HashSet::new();
-    loop {
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
-        if bytes.get(index) == Some(&b'}') {
-            return false;
-        }
-        if bytes.get(index) != Some(&b'"') {
-            return false;
-        }
-        let start = index;
-        index += 1;
-        let mut escaped = false;
-        while let Some(byte) = bytes.get(index) {
-            index += 1;
-            if escaped {
-                escaped = false;
-            } else if *byte == b'\\' {
-                escaped = true;
-            } else if *byte == b'"' {
-                break;
-            }
-        }
-        let Ok(key) = serde_json::from_str::<String>(&json[start..index]) else {
-            return false;
-        };
-        if !keys.insert(key) {
-            return true;
-        }
-        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-            index += 1;
-        }
-        if bytes.get(index) != Some(&b':') {
-            return false;
-        }
-        index += 1;
-        let mut depth = 0usize;
-        let mut in_string = false;
-        escaped = false;
-        while let Some(byte) = bytes.get(index) {
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if *byte == b'\\' {
-                    escaped = true;
-                } else if *byte == b'"' {
-                    in_string = false;
-                }
-            } else {
-                match *byte {
-                    b'"' => in_string = true,
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' if depth > 0 => depth -= 1,
-                    b',' if depth == 0 => break,
-                    b'}' if depth == 0 => return false,
-                    _ => {}
-                }
-            }
-            index += 1;
-        }
-        if bytes.get(index) != Some(&b',') {
-            return false;
-        }
-        index += 1;
-    }
-}
-
-pub(crate) struct VerificationDeclarations<'a> {
-    pub(crate) tasks: Vec<(String, Vec<&'a str>)>,
-    pub(crate) map_rows: Vec<Vec<String>>,
-}
-
-/// Split one Verification Map row in a single left-to-right pass.
-/// A pipe is escaped when an odd number of consecutive backslashes precedes it.
-/// Cells keep their internal bytes and lose only outer whitespace.
-fn split_map_row(row: &str) -> Vec<String> {
-    let row = row.trim();
-    let row = row.strip_prefix('|').unwrap_or(row);
-    let mut cells = Vec::new();
-    let mut start = 0;
-    let mut backslashes = 0usize;
-    for (index, ch) in row.char_indices() {
-        match ch {
-            '\\' => backslashes += 1,
-            '|' => {
-                if backslashes % 2 == 0 {
-                    cells.push(row[start..index].trim().to_string());
-                    start = index + 1;
-                }
-                backslashes = 0;
-            }
-            _ => backslashes = 0,
-        }
-    }
-    let last = row[start..].trim();
-    if !last.is_empty() {
-        cells.push(last.to_string());
-    }
-    cells
-}
-
-pub(crate) fn verification_declarations(prompt_text: &str) -> VerificationDeclarations<'_> {
-    let lines = non_fenced_lines(prompt_text);
-    let mut tasks = Vec::<(String, Vec<&str>)>::new();
-    let mut current: Option<usize> = None;
-    let mut in_tasks = false;
-    let mut in_map = false;
-    let mut map_rows = Vec::<Vec<String>>::new();
-    for line in &lines {
-        let trimmed = line.trim();
-        if trimmed == "## Tasks" {
-            in_tasks = true;
-            in_map = false;
-            continue;
-        }
-        if trimmed == "## Verification Map" {
-            in_tasks = false;
-            in_map = true;
-            continue;
-        }
-        if trimmed.starts_with("## ") {
-            in_tasks = false;
-            in_map = false;
-            current = None;
-        }
-        if in_tasks {
-            if let Some(task) = pipeline::task_spec::parse_plan_task_bullet(line) {
-                tasks.push((task.id.to_string(), Vec::new()));
-                current = Some(tasks.len() - 1);
-            } else if let Some(index) = current {
-                tasks[index].1.push(line);
-            }
-        } else if in_map && trimmed.starts_with('|') {
-            let cells = split_map_row(trimmed);
-            if !cells.iter().all(|cell| {
-                cell.chars()
-                    .all(|ch| ch == '-' || ch == ':' || ch.is_whitespace())
-            }) {
-                map_rows.push(cells);
-            }
-        }
-    }
-
-    VerificationDeclarations { tasks, map_rows }
-}
-
-pub(crate) fn required_verification_layers(detail: &[&str]) -> Option<Vec<&'static str>> {
-    let impacts: Vec<_> = detail
-        .iter()
-        .filter_map(|line| {
-            line.trim()
-                .strip_prefix("- **Verification Impact**:")
-                .map(str::trim)
-        })
-        .collect();
-    if impacts.len() != 1 {
-        return None;
-    }
-    let json = impacts[0].trim_matches('`').trim();
-    let value: Value = serde_json::from_str(json).ok()?;
-    let object = value.as_object()?;
-    let fields = [
-        ("contract_docs", "contract-doc"),
-        ("code_logic", "unit"),
-        ("cli_surface", "cli"),
-        ("cross_boundary", "integration"),
-    ];
-    if has_duplicate_impact_keys(json)
-        || object.len() != fields.len()
-        || !fields
-            .iter()
-            .all(|(key, _)| object.get(*key).is_some_and(Value::is_boolean))
-    {
-        return None;
-    }
-    let required: Vec<_> = fields
-        .iter()
-        .filter_map(|(key, layer)| (object[*key] == Value::Bool(true)).then_some(*layer))
-        .collect();
-    (!required.is_empty()).then_some(required)
-}
-
-/// Validate task impact declarations and static Verification Map coverage.
-/// Proof commands are treated as opaque text and are never executed here.
-pub(crate) fn verification_map_checks(prompt_text: &str) -> Vec<CheckOutcome> {
-    let VerificationDeclarations { tasks, map_rows } = verification_declarations(prompt_text);
-    let mut outcomes = Vec::new();
-    if tasks.is_empty() {
-        return vec![anchor_outcome(
-            "verification-map",
-            false,
-            "no task was found in the `## Tasks` section",
-        )];
-    }
-    let headers = [
-        "Task",
-        "Layer",
-        "Proof Command",
-        "Expected",
-        "Producer",
-        "Evidence",
-    ];
-    let table_valid = map_rows
-        .first()
-        .is_some_and(|row| row.iter().map(String::as_str).eq(headers));
-    let rows = if table_valid { &map_rows[1..] } else { &[] };
-    let mut seen = std::collections::HashSet::new();
-    let mut malformed = !table_valid;
-    let task_ids: std::collections::HashSet<_> = tasks.iter().map(|(id, _)| id.as_str()).collect();
-    let mut coverage = std::collections::HashMap::<(String, String), usize>::new();
-    for row in rows {
-        if row.len() != 6 || row.iter().any(String::is_empty) || row[2].trim().is_empty() {
-            malformed = true;
-            continue;
-        }
-        if !task_ids.contains(row[0].as_str()) || !VERIFICATION_LAYERS.contains(&row[1].as_str()) {
-            malformed = true;
-            continue;
-        }
-        if !seen.insert((row[0].clone(), row[1].clone())) {
-            malformed = true;
-        }
-        *coverage
-            .entry((row[0].clone(), row[1].clone()))
-            .or_default() += 1;
-    }
-    for (task_id, detail) in tasks {
-        let required = required_verification_layers(&detail);
-        let valid_impact = required.is_some();
-        let required = required.unwrap_or_default();
-        let covered = valid_impact
-            && required.iter().all(|layer| {
-                coverage
-                    .get(&(task_id.clone(), (*layer).to_string()))
-                    .copied()
-                    == Some(1)
-            });
-        outcomes.push(anchor_outcome(
-            &format!("verification-impact-{task_id}"),
-            valid_impact,
-            if valid_impact {
-                "one valid Verification Impact object is present"
-            } else {
-                "requires exactly one JSON object with four Boolean flags and at least one true"
-            },
-        ));
-        outcomes.push(anchor_outcome(
-            &format!("verification-map-{task_id}"),
-            covered && !malformed,
-            if covered && !malformed {
-                "all required layers have one valid map row"
-            } else {
-                "Verification Map is malformed, duplicated, or missing required task/layer coverage"
-            },
-        ));
-    }
-    outcomes
 }
 
 pub(crate) fn run_checks(prompt_text: &str) -> Vec<CheckOutcome> {
@@ -615,17 +330,17 @@ pub(crate) fn criterion_source_parity(prompt_text: &str, prompt: &Path) -> Optio
             + ".md",
     );
     let source_text = std::fs::read_to_string(&source);
-    if !super::test_plan_table::has_criteria_column(prompt_text)
+    if !pipeline::receipt::test_plan_table::has_criteria_column(prompt_text)
         && !source_text
             .as_ref()
-            .is_ok_and(|text| super::test_plan_table::has_criteria_column(text))
+            .is_ok_and(|text| pipeline::receipt::test_plan_table::has_criteria_column(text))
     {
         return None;
     }
     let result = (|| {
         let source_text = source_text.map_err(|error| format!("{}: {error}", source.display()))?;
         let parse = |text: &str, path: &Path| {
-            super::test_plan_table::parse_criterion_contract(text)
+            pipeline::receipt::test_plan_table::parse_criterion_contract(text)
                 .map_err(|error| format!("{}: {error}", path.display()))?
                 .ok_or_else(|| format!("{}: missing Criteria column", path.display()))
         };
@@ -681,9 +396,10 @@ pub(crate) fn cmd_prompt_check(args: &[String]) -> ExitCode {
     }
 
     let raw = std::fs::read(&parsed.prompt).unwrap_or_default();
+    let generation_bytes = generation_size_bytes(&raw);
     let prompt_text = String::from_utf8(raw.clone()).unwrap_or_default();
     let mut checks = run_checks(&prompt_text);
-    checks.push(prompt_size_check(raw.len(), PROMPT_GENERATION_LIMIT));
+    checks.push(prompt_size_check(generation_bytes, PROMPT_GENERATION_LIMIT));
     if let Some(check) = criterion_source_parity(&prompt_text, &parsed.prompt) {
         checks.push(check);
     }
@@ -692,12 +408,12 @@ pub(crate) fn cmd_prompt_check(args: &[String]) -> ExitCode {
     }
     let receipt = Receipt { checks };
 
-    let body = match super::finalize_check::receipt_envelope(None, Some(&parsed.prompt)) {
+    let body = match super::report_capture::receipt_envelope(None, Some(&parsed.prompt)) {
         Ok(envelope) => {
             let rendered = format!(
                 "{}{}",
                 render_receipt(&receipt),
-                super::finalize_check::render_repair_dispositions_for_target(
+                super::finalize_check::render_repair_dispositions_for_target_with(
                     &receipt.checks,
                     "prompt",
                     if parsed.assemble_dry_run {
@@ -707,7 +423,8 @@ pub(crate) fn cmd_prompt_check(args: &[String]) -> ExitCode {
                     },
                     &parsed.prompt,
                     &raw,
-                    None
+                    None,
+                    Some(&|check, bytes, _target| repair_check_passes(check, bytes))
                 )
             );
             match super::finalize_check::bind_receipt(rendered, &envelope) {
@@ -728,7 +445,7 @@ pub(crate) fn cmd_prompt_check(args: &[String]) -> ExitCode {
         "default",
         &parsed.receipt,
         &body,
-        super::dispatch::resolve_scope(&parsed.prompt)
+        crate::commands::run_state::plan_input::resolve_scope(&parsed.prompt)
             .ok()
             .as_deref(),
         || {
@@ -760,8 +477,69 @@ pub(crate) fn cmd_prompt_check(args: &[String]) -> ExitCode {
     receipt.exit_code()
 }
 
+/// Rerun the prompt gate's own check on candidate bytes for the format repair. `false` when the bytes are
+/// not UTF-8 or the check is not one this gate repairs.
+pub(crate) fn repair_check_passes(check: &str, bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    run_checks(text)
+        .into_iter()
+        .find(|outcome| outcome.name == check)
+        .is_some_and(|outcome| outcome.state == CheckState::Pass)
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::commands::support::verification_map::verification_declarations;
+
+    #[test]
+    fn the_generation_limit_counts_the_contract_text_and_not_the_run_records() {
+        let records = "- a recorded test line
+"
+        .repeat(12_000);
+        let prompt = format!(
+            "# Prompt
+
+## Goal
+Ship it.
+
+## Test Results
+
+{records}"
+        );
+        assert!(
+            prompt.len() > super::PROMPT_GENERATION_LIMIT,
+            "{}",
+            prompt.len()
+        );
+        let counted = super::generation_size_bytes(prompt.as_bytes());
+        assert!(counted < 1_000, "{counted}");
+        let check = super::prompt_size_check(counted, super::PROMPT_GENERATION_LIMIT);
+        assert_eq!(check.state, super::CheckState::Pass, "{}", check.summary);
+    }
+
+    #[test]
+    fn a_contract_text_over_the_generation_limit_still_fails() {
+        let body = "a requirement line
+"
+        .repeat(14_000);
+        let prompt = format!(
+            "# Prompt
+
+## Goal
+{body}
+## Test Results
+
+record
+"
+        );
+        let counted = super::generation_size_bytes(prompt.as_bytes());
+        assert!(counted > super::PROMPT_GENERATION_LIMIT, "{counted}");
+        let check = super::prompt_size_check(counted, super::PROMPT_GENERATION_LIMIT);
+        assert_eq!(check.state, super::CheckState::Fail);
+    }
+
     #[test]
     fn unified_prompt_size_rows_pass_at_each_limit_and_fail_one_byte_over() {
         for limit in [super::PROMPT_GENERATION_LIMIT, super::PROMPT_RUNTIME_LIMIT] {
@@ -838,7 +616,7 @@ mod tests {
             ];
             for (name, gate, extra, limit) in gates {
                 for (size, state) in [(limit, "pass"), (limit + 1, "fail")] {
-                    let mut body = String::from("# Size\n\n");
+                    let mut body = String::from("# Size\n");
                     body.push_str(&"x".repeat(size - body.len()));
                     std::fs::write(prompt, &body).unwrap();
                     let receipt = format!("{name}-{size}.receipt.md");
@@ -874,6 +652,65 @@ mod tests {
                     );
                 }
             }
+        });
+        std::env::set_current_dir(old).unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn prompt_check_passes_a_prompt_whose_run_records_alone_exceed_the_generation_limit() {
+        let _guard = crate::commands::ENV_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=no-hooks-here",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        std::fs::create_dir_all(root.join(".dev/plans")).unwrap();
+        let old = std::env::current_dir().unwrap();
+        std::env::set_current_dir(root).unwrap();
+        let outcome = std::panic::catch_unwind(|| {
+            let records = "- a recorded test line\n".repeat(12_000);
+            let body = format!("# Prompt\n\n## Goal\nShip it.\n\n## Test Results\n\n{records}");
+            assert!(body.len() > super::PROMPT_GENERATION_LIMIT);
+            std::fs::write(".dev/plans/records.prompt.md", &body).unwrap();
+            super::cmd_prompt_check(&[
+                "prompt-check".into(),
+                ".dev/plans/records.prompt.md".into(),
+                "--receipt".into(),
+                "records.receipt.md".into(),
+            ]);
+            let text = std::fs::read_to_string("records.receipt.md").unwrap();
+            let row = text
+                .lines()
+                .find(|line| line.starts_with("| prompt-size |"))
+                .unwrap_or_else(|| panic!("no row: {text}"));
+            assert!(row.starts_with("| prompt-size | pass |"), "{row}");
         });
         std::env::set_current_dir(old).unwrap();
         if let Err(panic) = outcome {
@@ -1024,57 +861,6 @@ mod tests {
     }
 
     #[test]
-    fn verification_map_split_counts_preceding_backslashes() {
-        for count in 0..=4usize {
-            let slashes = "\\".repeat(count);
-            let row = format!("| a{slashes}| b |");
-            let cells = split_map_row(&row);
-            if count % 2 == 0 {
-                assert_eq!(
-                    cells,
-                    vec![format!("a{slashes}"), "b".to_string()],
-                    "{count}"
-                );
-            } else {
-                assert_eq!(cells, vec![format!("a{slashes}| b")], "{count}");
-            }
-        }
-    }
-
-    #[test]
-    fn verification_map_split_handles_trailing_escape_and_borders() {
-        assert_eq!(split_map_row(r"| a | b \|"), vec!["a", r"b \|"]);
-        assert_eq!(split_map_row(r"| a | b \\|"), vec!["a", r"b \\"]);
-        assert_eq!(split_map_row(r"| a | b \\\|"), vec!["a", r"b \\\|"]);
-        assert_eq!(split_map_row("| a | b"), vec!["a", "b"]);
-        assert_eq!(split_map_row("  | a | b |  "), vec!["a", "b"]);
-        assert_eq!(split_map_row("| a ||"), vec!["a", ""]);
-        assert_eq!(split_map_row("|"), Vec::<String>::new());
-    }
-
-    #[test]
-    fn verification_map_split_handles_unicode_next_to_pipes() {
-        assert_eq!(
-            split_map_row("| 日|本 | 🦀|é |"),
-            vec!["日", "本", "🦀", "é"]
-        );
-        assert_eq!(
-            split_map_row(r"| 日\|本 | x\ü | 🦀\\|ü |"),
-            vec![r"日\|本", r"x\ü", r"🦀\\", "ü"]
-        );
-    }
-
-    #[test]
-    fn verification_map_split_keeps_internal_bytes() {
-        let cell = "  a  b\tc \\n \\u007c \\\\ \\x  ";
-        let row = format!("|{cell}| next |");
-        assert_eq!(
-            split_map_row(&row),
-            vec![cell.trim().to_string(), "next".to_string()]
-        );
-    }
-
-    #[test]
     fn verification_map_declarations_keep_six_columns_with_escaped_pipes() {
         let row = map_row(r"`cargo test \| grep ok`");
         let prompt = map_prompt(&impact_json(2), &[row]);
@@ -1138,7 +924,7 @@ mod tests {
     #[test]
     fn verification_map_leaves_generic_markdown_splitter_unchanged() {
         assert_eq!(
-            super::super::finalize_check::split_md_row(r"| a \| b | c |"),
+            pipeline::receipt::split_md_row(r"| a \| b | c |"),
             vec![r"a \".to_string(), "b".to_string(), "c".to_string()]
         );
     }

@@ -33,6 +33,7 @@ cargo test --workspace
 cargo clippy --workspace
 cargo fmt --check
 gal naming-gate
+gal comment-gate
 gal render-adapters
 ```
 
@@ -120,6 +121,7 @@ wrapper 預設使用 `cli` 傳輸入口。若要透過官方 MCP 取得相同的
 | `gal release-notes` | 產生釋出說明 |
 | `gal marketplace-snapshot --source <dir> --out <dir>` | 將公開的市集外掛樹算繪至指定輸出目錄。僅包含核心內容，不執行環境投影、不寫入 `~/.gal`、不含個人層，亦不附帶主機二進位檔 |
 | `gal naming-gate` | 命名關卡，由 pre-commit hook 自動呼叫 |
+| `gal comment-gate [--all-warnings] [--base <rev>]` | 註解關卡，檢查 Rust 註解是否說明原因。錯誤會擋下提交，警告只涵蓋相對於基準有改動的行 |
 | `gal translation-freshness` | 回報 `docs/i18n` 的翻譯新鮮度 |
 
 ### 更新開發工作樹
@@ -194,7 +196,6 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.config\opencode\skills"
 | [`doc-sync`](../../../plugins/gal-core/skills/doc-sync/SKILL.md) | 維護 NDJSON 結構地圖並偵測程式碼與文件間的漂移時使用 |
 | [`local-first-search`](../../../plugins/gal-core/skills/local-first-search/SKILL.md) | 回答觀念問題或規劃筆記相關工作前，優先檢索儲存庫自有的技術材料 |
 | [`defuddle`](../../../plugins/gal-core/skills/defuddle/SKILL.md) | 擷取網頁內容時，萃取乾淨的 Markdown 格式以節省權杖 |
-| [`skill-creator`](../../../plugins/gal-core/skills/skill-creator/SKILL.md) | 建立、修改或評測技能時使用 |
 | [`mcp-builder`](../../../plugins/gal-core/skills/mcp-builder/SKILL.md) | 建置 MCP server 時使用 |
 | [`install-gal`](../../../plugins/gal-core/skills/install-gal/SKILL.md) | 在新環境安裝或啟用 `gal` 二進位檔時使用 |
 | [`adversarial-review`](../../../plugins/gal-core/skills/adversarial-review/SKILL.md) | 審查計畫、差異、文件、決策或論點時，審查角色共用的方法學 |

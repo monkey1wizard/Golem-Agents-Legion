@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
+mod common;
+
 const PASSING_COMMAND: &str = "git --version";
 
 struct Fixture {
@@ -36,7 +39,7 @@ impl Fixture {
     }
 
     fn run(&self) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
+        common::gal_command!("quickfix-check")
             .current_dir(self.repo.path())
             .env("HOME", self.home.path())
             .env("USERPROFILE", self.home.path())
@@ -44,7 +47,7 @@ impl Fixture {
             .env("RUSTUP_HOME", qc_tool_home("RUSTUP_HOME", ".rustup"))
             .env("LAUNCH_LOG", self.home.path().join("launch.log"))
             .env_remove("GAL_FINALIZE_FULL_SUITE")
-            .args(["quickfix-check", "--receipt"])
+            .arg("--receipt")
             .arg(self.receipt_path())
             .output()
             .unwrap()

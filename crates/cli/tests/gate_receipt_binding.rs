@@ -45,10 +45,9 @@ fn planning_receipt_records_execution_identity_and_standalone_scope() {
     let plan = temp.path().join("plan.md");
     let receipt = temp.path().join("receipt.md");
     std::fs::write(&plan, "# Plan\n").unwrap();
-    let _ = Command::new(test_gal_exe())
+    let _ = common::gal_command!("planning-check")
         .current_dir(temp.path())
         .args([
-            "planning-check",
             plan.to_str().unwrap(),
             "--receipt",
             receipt.to_str().unwrap(),
@@ -61,7 +60,6 @@ fn planning_receipt_records_execution_identity_and_standalone_scope() {
 
 #[test]
 fn pipeline_preflight_receipt_round_trips_through_doctor_verifier() {
-    let binary = test_gal_exe();
     let temp = TempDir::new().unwrap();
     let plans = temp.path().join(".dev/plans");
     std::fs::create_dir_all(&plans).unwrap();
@@ -82,10 +80,9 @@ fn pipeline_preflight_receipt_round_trips_through_doctor_verifier() {
     )
     .unwrap();
 
-    let preflight = Command::new(binary)
+    let preflight = common::gal_command!("pipeline-preflight")
         .current_dir(temp.path())
         .args([
-            "pipeline-preflight",
             prompt.to_str().unwrap(),
             "--receipt",
             receipt.to_str().unwrap(),
@@ -98,10 +95,9 @@ fn pipeline_preflight_receipt_round_trips_through_doctor_verifier() {
         String::from_utf8_lossy(&preflight.stderr)
     );
 
-    let verify = Command::new(binary)
+    let verify = common::gal_command!("doctor")
         .current_dir(temp.path())
         .args([
-            "doctor",
             "--verify-receipt",
             receipt.to_str().unwrap(),
             "--expect-scope",
@@ -116,10 +112,9 @@ fn pipeline_preflight_receipt_round_trips_through_doctor_verifier() {
     );
 
     let boundary_receipt = temp.path().join("boundary.receipt.md");
-    let _boundary = Command::new(binary)
+    let _boundary = common::gal_command!("boundary-check")
         .current_dir(temp.path())
         .args([
-            "boundary-check",
             prompt.to_str().unwrap(),
             "--task",
             &task_id,
@@ -128,10 +123,9 @@ fn pipeline_preflight_receipt_round_trips_through_doctor_verifier() {
         ])
         .output()
         .unwrap();
-    let verify_boundary = Command::new(binary)
+    let verify_boundary = common::gal_command!("doctor")
         .current_dir(temp.path())
         .args([
-            "doctor",
             "--verify-receipt",
             boundary_receipt.to_str().unwrap(),
             "--expect-scope",
@@ -148,7 +142,6 @@ fn pipeline_preflight_receipt_round_trips_through_doctor_verifier() {
 
 #[test]
 fn refining_prompt_and_finalize_receipts_include_standalone_envelopes() {
-    let binary = test_gal_exe();
     let temp = TempDir::new().unwrap();
     let plan = temp.path().join("plan.md");
     let prompt = temp.path().join("plan.prompt.md");
@@ -162,9 +155,9 @@ fn refining_prompt_and_finalize_receipts_include_standalone_envelopes() {
         ("finalize-check", plan.as_path(), vec!["--hygiene-only"]),
     ] {
         let receipt = temp.path().join(format!("{command}.receipt.md"));
-        let output = Command::new(binary)
+        let output = common::gal_command!(command)
             .current_dir(temp.path())
-            .args([command, target.to_str().unwrap()])
+            .arg(target.to_str().unwrap())
             .args(extra)
             .args(["--receipt", receipt.to_str().unwrap()])
             .output()
@@ -213,10 +206,9 @@ fn finalize_receipt_records_coordinator_binding() {
     let plan = root.join("plan.md");
     let receipt = root.join("finalize.receipt.md");
     std::fs::write(&plan, "# Plan\n").unwrap();
-    let output = Command::new(binary)
+    let output = common::gal_command!("finalize-check")
         .current_dir(&root)
         .args([
-            "finalize-check",
             "plan.md",
             "--hygiene-only",
             "--scope",
@@ -258,10 +250,9 @@ fn installed_parent_in_source_worktree_cannot_write_pass_receipt() {
         .ancestors()
         .nth(2)
         .unwrap();
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("planning-check")
         .current_dir(source_root)
         .args([
-            "planning-check",
             plan.to_str().unwrap(),
             "--receipt",
             receipt.to_str().unwrap(),
@@ -385,8 +376,8 @@ fn tracked_receipt_path_rejected_before_gate_effects() {
         } else {
             Vec::new()
         };
-        let mut control_cmd = Command::new(test_gal_exe());
-        control_cmd.current_dir(root).arg(command);
+        let mut control_cmd = common::gal_command!(command);
+        control_cmd.current_dir(root);
         if !target.is_empty() {
             control_cmd.arg(target);
         }
@@ -419,8 +410,8 @@ fn tracked_receipt_path_rejected_before_gate_effects() {
             let trace_dir = TempDir::new().unwrap();
             let trace = trace_dir.path().join("git-invocation.trace");
             let before_store = snapshot(&store);
-            let mut cmd = Command::new(test_gal_exe());
-            cmd.current_dir(root).env("GIT_TRACE", &trace).arg(command);
+            let mut cmd = common::gal_command!(command);
+            cmd.current_dir(root).env("GIT_TRACE", &trace);
             if !target.is_empty() {
                 cmd.arg(target);
             }
@@ -500,10 +491,9 @@ fn tracked_receipt_path_refining_legal_envelopes() {
         pipeline_dir.join("refining.md"),
         external.path().join("refining.md"),
     ] {
-        let output = Command::new(test_gal_exe())
+        let output = common::gal_command!("refining-check")
             .current_dir(temp.path())
             .args([
-                "refining-check",
                 plan.to_str().unwrap(),
                 "--receipt",
                 receipt.to_str().unwrap(),
@@ -522,10 +512,9 @@ fn tracked_receipt_path_refining_legal_envelopes() {
             contains_digest(&temp.path().join(".git/gal"), &digest),
             "published receipt digest missing"
         );
-        let verify = Command::new(test_gal_exe())
+        let verify = common::gal_command!("doctor")
             .current_dir(temp.path())
             .args([
-                "doctor",
                 "--verify-receipt",
                 receipt.to_str().unwrap(),
                 "--expect-scope",
@@ -594,8 +583,8 @@ fn refining_receipt_final_refresh_acceptance() {
     let git_hash = digest(&git);
     let path = std::env::join_paths([bin.as_path(), git.parent().unwrap()]).unwrap();
     let exe = bin.join(format!("gal{}", std::env::consts::EXE_SUFFIX));
-    common::copy_executable(Path::new(env!("CARGO_BIN_EXE_gal")), &exe);
-    assert_eq!(digest(&exe), digest(Path::new(env!("CARGO_BIN_EXE_gal"))));
+    common::copy_executable(common::cargo_built_gal_path(), &exe);
+    assert_eq!(digest(&exe), digest(common::cargo_built_gal_path()));
     let configure = |command: &mut Command| {
         command
             .current_dir(&source)
@@ -639,9 +628,8 @@ fn refining_receipt_final_refresh_acceptance() {
         .is_empty(),
         "source checkout has relevant modifications"
     );
-    let mut version = Command::new(&exe);
+    let mut version = common::gal_command_at!(&exe, "--version");
     configure(&mut version);
-    version.arg("--version");
     let version = String::from_utf8(checked(&mut version).stdout).unwrap();
     let stamp = version
         .split('(')
@@ -697,9 +685,9 @@ fn refining_receipt_final_refresh_acceptance() {
         .canonicalize()
         .unwrap()
         .starts_with(root.canonicalize().unwrap()));
-    let mut refresh = Command::new(&exe);
+    let mut refresh = common::gal_command_at!(&exe, "refresh");
     configure(&mut refresh);
-    refresh.args(["refresh", "--root"]).arg(&root);
+    refresh.arg("--root").arg(&root);
     checked(&mut refresh);
     let projected_bin = root.join(".gal/plugins/gal/bin");
     fs::create_dir(&projected_bin).unwrap();
@@ -723,9 +711,9 @@ fn refining_receipt_final_refresh_acceptance() {
     assert_eq!(marker_json["name"], "gal");
     assert_eq!(marker_json["plugins"][0]["source"], "./gal");
     assert_eq!(git_run(&["rev-parse", "HEAD"]), head);
-    let mut doctor = Command::new(&exe);
+    let mut doctor = common::gal_command_at!(&exe, "doctor");
     configure(&mut doctor);
-    doctor.args(["doctor", "--dry-run"]);
+    doctor.arg("--dry-run");
     let report = checked(&mut doctor);
     let report = format!(
         "{}{}",
@@ -809,9 +797,9 @@ fn gate_scope_closed() {
             .success());
     }
     let gal = |args: &[&str]| {
-        Command::new(test_gal_exe())
+        common::gal_command!(args[0])
             .current_dir(repo)
-            .args(args)
+            .args(&args[1..])
             .output()
             .unwrap()
     };

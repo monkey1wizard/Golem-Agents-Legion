@@ -220,7 +220,7 @@ pub(crate) fn cmd_translation_freshness() -> ExitCode {
                 "pair".to_string(),
             )]
         });
-        let report = crate::gal::translation::run_translation_coverage(
+        let report = gal_engine::translation::run_translation_coverage(
             &repo_root,
             explicit_pairs.as_deref(),
         );
@@ -241,7 +241,7 @@ pub(crate) fn cmd_translation_freshness() -> ExitCode {
         return ExitCode::Success;
     }
 
-    let report = crate::gal::translation::run_translation_freshness(
+    let report = gal_engine::translation::run_translation_freshness(
         &repo_root,
         &[
             "README.md",
@@ -441,8 +441,8 @@ fn resolve_hunk_headers(code_paths: &[String]) -> String {
 
 /// Run `gal naming-gate [--staged] [paths...]` — blocking naming-authority scan.
 ///
-/// Scans durable surfaces for plan-task ID provenance and retired terms (see
-/// `docs/glossary.md`). **Blocking** (enforced by `infra-naming-authority`): returns
+/// Scans durable surfaces for plan-task ID provenance and retired terms that
+/// `docs/glossary.md` lists. **Blocking** (enforced by `infra-naming-authority`): returns
 /// an error exit when any violation is found (or the scanner cannot be built — fail
 /// closed), so pre-commit and `gal doctor` enforce the naming authority. Returns
 /// `Success` only on a clean tree.
@@ -498,6 +498,79 @@ pub(crate) fn cmd_naming_gate(args: &[String]) -> ExitCode {
         eprintln!("  … and {} more file(s).", hits.len() - 10);
     }
     eprintln!("Blocked — fix the violations above before committing (see docs/glossary.md).");
+    ExitCode::Error
+}
+
+/// Run `gal comment-gate [--all-warnings] [--base <rev>]` — check that Rust comments
+/// state reasons.
+///
+/// Errors block: the command returns an error exit when any tracked `.rs` file has
+/// one, or when the scan cannot run. Warnings are keyword guesses, so they never
+/// block, and only the warnings on lines that differ from `--base` are printed
+/// unless `--all-warnings` is given. The default base is the merge base of `main`
+/// and `HEAD`.
+pub(crate) fn cmd_comment_gate(args: &[String]) -> ExitCode {
+    use crate::gal::comment_gate::{
+        changed_lines, retain_changed_warnings, CommentGate, Level, ALLOW_MARKER,
+    };
+
+    let all_warnings = args.iter().any(|a| a == "--all-warnings");
+    let base = args
+        .iter()
+        .position(|a| a == "--base")
+        .and_then(|at| args.get(at + 1))
+        .map(String::as_str);
+    let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let gate = match CommentGate::new() {
+        Ok(gate) => gate,
+        Err(e) => {
+            eprintln!("gal comment-gate: failed to build scanner: {e}");
+            return ExitCode::Error;
+        }
+    };
+    let mut report = match gate.scan_tree(&root) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("comment-gate: scan failed: {e}");
+            return ExitCode::Error;
+        }
+    };
+    if !all_warnings {
+        match changed_lines(&root, base) {
+            Ok(changed) => retain_changed_warnings(&mut report, &changed),
+            Err(e) => {
+                eprintln!("comment-gate: cannot find the changed lines: {e}");
+                return ExitCode::Error;
+            }
+        }
+    }
+
+    let (errors, warnings): (Vec<_>, Vec<_>) = report
+        .findings
+        .iter()
+        .partition(|finding| finding.level() == Level::Error);
+    for (title, findings) in [("errors", &errors), ("warnings", &warnings)] {
+        if findings.is_empty() {
+            continue;
+        }
+        println!("comment-gate {title}:");
+        for finding in findings {
+            println!(
+                "  {}:{} [{}] {}",
+                finding.path, finding.line, finding.rule, finding.message
+            );
+        }
+    }
+    println!(
+        "comment-gate: {} error(s), {} warning(s), {} {ALLOW_MARKER} marker(s).",
+        errors.len(),
+        warnings.len(),
+        report.allows
+    );
+    if errors.is_empty() {
+        return ExitCode::Success;
+    }
+    eprintln!("Blocked — fix the errors above, or add `{ALLOW_MARKER} <rules>: <reason>` on the line before the comment.");
     ExitCode::Error
 }
 

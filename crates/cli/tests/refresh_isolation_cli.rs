@@ -1,14 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use tempfile::TempDir;
 
 mod common;
 use common::copy_executable;
 
 fn run_refresh(home: &Path, root: &Path) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gal"));
-    command.args(["refresh", "--root"]).arg(root);
+    let mut command = common::gal_command_at!(common::cargo_built_gal_exe(), "refresh");
+    command.arg("--root").arg(root);
     command.env("USERPROFILE", home).env("HOME", home);
     command.output().expect("run gal refresh")
 }
@@ -16,13 +15,13 @@ fn run_refresh(home: &Path, root: &Path) -> std::process::Output {
 fn run_refresh_in(home: &Path, cwd: &Path, args: &[&str]) -> std::process::Output {
     let bin = TempDir::new().unwrap();
     fs::copy(
-        env!("CARGO_BIN_EXE_gal"),
+        common::cargo_built_gal_path(),
         bin.path()
             .join(format!("gal{}", std::env::consts::EXE_SUFFIX)),
     )
     .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gal"));
-    command.arg("refresh").args(args);
+    let mut command = common::gal_command_at!(common::cargo_built_gal_exe(), "refresh");
+    command.args(args);
     command
         .env("USERPROFILE", home)
         .env("HOME", home)
@@ -107,10 +106,10 @@ fn explicit_root_uses_embedded_contract_from_binary() {
     fs::write(home.join("sentinel"), b"unchanged").unwrap();
     let before = snapshot_tree(&home);
     let exe = bin_dir.join(format!("gal{}", std::env::consts::EXE_SUFFIX));
-    copy_executable(Path::new(env!("CARGO_BIN_EXE_gal")), &exe);
+    copy_executable(common::cargo_built_gal_path(), &exe);
     for cwd in [&checkout, &empty] {
-        let output = Command::new(&exe)
-            .args(["refresh", "--root"])
+        let output = common::gal_command_at!(&exe, "refresh")
+            .arg("--root")
             .arg(&root)
             .env("USERPROFILE", &home)
             .env("HOME", &home)
@@ -144,8 +143,8 @@ fn removed_dev_apply_prints_migration_hint_without_writes() {
         &["dev-apply"][..],
         &["dev-apply", "--source", "x", "--root", "y"][..],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
-            .args(args)
+        let output = common::gal_command_at!(common::cargo_built_gal_exe(), args[0])
+            .args(&args[1..])
             .env("USERPROFILE", &home)
             .env("HOME", &home)
             .current_dir(&cwd)
@@ -431,7 +430,7 @@ fn shared_refresh_rejects_different_path_binary_before_writing() {
     }
     let name = format!("gal{}", std::env::consts::EXE_SUFFIX);
     let candidate = different.join(&name);
-    copy_executable(Path::new(env!("CARGO_BIN_EXE_gal")), &same.join(&name));
+    copy_executable(common::cargo_built_gal_path(), &same.join(&name));
     fs::write(&candidate, b"different").unwrap();
     #[cfg(unix)]
     {
@@ -439,9 +438,8 @@ fn shared_refresh_rejects_different_path_binary_before_writing() {
         fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let run = |isolated: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gal"));
-        cmd.arg("refresh")
-            .env("HOME", &home)
+        let mut cmd = common::gal_command_at!(common::cargo_built_gal_exe(), "refresh");
+        cmd.env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("PATH", &same)
             .env("GAL_REFRESH_PATH", &different)
@@ -479,9 +477,8 @@ fn cargo_without_refresh_path_rejects_shared_but_allows_isolated_refresh() {
     fs::create_dir(&home).unwrap();
     fs::create_dir(&root).unwrap();
     let run = |isolated: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gal"));
-        cmd.arg("refresh")
-            .env("HOME", &home)
+        let mut cmd = common::gal_command_at!(common::cargo_built_gal_exe(), "refresh");
+        cmd.env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("PATH", &home)
             .env_remove("GAL_REFRESH_PATH")

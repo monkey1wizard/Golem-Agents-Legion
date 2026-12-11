@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
-use super::finalize_check::{CheckOutcome, CheckState};
-use super::prompt_check::{
-    required_verification_layers, verification_declarations, verification_map_checks,
-};
-use super::test_plan_table::{scan_test_plan_rows, strict_covered_task_ids};
+use super::support::git::raw_diff_is_safe;
+use super::support::verification_map::{required_verification_layers, verification_declarations};
+use crate::commands::support::verification_map::verification_map_checks;
 use pipeline::coordinator::{CheckpointKind, CheckpointReceipt, CoordinatorState};
+use pipeline::receipt::test_plan_table::{scan_test_plan_rows, strict_covered_task_ids};
+use pipeline::receipt::{CheckOutcome, CheckState};
 use pipeline::task_spec::claims_table::{check_claims, scan_claims, ClaimProof, ProofOutcome};
 use serde_json::{json, Value};
 
@@ -118,7 +118,7 @@ impl DocumentationEvidence {
 }
 
 fn store(repo: &Path) -> Result<pipeline::report::EvidenceStore, String> {
-    let common = super::usage::git_common_dir_in(repo).map_err(|e| e.to_string())?;
+    let common = pipeline::support::git_dir::git_common_dir_in(repo).map_err(|e| e.to_string())?;
     pipeline::report::EvidenceStore::open(&common).map_err(|e| e.to_string())
 }
 
@@ -370,9 +370,9 @@ fn select_task_at(
 ) -> Option<DocumentationSelection> {
     // Only the finalize verification may read a removed run. Task selection drives a live one.
     let read = if finalizing {
-        super::pipeline_preflight::read_verification_pin
+        crate::commands::report_capture::read_verification_pin
     } else {
-        super::pipeline_preflight::read_pin
+        crate::commands::run_state::preflight_pin::read_pin
     };
     let pin = read(prompt).ok()?;
     let record = store(repo).ok()?.read(&pin.run_id, "run").ok()?;
@@ -387,7 +387,9 @@ fn select_task_at(
     let candidate = bound("candidate_head")?;
     let integration = bound("integration_head")?;
     let head = resolve_commit(repo, "HEAD")?;
-    let current_integration = super::integration_branch::resolve(repo, text).ok()?.tip;
+    let current_integration = pipeline::support::integration_branch::resolve(repo, text)
+        .ok()?
+        .tip;
     let task_base = resolve_commit(
         repo,
         &original
@@ -564,7 +566,7 @@ fn publish(
 }
 
 pub(crate) fn request_checkpoint(
-    _custody: &super::pipeline_driver::OperationCustody,
+    _custody: &super::run_state::custody::OperationCustody,
     state: &mut CoordinatorState,
     repo: &Path,
     prompt: &Path,
@@ -579,7 +581,7 @@ pub(crate) fn request_checkpoint(
 }
 
 fn create_checkpoint(
-    _custody: &super::pipeline_driver::OperationCustody,
+    _custody: &super::run_state::custody::OperationCustody,
     state: &mut CoordinatorState,
     repo: &Path,
     prompt: &Path,
@@ -603,7 +605,7 @@ fn create_checkpoint(
         .ok_or("documentation checkpoint missing")?;
     let action = json!({"action":"orchestrator-documentation-check", "checkpoint":checkpoint, "selection":selection.value()});
     let root = scope_root(repo, prompt).ok_or("invalid documentation scope")?;
-    super::pipeline_driver::atomic_write(
+    super::report_capture::atomic_write(
         &root.join("documentation-action.json"),
         &serde_json::to_vec_pretty(&action).map_err(|e| e.to_string())?,
     )
@@ -717,7 +719,7 @@ fn require_documentation_claims(
 /// required obligation.
 #[allow(clippy::too_many_arguments)]
 fn publish_documentation_disposition(
-    custody: &super::pipeline_driver::OperationCustody,
+    custody: &super::run_state::custody::OperationCustody,
     repo: &Path,
     prompt: &Path,
     text: &str,
@@ -727,9 +729,10 @@ fn publish_documentation_disposition(
     accepted_sha256: &str,
 ) -> Result<(), String> {
     let canonical_repo = std::fs::canonicalize(repo).map_err(|e| e.to_string())?;
-    let worktree = super::pipeline_execution::resolve_worktree_root(&canonical_repo);
+    let worktree = pipeline::support::worktree_root::resolve_worktree_root(&canonical_repo);
     let prompt = std::fs::canonicalize(prompt).map_err(|e| e.to_string())?;
-    let common_dir = super::usage::git_common_dir_in(&worktree).map_err(|e| e.to_string())?;
+    let common_dir =
+        pipeline::support::git_dir::git_common_dir_in(&worktree).map_err(|e| e.to_string())?;
     let mut key = super::usage_capture::ChainKey {
         common_dir,
         worktree: super::usage_capture::evidence_path_text(&worktree),
@@ -769,12 +772,16 @@ pub(crate) fn consume_audit_checkpoint(
     prompt_text: &str,
     receipt: CheckpointReceipt,
 ) -> Result<u64, pipeline::coordinator::CoordinatorError> {
-    let decision = super::converge_check::audit_requirement_for(repo, prompt_text, &state.task_id);
+    let decision = crate::commands::run_state::audit_requirement::audit_requirement_for(
+        repo,
+        prompt_text,
+        &state.task_id,
+    );
     state.consume_checkpoint_receipt_with_audit(receipt, decision.required)
 }
 
 pub(crate) fn submit_checkpoint(
-    _custody: &super::pipeline_driver::OperationCustody,
+    _custody: &super::run_state::custody::OperationCustody,
     state: &mut CoordinatorState,
     root: &Path,
     receipt: CheckpointReceipt,
@@ -846,7 +853,7 @@ pub(crate) fn submit_checkpoint(
         &accepted_id,
         &accepted_sha256,
     )?;
-    super::pipeline_driver::atomic_write(
+    super::report_capture::atomic_write(
         &root
             .join(&selection.task_id)
             .join("documentation-accepted.json"),
@@ -911,9 +918,9 @@ fn verify_accepted(
     let pointer = read_acceptance_file(path, finalizing)?;
     let pointer: Value = serde_json::from_slice(&pointer).map_err(|e| e.to_string())?;
     let read = if finalizing {
-        super::pipeline_preflight::read_verification_pin
+        crate::commands::report_capture::read_verification_pin
     } else {
-        super::pipeline_preflight::read_pin
+        crate::commands::run_state::preflight_pin::read_pin
     };
     let pin = read(prompt).map_err(|_| "documentation preflight identity unavailable")?;
     if pointer["run_id"] != pin.run_id {
@@ -962,7 +969,7 @@ fn verify_accepted(
         pipeline::task_spec::parse_plan_task_bullet(line)
             .is_some_and(|row| row.id == task && row.checked)
     }) {
-        let task_commit = super::finalize_check::commit_note_hash(line)
+        let task_commit = pipeline::task_spec::commit_note_hash(line)
             .and_then(|commit| resolve_commit(repo, &commit));
         if task_commit.as_deref() != Some(&selection.task_commit) {
             return Err("documentation task commit mismatch".into());
@@ -991,7 +998,7 @@ fn verify_accepted(
         .and_then(std::fs::canonicalize)
         .map_err(|e| e.to_string())?;
     let worktree = std::fs::canonicalize(repo).map_err(|e| e.to_string())?;
-    let current_binding = super::pipeline_driver::coordinator_execution_binding(
+    let current_binding = super::run_state::run_binding::coordinator_execution_binding(
         &state.plan_scope,
         &worktree,
         &executable,
@@ -1032,7 +1039,7 @@ fn verify_accepted(
 }
 
 pub(crate) fn direct_test_entry(
-    custody: &super::pipeline_driver::OperationCustody,
+    custody: &super::run_state::custody::OperationCustody,
     repo: &Path,
     prompt: &Path,
     text: &str,
@@ -1062,7 +1069,7 @@ pub(crate) fn direct_test_entry(
         .map_err(|e| e.to_string())?,
     );
     let _lock =
-        super::pipeline_driver::EntryLock::acquire(root.join(".documentation-revision-lock"))
+        super::run_state::custody::EntryLock::acquire(root.join(".documentation-revision-lock"))
             .map_err(|e| e.to_string())?;
     let coordinator = root.join("coordinator.json");
     if coordinator.exists() {
@@ -1086,11 +1093,13 @@ pub(crate) fn direct_test_entry(
             .map_err(|e| e.to_string())?;
         let worktree = std::fs::canonicalize(repo).map_err(|e| e.to_string())?;
         state
-            .guarded_entry(super::pipeline_driver::coordinator_execution_binding(
-                scope,
-                &worktree,
-                &executable,
-            )?)
+            .guarded_entry(
+                super::run_state::run_binding::coordinator_execution_binding(
+                    scope,
+                    &worktree,
+                    &executable,
+                )?,
+            )
             .map_err(|e| e.to_string())?;
         state
     };
@@ -1156,36 +1165,6 @@ pub(crate) fn documentation_audit_refusal_line(reason: &str) -> String {
     format!("gal pipeline: documentation evidence invalid: {reason}")
 }
 
-pub(crate) fn terminal_checks(repo: &Path, prompt: &Path, text: &str) -> Vec<CheckOutcome> {
-    let declarations = verification_declarations(text);
-    super::finalize_check::checked_task_ids(text)
-        .into_iter()
-        .filter_map(|task| {
-            let result = verified_task(repo, prompt, text, &task).map(|result| CheckOutcome {
-                name: format!("documentation-{task}"),
-                command: None,
-                state: if result.is_ok() {
-                    CheckState::Pass
-                } else {
-                    CheckState::Fail
-                },
-                summary: result.unwrap_or_else(|error| error),
-            });
-            result.or_else(|| {
-                declarations
-                    .tasks
-                    .iter()
-                    .find(|(id, _)| id == &task)
-                    .filter(|(_, detail)| {
-                        required_verification_layers(detail).as_deref()
-                            == Some(&["contract-doc"][..])
-                    })
-                    .map(|_| super::converge_check::task_test_evidence(repo, prompt, text, &task))
-            })
-        })
-        .collect()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FinalizeVerificationSelection {
     pub(crate) route: String,
@@ -1210,7 +1189,7 @@ pub(crate) struct FinalizeVerificationSelection {
     /// Trigger of the one whole-suite run this selection requires, if any.
     pub(crate) full_suite: Option<String>,
     /// The test engine units of this selection, when it declares test commands.
-    pub(crate) test_units: Option<super::finalize_scope::TestUnitDigest>,
+    pub(crate) test_units: Option<::test_engine::finalize_rounds::TestUnitDigest>,
     /// The number of the finalize round to run or to replay. None without a round.
     pub(crate) round: Option<u32>,
     /// The blocker of the round ledger that stops finalize before any test unit.
@@ -1288,29 +1267,29 @@ pub(crate) fn select_finalize_planned(
     repo: &Path,
     prompt: &Path,
     text: &str,
-    pinned: Option<&super::finalize_scope::PlanInputs>,
+    pinned: Option<&::test_engine::finalize_rounds::PlanInputs>,
 ) -> Result<
     (
         FinalizeVerificationSelection,
-        Option<super::finalize_scope::PlannedTests>,
+        Option<::test_engine::finalize_rounds::PlannedTests>,
     ),
     String,
 > {
     let project =
         std::fs::read_to_string(repo.join(".dev/project.md")).map_err(|error| error.to_string())?;
-    super::finalize_check::authoritative_review_command(&project)?;
+    pipeline::doc_config::authoritative_review_command(&project)?;
     let head = resolve_commit(repo, "HEAD");
-    let integration_branch = super::integration_branch::declared(text)?;
+    let integration_branch = pipeline::support::integration_branch::declared(text)?;
     // Broken custody of a removed run stops here. It never falls back to program verification.
     if let Some(root) = scope_root(repo, prompt) {
         let receipt = root.join("preflight.receipt.md");
         if !receipt.exists() {
-            super::report_capture::archived_handoff_for(&receipt)
+            super::report_capture::archived_handoff_for_finalize(&receipt)
                 .map_err(|error| format!("archived documentation custody refused: {error}"))?;
         }
     }
     let base = head.as_deref().and_then(|head| {
-        super::integration_branch::common_base(repo, &integration_branch, head)
+        pipeline::support::integration_branch::common_base(repo, &integration_branch, head)
             .and_then(|revision| resolve_commit(repo, &revision))
     });
     let tree = resolve_tree(repo, "HEAD");
@@ -1327,8 +1306,7 @@ pub(crate) fn select_finalize_planned(
         tree,
         changes_sha256,
         contract_sha256: pipeline::task_spec::immutable_task_digest(text),
-        commands: super::finalize_check::locate_authoritative_commands(&project)
-            .unwrap_or_default(),
+        commands: pipeline::doc_config::locate_authoritative_commands(&project).unwrap_or_default(),
         documentation_commands: Vec::new(),
         test_blocker: None,
         full_suite: None,
@@ -1365,9 +1343,10 @@ fn scope_finalize_tests(
     prompt: &Path,
     text: &str,
     selection: &mut FinalizeVerificationSelection,
-    pinned: Option<&super::finalize_scope::PlanInputs>,
-) -> Option<super::finalize_scope::PlannedTests> {
-    use super::finalize_scope::{is_test_command, plan_tests};
+    pinned: Option<&::test_engine::finalize_rounds::PlanInputs>,
+) -> Option<::test_engine::finalize_rounds::PlannedTests> {
+    use super::finalize_scope::plan_tests;
+    use super::support::test_command::is_test_command;
     if !selection.commands.iter().any(|c| is_test_command(c)) {
         return None;
     }
@@ -1411,7 +1390,7 @@ pub(crate) fn integration_history_commands(
 ) -> Result<Vec<String>, String> {
     let config = trusted_documentation_config(repo, branch, true)
         .ok_or("documentation configuration is absent, changed, or untrusted")?;
-    let pin = super::pipeline_preflight::read_verification_pin(prompt)
+    let pin = crate::commands::report_capture::read_verification_pin(prompt)
         .map_err(|_| "verified preflight unavailable")?;
     let record = store(repo)?
         .read(&pin.run_id, "run")
@@ -1480,7 +1459,7 @@ fn finalize_documentation_commands(
     }
     let config = trusted_documentation_config(repo, &selection.integration_branch, false)
         .ok_or("documentation configuration is absent, changed, or untrusted")?;
-    let pin = super::pipeline_preflight::read_verification_pin(prompt)
+    let pin = crate::commands::report_capture::read_verification_pin(prompt)
         .map_err(|_| "verified preflight unavailable")?;
     let record = store(repo)?
         .read(&pin.run_id, "run")
@@ -1533,7 +1512,7 @@ fn finalize_documentation_commands(
         }
     }
     let tasks = verification_declarations(text).tasks;
-    let checked = super::finalize_check::checked_task_ids(text);
+    let checked = pipeline::receipt::checked_task_ids(text);
     if tasks.is_empty() || tasks.len() != checked.len() {
         return Err("all tasks must be completed and documentation verified".into());
     }
@@ -1563,61 +1542,10 @@ fn finalize_documentation_commands(
         .collect())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DocumentationConfig {
-    pub(crate) paths: Vec<String>,
-    pub(crate) commands: Vec<Vec<String>>,
-}
-
-pub(crate) fn portable_command(command: &str) -> Option<Vec<String>> {
-    let words: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
-    if words.is_empty()
-        || words[0].contains('=')
-        || matches!(
-            words[0].to_ascii_lowercase().as_str(),
-            "if" | "then"
-                | "else"
-                | "elif"
-                | "fi"
-                | "for"
-                | "while"
-                | "until"
-                | "do"
-                | "done"
-                | "case"
-                | "esac"
-                | "in"
-                | "function"
-                | "select"
-                | "return"
-                | "exit"
-                | "break"
-                | "continue"
-                | "goto"
-                | "call"
-                | "rem"
-                | "set"
-                | "export"
-                | "unset"
-                | "cd"
-                | "pushd"
-                | "popd"
-                | ":"
-                | "."
-                | "source"
-                | "eval"
-                | "exec"
-        )
-        || !command.chars().all(|ch| {
-            ch.is_ascii_alphanumeric()
-                || matches!(ch, ' ' | '\t')
-                || matches!(ch, '-' | '_' | '.' | '/' | ':' | '=' | ',' | '+')
-        })
-    {
-        return None;
-    }
-    Some(words)
-}
+use pipeline::doc_config::{
+    documentation_path_matches, parse_documentation_config, portable_command,
+    trusted_documentation_config, DocumentationConfig,
+};
 
 /// Trusted documentation commands from the worktree policy, as argv. A code
 /// span is trusted only when its full argv equals one of them.
@@ -1664,32 +1592,6 @@ fn strip_trusted_code_spans(text: &str, trusted: &dyn Fn(&str) -> bool) -> Strin
     out
 }
 
-fn valid_path(path: &str) -> bool {
-    let bare = path.strip_suffix('/').unwrap_or(path);
-    !bare.is_empty()
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && !path.contains(':')
-        && !path
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '*' | '?' | '[' | ']'))
-        && bare
-            .split('/')
-            .all(|part| !part.is_empty() && !part.ends_with(['.', ' ']) && part.trim() == part)
-}
-
-pub(crate) fn documentation_path_matches(scope: &str, path: &str) -> bool {
-    if !valid_path(path) || path.ends_with('/') || !valid_path(scope) || protected_path(path) {
-        return false;
-    }
-    match scope.strip_suffix('/') {
-        Some(prefix) => path
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/')),
-        None => path == scope,
-    }
-}
-
 fn documentation_diff_is_safe(raw: &[u8], config: &DocumentationConfig) -> bool {
     raw_diff_is_safe(raw, |path| {
         config
@@ -1697,58 +1599,6 @@ fn documentation_diff_is_safe(raw: &[u8], config: &DocumentationConfig) -> bool 
             .iter()
             .any(|scope| documentation_path_matches(scope, path))
     })
-}
-
-pub(crate) fn raw_diff_is_safe(raw: &[u8], path_allowed: impl Fn(&str) -> bool) -> bool {
-    if raw.is_empty() {
-        return true;
-    }
-    if raw.last() != Some(&0) {
-        return false;
-    }
-    let mut fields = raw[..raw.len() - 1].split(|byte| *byte == 0);
-    while let Some(header) = fields.next() {
-        let Ok(header) = std::str::from_utf8(header) else {
-            return false;
-        };
-        let parts: Vec<_> = header.split_ascii_whitespace().collect();
-        if parts.len() != 5 || !parts[0].starts_with(':') {
-            return false;
-        }
-        let old_mode = &parts[0][1..];
-        let new_mode = parts[1];
-        let status = parts[4];
-        let path_count = match status.as_bytes().first() {
-            Some(b'A') if status == "A" && old_mode == "000000" && new_mode == "100644" => 1,
-            Some(b'D') if status == "D" && old_mode == "100644" && new_mode == "000000" => 1,
-            Some(b'M') if status == "M" && old_mode == "100644" && new_mode == "100644" => 1,
-            Some(b'R' | b'C')
-                if status.len() > 1
-                    && status[1..].bytes().all(|byte| byte.is_ascii_digit())
-                    && old_mode == "100644"
-                    && new_mode == "100644" =>
-            {
-                2
-            }
-            _ => return false,
-        };
-        if parts[2].is_empty()
-            || parts[3].is_empty()
-            || !parts[2].bytes().all(|byte| byte.is_ascii_hexdigit())
-            || !parts[3].bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return false;
-        }
-        for _ in 0..path_count {
-            let Some(Ok(path)) = fields.next().map(std::str::from_utf8) else {
-                return false;
-            };
-            if !path_allowed(path) {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 pub(crate) fn committed_documentation_diff_is_safe(
@@ -1779,141 +1629,15 @@ pub(crate) fn committed_documentation_diff_is_safe(
     })
 }
 
-fn protected_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let file = lower.rsplit('/').next().unwrap_or(&lower);
-    lower.split('/').any(|part| {
-        part.starts_with('.')
-            || matches!(
-                part,
-                "crates"
-                    | "plugins"
-                    | "tools"
-                    | "scripts"
-                    | "packaging"
-                    | "src"
-                    | "tests"
-                    | "test"
-                    | "bin"
-                    | "node_modules"
-                    | "com.github.copilot"
-                    | "commands"
-                    | "conventions"
-                    | "workflows"
-                    | "skills"
-                    | "agents"
-                    | "rules"
-            )
-    }) || lower.starts_with("docs/structure/")
-        || lower == "docs/glossary.md"
-        || matches!(
-            file,
-            "cargo.toml"
-                | "cargo.lock"
-                | "package.json"
-                | "package-lock.json"
-                | "agents.md"
-                | "claude.md"
-                | "gemini.md"
-                | "copilot-instructions.md"
-                | "skill.md"
-                | "skill.template.md"
-                | "config.json"
-                | "makefile"
-                | "dockerfile"
-                | "cmakelists.txt"
-                | "requirements.txt"
-                | "go.mod"
-                | "go.sum"
-        )
-        || [
-            ".rs", ".toml", ".json", ".jsonl", ".ndjson", ".yaml", ".yml", ".js", ".mjs", ".ts",
-            ".sh", ".ps1", ".exe", ".py", ".pyi", ".c", ".h", ".cpp", ".hpp", ".cs", ".csproj",
-            ".sln", ".java", ".kt", ".go", ".rb", ".php", ".swift", ".dart", ".vue", ".svelte",
-            ".jsx", ".tsx", ".cjs", ".mts", ".cts", ".bat", ".cmd", ".psm1", ".psd1", ".ini",
-            ".cfg", ".conf", ".lock", ".sql", ".proto", ".wasm", ".dll", ".so",
-        ]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
-}
-
-pub(crate) fn parse_documentation_config(project: &str) -> Option<DocumentationConfig> {
-    let after = project.split_once("<!-- gal:authoritative-check -->")?.1;
-    let json = after.split_once("```json")?.1.split_once("```")?.0;
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let scope = value.get("documentation")?.as_object()?;
-    if scope.len() != 2 {
-        return None;
-    }
-    let paths = scope.get("paths")?.as_array()?;
-    let commands = scope.get("command")?.as_array()?;
-    if paths.is_empty() || commands.is_empty() {
-        return None;
-    }
-    let paths: Vec<String> = paths
-        .iter()
-        .map(|value| value.as_str().map(str::to_owned))
-        .collect::<Option<_>>()?;
-    if paths
-        .iter()
-        .any(|path| !valid_path(path) || (!path.ends_with('/') && protected_path(path)))
-        || paths.iter().collect::<BTreeSet<_>>().len() != paths.len()
-    {
-        return None;
-    }
-    let commands: Vec<Vec<String>> = commands
-        .iter()
-        .map(|value| portable_command(value.as_str()?))
-        .collect::<Option<_>>()?;
-    if commands.iter().collect::<BTreeSet<_>>().len() != commands.len() {
-        return None;
-    }
-    Some(DocumentationConfig { paths, commands })
-}
-
 fn git_text(repo_root: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .current_dir(repo_root)
-        .args(args)
-        .output()
-        .ok()?;
-    output.status.success().then_some(())?;
+    let output = crate::commands::support::git::keep_successful(
+        crate::commands::support::git::run_git_in(repo_root, args),
+    )?;
     String::from_utf8(output.stdout).ok()
 }
 
-/// The documentation policy, trusted only when it is identical at the fixed
-/// base, at HEAD, and in the worktree. `include_tip` also requires it at the
-/// integration branch tip. Finalize passes `false` because that tip may move
-/// during the gate. The merge step checks the incoming history instead.
-pub(crate) fn trusted_documentation_config(
-    repo_root: &Path,
-    integration_branch: &str,
-    include_tip: bool,
-) -> Option<DocumentationConfig> {
-    let current = std::fs::read_to_string(repo_root.join(".dev/project.md")).ok()?;
-    let config = parse_documentation_config(&current)?;
-    let head = resolve_commit(repo_root, "HEAD")?;
-    let base = super::integration_branch::common_base(repo_root, integration_branch, &head)?;
-    git_text(repo_root, &["merge-base", "--is-ancestor", &base, "HEAD"])?;
-    let tip = if include_tip {
-        Some(super::integration_branch::branch_tip(repo_root, integration_branch).ok()?)
-    } else {
-        None
-    };
-    for revision in [Some(base.as_str()), Some("HEAD"), tip.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        let project = git_text(repo_root, &["show", &format!("{revision}:.dev/project.md")])?;
-        if parse_documentation_config(&project)? != config {
-            return None;
-        }
-    }
-    Some(config)
-}
-
 fn task_field(detail: &[&str], field: &str) -> Vec<String> {
-    super::cargo_test_commands::task_commands(&detail.join("\n"), field)
+    ::test_engine::cargo_test_commands::task_commands(&detail.join("\n"), field)
 }
 
 fn inline_values(text: &str) -> Option<Vec<String>> {
@@ -1995,7 +1719,7 @@ pub(crate) fn refining_baseline_checks(plan: &str, repo_root: &Path) -> Vec<Chec
         let mut seen = BTreeSet::new();
         for (id, detail) in verification_declarations(plan).tasks {
             let lines = task_field(&detail, "Baseline");
-            let parsed = match super::cargo_test_commands::parse_acceptance(&lines) {
+            let parsed = match ::test_engine::cargo_test_commands::parse_acceptance(&lines) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     return vec![baseline_outcome(
@@ -2066,7 +1790,7 @@ pub(crate) fn refining_baseline_checks(plan: &str, repo_root: &Path) -> Vec<Chec
         }
         checks
     };
-    let Some(config) = super::integration_branch::declared(plan)
+    let Some(config) = pipeline::support::integration_branch::declared(plan)
         .ok()
         .and_then(|branch| trusted_documentation_config(repo_root, &branch, true))
     else {
@@ -2185,1404 +1909,10 @@ pub(crate) fn refining_baseline_checks(plan: &str, repo_root: &Path) -> Vec<Chec
 }
 
 #[cfg(test)]
-mod selection_changes_tests {
-    use super::*;
-
-    #[test]
-    fn selection_binding_carries_the_digest_of_the_changes() {
-        let repo = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .current_dir(repo.path())
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {args:?}");
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.email", "t@t"]);
-        git(&["config", "user.name", "t"]);
-        git(&["config", "commit.gpgsign", "false"]);
-        std::fs::write(repo.path().join("a.txt"), "one\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "base"]);
-        git(&["tag", "base"]);
-        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
-        git(&["commit", "-qam", "edit"]);
-        let edited = changes_digest(repo.path(), "base", "HEAD").unwrap();
-        git(&["mv", "a.txt", "b.txt"]);
-        git(&["commit", "-qm", "rename"]);
-        let renamed = changes_digest(repo.path(), "base", "HEAD").unwrap();
-        assert_ne!(edited, renamed);
-        assert!(changes_digest(repo.path(), "absent", "HEAD").is_none());
-
-        let selection = FinalizeVerificationSelection {
-            route: "program".into(),
-            reason: String::new(),
-            diff_base: None,
-            integration_branch: "main".into(),
-            head: None,
-            tree: None,
-            changes_sha256: Some(renamed.clone()),
-            contract_sha256: String::new(),
-            commands: Vec::new(),
-            documentation_commands: Vec::new(),
-            test_blocker: None,
-            full_suite: None,
-            test_units: None,
-            round: None,
-            test_stop: None,
-        };
-        let binding: Value = serde_json::from_str(&selection.binding()).unwrap();
-        assert_eq!(binding["changes_sha256"], renamed.as_str());
-    }
-}
+mod selection_changes_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const CLAIMS_DOCS_PROMPT: &str = ".dev/plans/documentation.prompt.md";
-    const CLAIMS_DOCS_TABLE: &str = ".dev/plans/documentation.claims.md";
-
-    fn claims_docs_git(repo: &Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .current_dir(repo)
-            .args([
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "core.autocrlf=false",
-                "-c",
-                "core.hooksPath=no-hooks-here",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
-    }
-
-    fn claims_docs_write(repo: &Path, path: &str, text: &str) {
-        let path = repo.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    /// An unversioned documentation plan with one open task that declares `files`. `base` holds
-    /// the files of the base commit beside the plan.
-    struct ClaimsDocs {
-        dir: tempfile::TempDir,
-        task: String,
-        text: String,
-        base: String,
-    }
-
-    impl ClaimsDocs {
-        fn claims_docs_open(files: &[&str], base: &[(&str, &str)]) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let repo = dir.path();
-            let task = trusted_proof_fixture::task_id(1);
-            let probe = task.replacen('T', "TP", 1);
-            let listed = files
-                .iter()
-                .map(|file| format!("`{file}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let text = format!(
-                "# Documentation fixture\n\n## Goal\nUpdate the guide.\n\n## Success Criteria\nThe guide describes the feature.\n\n## Tasks\n\n- [ ] {task} — Update the guide\n  - **Verification Impact**: {{\"contract_docs\":true,\"code_logic\":false,\"cli_surface\":false,\"cross_boundary\":false}}\n  - **Files**: {listed}\n  - **Change**: Update the guide.\n  - **Acceptance**: `node --version`\n\n## Verification Map\n\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {task} | contract-doc | `node --version` | pass | ORCHESTRATOR | command output |\n\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {probe} | documentation | Check the guide | {task} |\n\n## Status\n\nWorkflow: IMPLEMENT\nCurrent Task: {task}\nTask Base Commit: pending\nTask Final Commit: pending\nTest Retry Count: 0\nReview Retry Count: 0\n"
-            );
-            claims_docs_git(repo, &["init", "-q", "-b", "main"]);
-            claims_docs_write(repo, ".gitignore", ".dev/pipeline/\ntarget/\n");
-            claims_docs_write(
-                repo,
-                ".dev/project.md",
-                "<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"cargo test\"],\"documentation\":{\"paths\":[\"docs/\"],\"command\":[\"node --version\"]}}\n```\n",
-            );
-            claims_docs_write(repo, CLAIMS_DOCS_PROMPT, &text);
-            claims_docs_write(repo, ".dev/plans/documentation.md", &text);
-            for (path, content) in base {
-                claims_docs_write(repo, path, content);
-            }
-            if repo.join("Cargo.toml").exists() {
-                assert!(std::process::Command::new("cargo")
-                    .current_dir(repo)
-                    .args(["generate-lockfile", "--offline"])
-                    .status()
-                    .unwrap()
-                    .success());
-            }
-            claims_docs_git(repo, &["add", "-A"]);
-            claims_docs_git(repo, &["commit", "-q", "-m", "base"]);
-            let base = claims_docs_git(repo, &["rev-parse", "HEAD"]);
-            claims_docs_git(repo, &["checkout", "-q", "-b", "documentation"]);
-            claims_docs_write(
-                repo,
-                ".dev/pipeline/documentation/preflight.receipt.md",
-                "host: none\ndispatch_mode: routed\nrun_id: documentation-run\n",
-            );
-            let policy = json!({"paths":["docs/"],"command":[["node","--version"]]});
-            let content = json!({"documentation_binding":{"candidate_head":base,"integration_head":base,"common_base":base,"policy_sha256":digest(&serde_json::to_vec(&policy).unwrap()),"prompt_snapshot":text,"source_snapshot":text}});
-            std::fs::create_dir_all(repo.join(".git")).unwrap();
-            store(repo)
-                .unwrap()
-                .publish(&pipeline::report::EvidenceRecord {
-                    schema_version: 1,
-                    event_id: "run".into(),
-                    operation_id: "fixture".into(),
-                    run_id: "documentation-run".into(),
-                    plan_generation: None,
-                    task_id: None,
-                    attempt_id: None,
-                    parent_attempt_id: None,
-                    phase: "pipeline".into(),
-                    source_kind: "run".into(),
-                    source_version: "1".into(),
-                    recorded_at_unix_ms: 0,
-                    content_hash: digest(&serde_json::to_vec(&content).unwrap()),
-                    content,
-                })
-                .unwrap();
-            Self {
-                dir,
-                task,
-                text,
-                base,
-            }
-        }
-
-        fn claims_docs_root(&self) -> &Path {
-            self.dir.path()
-        }
-
-        fn claims_docs_prompt(&self) -> std::path::PathBuf {
-            self.claims_docs_root().join(CLAIMS_DOCS_PROMPT)
-        }
-
-        /// Commits `files` and names the new commit as the Task Final Commit.
-        fn claims_docs_commit(&self, files: &[(&str, &str)]) -> String {
-            for (path, text) in files {
-                claims_docs_write(self.claims_docs_root(), path, text);
-                claims_docs_git(self.claims_docs_root(), &["add", "--", path]);
-            }
-            claims_docs_git(self.claims_docs_root(), &["commit", "-q", "-m", "change"]);
-            let head = claims_docs_git(self.claims_docs_root(), &["rev-parse", "HEAD"]);
-            std::fs::write(self.claims_docs_prompt(), self.status_text(&head)).unwrap();
-            head
-        }
-
-        fn status_text(&self, head: &str) -> String {
-            self.text
-                .replace(
-                    "Task Base Commit: pending",
-                    &format!("Task Base Commit: {}", self.base),
-                )
-                .replace(
-                    "Task Final Commit: pending",
-                    &format!("Task Final Commit: {head}"),
-                )
-        }
-
-        fn current(&self) -> String {
-            std::fs::read_to_string(self.claims_docs_prompt()).unwrap()
-        }
-
-        fn claims_docs_eligible(&self) -> bool {
-            select_task(
-                self.claims_docs_root(),
-                &self.claims_docs_prompt(),
-                &self.current(),
-                &self.task,
-            )
-            .is_some()
-        }
-
-        fn claims_docs_enter(&self) -> Result<bool, String> {
-            let custody = super::super::pipeline_driver::OperationCustody::acquire(
-                self.claims_docs_root(),
-                "documentation",
-            )
-            .unwrap();
-            direct_test_entry(
-                &custody,
-                self.claims_docs_root(),
-                &self.claims_docs_prompt(),
-                &self.current(),
-                &self.task,
-            )
-        }
-
-        /// Requests the checkpoint, answers it with passing document checks and submits that.
-        fn submit(&self) -> Result<bool, String> {
-            assert_eq!(self.claims_docs_enter(), Ok(true));
-            let root = self.claims_docs_root().join(".dev/pipeline/documentation");
-            let action: Value = serde_json::from_slice(
-                &std::fs::read(root.join("documentation-action.json")).unwrap(),
-            )
-            .unwrap();
-            let checkpoint = &action["checkpoint"];
-            let output = "documents checked";
-            let receipt = json!({"receipt_id":format!("receipt-{}", checkpoint["revision"]),"checkpoint_id":checkpoint["checkpoint_id"],"revision":checkpoint["revision"],"prompt_sha256":checkpoint["prompt_sha256"],"execution_binding_sha256":checkpoint["execution_binding_sha256"],"commit":checkpoint["commit"],"accepted":true,
-                "documentation":{"selection":action["selection"],"checks":[{"check_id":action["selection"]["checks"][0],"command":["node","--version"],"exit_code":0,"output":output,"output_sha256":digest(output.as_bytes())}]}});
-            std::fs::write(
-                root.join("orchestrator-receipt.json"),
-                serde_json::to_vec(&receipt).unwrap(),
-            )
-            .unwrap();
-            self.claims_docs_enter()
-        }
-
-        fn accepted(&self) -> bool {
-            self.claims_docs_root()
-                .join(".dev/pipeline/documentation")
-                .join(&self.task)
-                .join("documentation-accepted.json")
-                .exists()
-        }
-
-        fn verified(&self) -> Option<Result<String, String>> {
-            verified_task(
-                self.claims_docs_root(),
-                &self.claims_docs_prompt(),
-                &self.current(),
-                &self.task,
-            )
-        }
-    }
-
-    /// Runs `body` on a new fixture, inside its directory, and restores the process directory
-    /// before the fixture is removed.
-    fn claims_docs_case(files: &[&str], base: &[(&str, &str)], body: impl FnOnce(&ClaimsDocs)) {
-        let _env_guard = crate::commands::ENV_GUARD
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let outside = std::env::current_dir().unwrap();
-        let plan = ClaimsDocs::claims_docs_open(files, base);
-        std::env::set_current_dir(plan.claims_docs_root()).unwrap();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&plan)));
-        std::env::set_current_dir(outside).unwrap();
-        if let Err(panic) = outcome {
-            std::panic::resume_unwind(panic);
-        }
-    }
-    fn claims_docs_table(rows: &[(&str, &str, &str, &str)]) -> String {
-        let mut table =
-            "| ID | Document | Claim | Code | Proof |\n|---|---|---|---|---|\n".to_owned();
-        for (id, range, claim, proof) in rows {
-            table.push_str(&format!(
-                "| {id} | {range} | {claim} | src/lib.rs | {proof} |\n"
-            ));
-        }
-        table
-    }
-
-    #[test]
-    fn unified_claims_docs_checkpoint_refuses_every_failed_row_then_accepts_the_repair() {
-        let files = ["docs/guide.md", CLAIMS_DOCS_TABLE];
-        claims_docs_case(&files, &[("docs/guide.md", "# Guide\n")], |plan| {
-            let guide = "# Guide\nIt works.\nIt is fast.\n";
-            let table = claims_docs_table(&[(
-                "C1",
-                "docs/guide.md:2-2",
-                "It works.",
-                "test: claimed tests::passes",
-            )]);
-            plan.claims_docs_commit(&[("docs/guide.md", guide), (CLAIMS_DOCS_TABLE, &table)]);
-            assert!(plan.claims_docs_eligible());
-
-            assert_eq!(
-                plan.submit(),
-                Err("documentation claims check failed: \
-                     C1: nonexistent test `claimed tests::passes`; \
-                     docs/guide.md:3: changed line is not registered"
-                    .to_owned())
-            );
-            assert!(!plan.accepted());
-            assert!(matches!(plan.verified(), Some(Err(_))));
-
-            let repaired = claims_docs_table(&[
-                ("C1", "docs/guide.md:2-2", "It works.", "rationale: design"),
-                (
-                    "C2",
-                    "docs/guide.md:3-3",
-                    "It is fast.",
-                    "rationale: design",
-                ),
-            ]);
-            let head = plan.claims_docs_commit(&[(CLAIMS_DOCS_TABLE, &repaired)]);
-            assert!(plan.claims_docs_eligible());
-            assert_eq!(plan.submit(), Ok(true));
-            assert!(plan.accepted());
-            let verified = plan.verified().unwrap().unwrap();
-            assert!(verified.ends_with(&head), "{verified}");
-        });
-    }
-
-    #[test]
-    fn unified_claims_docs_only_the_table_of_the_plan_keeps_the_checkpoint() {
-        let base = [("docs/guide.md", "# Guide\n")];
-        let document = [("docs/guide.md", "# Guide\n\n## More\n")];
-        for other in [".dev/plans/other.claims.md", ".dev/notes.md"] {
-            // The path changes in the history of the task.
-            claims_docs_case(&["docs/guide.md"], &base, |plan| {
-                plan.claims_docs_commit(&document);
-                assert!(plan.claims_docs_eligible());
-                plan.claims_docs_commit(&[(other, "changed\n")]);
-                assert!(!plan.claims_docs_eligible(), "{other}");
-            });
-            // The task declares the path and changes only its document.
-            claims_docs_case(&["docs/guide.md", other], &base, |plan| {
-                plan.claims_docs_commit(&document);
-                assert!(!plan.claims_docs_eligible(), "{other}");
-            });
-        }
-    }
-
-    #[test]
-    fn unified_claims_docs_only_english_document_changes_are_checked() {
-        // The claims step alone is called, because a submit hashes the test program each time.
-        let check = |plan: &ClaimsDocs| {
-            let (repo, prompt) = (plan.claims_docs_root(), plan.claims_docs_prompt());
-            let selection = select_task(repo, &prompt, &plan.current(), &plan.task).unwrap();
-            require_documentation_claims(repo, &prompt, &selection)
-        };
-        // A failing table does not stop a task that changes no English document.
-        let table = claims_docs_table(&[("C1", "docs/guide.md:9-9", "Absent.", "rationale: x")]);
-        let base = [("docs/guide.rst", "Guide\n"), (CLAIMS_DOCS_TABLE, &table)];
-        claims_docs_case(&["docs/guide.rst"], &base, |plan| {
-            plan.claims_docs_commit(&[("docs/guide.rst", "Updated guide\n")]);
-            assert_eq!(check(plan), Ok(()));
-        });
-
-        // An English change without a table fails each changed line.
-        let base = [("docs/guide.md", "# Guide\n")];
-        claims_docs_case(&["docs/guide.md"], &base, |plan| {
-            plan.claims_docs_commit(&[("docs/guide.md", "# Guide\nIt works.\n")]);
-            assert_eq!(
-                check(plan),
-                Err("documentation claims check failed: \
-                     docs/guide.md:2: changed line is not registered"
-                    .to_owned())
-            );
-        });
-    }
-    #[test]
-    fn unified_claims_docs_an_earlier_pass_holds_the_cited_row() {
-        let lib = [
-            "#[cfg(test)]\nmod tests {\n    #[test]\n    ",
-            "fn",
-            " passes() {}\n}\n",
-        ]
-        .concat();
-        let base = [
-            ("docs/guide.md", "# Guide\n"),
-            (
-                "Cargo.toml",
-                "[package]\nname = \"claimed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
-            ),
-            ("src/lib.rs", lib.as_str()),
-        ];
-        claims_docs_case(&["docs/guide.md", CLAIMS_DOCS_TABLE], &base, |plan| {
-            let table = claims_docs_table(&[(
-                "C1",
-                "docs/guide.md:2-2",
-                "It works.",
-                "test: claimed tests::passes",
-            )]);
-            let head = plan.claims_docs_commit(&[
-                ("docs/guide.md", "# Guide\nIt works.\n"),
-                (CLAIMS_DOCS_TABLE, &table),
-            ]);
-            let prompt = Path::new(CLAIMS_DOCS_PROMPT);
-            // A pass counts for a commit only when the run reads a clean worktree.
-            let status = plan.current();
-            std::fs::write(plan.claims_docs_prompt(), &plan.text).unwrap();
-            let mut selected = super::super::test_engine_selection::Selection::default();
-            super::super::test_engine_selection::selection_claims_extend(
-                plan.claims_docs_root(),
-                Some(prompt),
-                &head,
-                &mut selected,
-            );
-            let (_, run) = super::super::test_engine::run_selected(
-                plan.claims_docs_root(),
-                Some(prompt),
-                super::super::test_engine::RunMode::Affected,
-                Some(&plan.base),
-                Some(&head),
-                selected,
-                &|_| {},
-            )
-            .unwrap();
-            assert!(run.issues.is_empty(), "{:?}", run.issues);
-            std::fs::write(plan.claims_docs_prompt(), status).unwrap();
-
-            assert_eq!(plan.submit(), Ok(true));
-            assert!(plan.accepted());
-        });
-    }
-    #[test]
-    fn custody_blocks_contender_during_checkpoint_transaction() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().to_path_buf();
-        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let owner_repo = repo.clone();
-        let owner = std::thread::spawn(move || {
-            let custody =
-                super::super::pipeline_driver::OperationCustody::acquire(&owner_repo, "guide")
-                    .unwrap();
-            CHECKPOINT_BARRIER
-                .with(|control| *control.borrow_mut() = Some((reached_tx, release_rx)));
-            let mut state = CoordinatorState::new_legacy("guide", "prompt", "task", "test");
-            state.activate_codex_stop_v1("activation".into()).unwrap();
-            state
-                .guarded_entry(pipeline::coordinator::ExecutionBinding {
-                    version: pipeline::coordinator::ExecutionBinding::VERSION,
-                    binding_scope: "task".into(),
-                    worktree_root: "worktree".into(),
-                    executable_path: "executable".into(),
-                    executable_sha256: "digest".into(),
-                })
-                .unwrap();
-            let selection = DocumentationSelection {
-                run_id: "run".into(),
-                task_id: "task".into(),
-                contract_sha256: "contract".into(),
-                task_base: "base".into(),
-                task_commit: "head".into(),
-                head: "head".into(),
-                policy_sha256: "policy".into(),
-                checks: vec![],
-                commands: vec![],
-            };
-            create_checkpoint(
-                &custody,
-                &mut state,
-                &owner_repo,
-                &owner_repo.join("guide.prompt.md"),
-                "task",
-                selection,
-            )
-            .unwrap();
-            state.checkpoint.unwrap()
-        });
-        reached_rx.recv().unwrap();
-        assert!(super::super::pipeline_driver::OperationCustody::acquire(&repo, "guide").is_err());
-        assert!(!repo
-            .join(".dev/pipeline/guide/documentation-action.json")
-            .exists());
-        release_tx.send(()).unwrap();
-        let checkpoint = owner.join().unwrap();
-        assert!(checkpoint.consumed_receipt_id.is_none());
-        assert!(repo
-            .join(".dev/pipeline/guide/documentation-action.json")
-            .is_file());
-        assert!(super::super::pipeline_driver::OperationCustody::acquire(&repo, "guide").is_ok());
-    }
-
-    #[test]
-    fn accepted_documentation_publishes_a_non_model_disposition_and_no_expected() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().to_path_buf();
-        for args in [
-            vec!["init", "-q"],
-            vec!["config", "user.email", "fixture@example.invalid"],
-            vec!["config", "user.name", "Fixture"],
-        ] {
-            assert!(std::process::Command::new("git")
-                .current_dir(&repo)
-                .args(&args)
-                .status()
-                .unwrap()
-                .success());
-        }
-        let task = format!("T-{:02}", 3);
-        let text = format!("## Tasks\n- [ ] {task} — docs\n");
-        let prompt = repo.join(".dev/plans/docs.prompt.md");
-        std::fs::create_dir_all(prompt.parent().unwrap()).unwrap();
-        std::fs::write(&prompt, &text).unwrap();
-        let selection = DocumentationSelection {
-            run_id: "docs-run".into(),
-            task_id: task.clone(),
-            contract_sha256: "contract".into(),
-            task_base: "base".into(),
-            task_commit: "head".into(),
-            head: "head".into(),
-            policy_sha256: "policy".into(),
-            checks: vec![],
-            commands: vec![],
-        };
-        publish(
-            &repo,
-            &selection,
-            "documentation-accepted-fixture",
-            "documentation-accepted",
-            json!({"accepted": true}),
-        )
-        .unwrap();
-        let custody =
-            super::super::pipeline_driver::OperationCustody::acquire(&repo, "docs").unwrap();
-        let state = CoordinatorState::new_legacy("docs", "prompt", &task, "test");
-        publish_documentation_disposition(
-            &custody,
-            &repo,
-            &prompt,
-            &text,
-            &state,
-            &selection,
-            "documentation-accepted-fixture",
-            &digest(br#"{"accepted":true}"#),
-        )
-        .unwrap();
-        drop(custody);
-        let common = super::super::usage::git_common_dir_in(&repo).unwrap();
-        let store = pipeline::report::EvidenceStore::open(&common).unwrap();
-        let worktree = super::super::usage_capture::evidence_path_text(
-            &super::super::pipeline_execution::resolve_worktree_root(
-                &std::fs::canonicalize(&repo).unwrap(),
-            ),
-        );
-        let prompt_text = super::super::usage_capture::evidence_path_text(
-            &std::fs::canonicalize(&prompt).unwrap(),
-        );
-        let chains = super::super::usage_capture::read_plan_chains(
-            &store,
-            "docs-run",
-            &worktree,
-            &prompt_text,
-            &state.plan_scope,
-        )
-        .unwrap();
-        let events = &chains[&(task.clone(), "test".to_string())];
-        assert_eq!(events.len(), 1, "no TEST expected record is fabricated");
-        assert_eq!(events[0].source_kind, "route-disposition");
-        assert_eq!(events[0].content["kind"], "documentation_checkpoint");
-        assert_eq!(events[0].content["required"], false);
-        assert!(events[0].attempt_id.is_none());
-        assert!(events[0].content["expected_event_id"].is_null());
-        assert_eq!(
-            events[0].content["accepted_evidence_ref"]["event_id"],
-            "documentation-accepted-fixture"
-        );
-        assert!(
-            super::super::usage_capture::latest_required(events).is_none(),
-            "a documentation disposition is no required model attempt"
-        );
-    }
-
-    #[test]
-    fn legacy_projection_digest_is_judged_mismatched() {
-        let task = format!("T-{:02}", 1);
-        let text = format!("## Tasks\n- [ ] {task} — guide\n  - **Files**: `docs/guide.rst`\n");
-        let current = pipeline::task_spec::immutable_task_digest(&text);
-        assert!(current.starts_with("v1:"));
-        let legacy = digest(text.as_bytes());
-        let make = |contract_sha256: String| DocumentationSelection {
-            run_id: "run".into(),
-            task_id: "task".into(),
-            contract_sha256,
-            task_base: "base".into(),
-            task_commit: "head".into(),
-            head: "head".into(),
-            policy_sha256: "policy".into(),
-            checks: vec![],
-            commands: vec![],
-        };
-        let err = documentation_selection_matches(&make(current.clone()), &make(legacy))
-            .expect_err("an old-format digest is judged mismatched");
-        assert_eq!(err, "documentation selection changed");
-        assert!(documentation_selection_matches(&make(current.clone()), &make(current)).is_ok());
-    }
-
-    #[test]
-    fn audit_evidence_reason_gives_the_same_line_for_the_same_reason() {
-        let reason = "documentation verification must pass before AUDIT";
-        let line = documentation_audit_refusal_line(reason);
-        assert_eq!(
-            line,
-            "gal pipeline: documentation evidence invalid: documentation verification must pass before AUDIT"
-        );
-        assert_eq!(documentation_audit_refusal_line(reason), line);
-    }
-
-    #[test]
-    fn raw_diff_requires_safe_modes_and_both_paths() {
-        let config = DocumentationConfig {
-            paths: vec!["docs/".into()],
-            commands: vec![vec!["check".into()]],
-        };
-        for raw in [
-            ":100644 100644 a b M\0docs/guide.rst\0",
-            ":100644 100644 a b R100\0docs/old.rst\0docs/new.rst\0",
-            ":100644 000000 a 0 D\0docs/old.rst\0",
-        ] {
-            assert!(documentation_diff_is_safe(raw.as_bytes(), &config));
-        }
-        for raw in [
-            ":100644 100644 a b R100\0docs/old.rst\0src/new.rs\0",
-            ":100644 120000 a b M\0docs/guide.rst\0",
-            ":100644 100755 a b M\0docs/guide.rst\0",
-            ":100644 100644 a b M\0docs/guide.rst",
-            ":100644 100644 a b R100\0docs/old.rst\0",
-            ":100644 100644 a b X\0docs/guide.rst\0",
-        ] {
-            assert!(!documentation_diff_is_safe(raw.as_bytes(), &config));
-        }
-    }
-
-    #[test]
-    fn raw_diff_rejects_deleted_paths_outside_documentation_scope() {
-        let config = DocumentationConfig {
-            paths: vec!["docs/".into()],
-            commands: vec![vec!["check".into()]],
-        };
-        assert!(documentation_diff_is_safe(
-            b":100644 000000 a 0 D\0docs/old.rst\0",
-            &config
-        ));
-        assert!(!documentation_diff_is_safe(
-            b":100644 000000 a 0 D\0src/reader.rs\0",
-            &config
-        ));
-    }
-
-    #[test]
-    fn config_requires_nonempty_unique_portable_values() {
-        let project =
-            |json: &str| format!("<!-- gal:authoritative-check -->\n```json\n{json}\n```");
-        assert!(parse_documentation_config(&project(
-            r#"{"documentation":{"paths":["docs/"],"command":["node check.mjs --required"]}}"#
-        ))
-        .is_some());
-        for json in [
-            r#"{"documentation":{"paths":[],"command":["node check"]}}"#,
-            r#"{"documentation":{"paths":["docs/../src"],"command":["node check"]}}"#,
-            r#"{"documentation":{"paths":["docs/","docs/"],"command":["node check"]}}"#,
-            r#"{"documentation":{"paths":["docs/"],"command":["node check; echo bad"]}}"#,
-        ] {
-            assert!(parse_documentation_config(&project(json)).is_none());
-        }
-    }
-
-    #[test]
-    fn paths_use_components_and_exclude_contracts() {
-        assert!(documentation_path_matches("docs/", "docs/guide.rst"));
-        assert!(!documentation_path_matches("docs/", "docs-other/guide.rst"));
-        assert!(!documentation_path_matches(
-            "docs/",
-            "docs/structure/map.ndjson"
-        ));
-        assert!(!documentation_path_matches(
-            "plugins/",
-            "plugins/gal-core/commands/x/SKILL.md"
-        ));
-        assert!(!documentation_path_matches("README.md", "README.md/other"));
-        assert!(documentation_path_matches("README.md", "README.md"));
-        assert!(!documentation_path_matches(
-            "docs/",
-            "docs/README.md/../tool.rs"
-        ));
-        assert!(!documentation_path_matches("docs/", "docs/src/guide.rst"));
-    }
-
-    #[test]
-    fn invalid_scope_and_command_arrays_cannot_supply_documentation_config() {
-        for path in [
-            "",
-            "/docs/",
-            "C:/docs/",
-            "../docs/",
-            "docs//",
-            "docs/./",
-            "docs/../",
-            "docs\\guide.rst",
-            "docs/ guide.rst",
-            "docs/*.rst",
-        ] {
-            let project = format!(
-                "<!-- gal:authoritative-check -->\n```json\n{}\n```",
-                serde_json::json!({"documentation":{"paths":[path], "command":["check docs"]}})
-            );
-            assert!(parse_documentation_config(&project).is_none(), "{path}");
-        }
-        for commands in [
-            serde_json::json!([]),
-            serde_json::json!([""]),
-            serde_json::json!(["check docs", "check\tdocs"]),
-            serde_json::json!([7]),
-        ] {
-            let project = format!(
-                "<!-- gal:authoritative-check -->\n```json\n{}\n```",
-                serde_json::json!({"documentation":{"paths":["docs/"], "command":commands}})
-            );
-            assert!(parse_documentation_config(&project).is_none(), "{commands}");
-        }
-    }
-
-    #[test]
-    fn portable_commands_reject_shell_syntax_and_preserve_arguments() {
-        assert_eq!(
-            portable_command("node  check.mjs\t--required"),
-            Some(vec!["node".into(), "check.mjs".into(), "--required".into()])
-        );
-        for command in [
-            "",
-            "node 'check.mjs'",
-            "node \"check.mjs\"",
-            "check > out",
-            "check < in",
-            "check | other",
-            "check && other",
-            "check; other",
-            "check $HOME",
-            "check %TEMP%",
-            "check $(other)",
-            "check `other`",
-            "check docs\\guide",
-            "check\nother",
-            "check #comment",
-            "check &",
-            "CHECK_MODE=docs node check.mjs",
-            "for item in docs",
-            "exit 0",
-            "return 0",
-            "cd docs",
-            ": docs",
-            ". check.sh",
-            "EXIT 0",
-        ] {
-            assert!(portable_command(command).is_none(), "{command}");
-        }
-        assert!(declared_commands("`check docs` > output", false).is_none());
-        assert!(declared_commands("`check docs` && `check docs`", false).is_none());
-        assert!(declared_commands("`check docs` trailing words", false).is_none());
-    }
-
-    const TRUSTED_PROOF_ARGV: &str = "node tools/writing/check.mjs --required";
-
-    fn trusted_proof_repo(commands: &[&str]) -> tempfile::TempDir {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join(".dev")).unwrap();
-        let config = serde_json::json!({"documentation":{"paths":["docs/"], "command": commands}});
-        let project = format!("<!-- gal:authoritative-check -->\n```json\n{config}\n```\n");
-        std::fs::write(temp.path().join(".dev/project.md"), project).unwrap();
-        temp
-    }
-
-    #[test]
-    fn trusted_proof_command_span_is_stripped_and_plain_line_is_kept() {
-        let temp = trusted_proof_repo(&[TRUSTED_PROOF_ARGV]);
-        let predicate = trusted_proof_command_predicate(temp.path());
-        assert!(predicate(TRUSTED_PROOF_ARGV));
-        let spanned = format!("- Acceptance: `{TRUSTED_PROOF_ARGV}`");
-        let plain = format!("- Acceptance: {TRUSTED_PROOF_ARGV}");
-        assert_eq!(without_trusted_proof_spans(temp.path(), &spanned), plain);
-        assert_eq!(without_trusted_proof_spans(temp.path(), &plain), plain);
-        assert!(!without_trusted_proof_spans(temp.path(), &spanned).contains('`'));
-    }
-
-    #[test]
-    fn trusted_proof_command_mixed_fixture_keeps_normal_and_spaced_paths() {
-        let temp = trusted_proof_repo(&[TRUSTED_PROOF_ARGV]);
-        let text = format!(
-            "- Files: `crates/a/b.rs`, `docs/my guide.md`, `{TRUSTED_PROOF_ARGV}`\n\
-             - Acceptance: `{TRUSTED_PROOF_ARGV}`\n"
-        );
-        let stripped = without_trusted_proof_spans(temp.path(), &text);
-        assert!(stripped.contains("`crates/a/b.rs`"));
-        assert!(stripped.contains("`docs/my guide.md`"));
-        assert!(!stripped.contains(&format!("`{TRUSTED_PROOF_ARGV}`")));
-        assert_eq!(stripped.matches(TRUSTED_PROOF_ARGV).count(), 2);
-        assert_eq!(stripped.matches('`').count(), 4);
-    }
-
-    #[test]
-    fn trusted_proof_command_rejects_untrusted_inputs() {
-        let temp = trusted_proof_repo(&[TRUSTED_PROOF_ARGV]);
-        let predicate = trusted_proof_command_predicate(temp.path());
-        for untrusted in [
-            "node tools/writing/check.mjs --required --extra",
-            "node tools/writing/check.mjs --required && node other.mjs",
-            "node tools/writing/other.mjs --required",
-        ] {
-            assert!(!predicate(untrusted), "{untrusted}");
-        }
-        let missing = tempfile::tempdir().unwrap();
-        assert!(!trusted_proof_command_predicate(missing.path())(
-            TRUSTED_PROOF_ARGV
-        ));
-    }
-
-    #[test]
-    fn trusted_proof_command_structure_map_stays_protected() {
-        let temp = trusted_proof_repo(&[TRUSTED_PROOF_ARGV]);
-        let path = "docs/structure/structure-map.ndjson";
-        let text = format!("- Files: `{path}`");
-        assert_eq!(without_trusted_proof_spans(temp.path(), &text), text);
-        assert!(!documentation_path_matches("docs/", path));
-    }
-
-    #[test]
-    fn trusted_proof_command_code_task_text_is_unchanged() {
-        let temp = trusted_proof_repo(&[TRUSTED_PROOF_ARGV]);
-        let text = "- Acceptance: `cargo test -p gal-cli --bin gal` and `cargo test -p gal-cli`\n";
-        assert_eq!(without_trusted_proof_spans(temp.path(), text), text);
-    }
-
-    fn declared_from(field: &[&str]) -> Option<Vec<String>> {
-        let task = format!("T-{:02}", 1);
-        let plan = format!("## Tasks\n- [ ] {task} work\n  {}\n", field.join("\n  "));
-        declared_paths(&plan, &task, field)
-    }
-
-    #[test]
-    fn file_declarations_require_complete_unique_path_spans() {
-        assert_eq!(
-            declared_from(&["- **Files**:", "  - `docs/guide.rst`, `README.md`"]),
-            Some(vec!["docs/guide.rst".into(), "README.md".into()])
-        );
-        for field in [
-            "- **Files**: docs/guide.rst",
-            "- **Files**: `docs/guide.rst`, src/main.rs",
-            "- **Files**: `docs/guide.rst`, `docs/guide.rst`",
-            "- **Files**: `docs/guide.rst",
-        ] {
-            assert!(declared_from(&[field]).is_none(), "{field}");
-        }
-    }
-
-    #[test]
-    fn canonical_gate_declared_paths_only_refuse_more_than_the_parser() {
-        assert_eq!(
-            declared_from(&["- **Files**: `docs/guide.rst`"]),
-            Some(vec!["docs/guide.rst".into()])
-        );
-        for field in [
-            "- **Files**: `docs/guide.rst`: the guide",
-            "- **Files**: `docs/guide.rst`, `docs/guide.rst`",
-            "- **Files**: `docs/guide.rst`, `Docs/Guide.rst`",
-            "- **Files**: `docs/{guide,other}.rst`",
-            "- **Files**: `docs/{guide}.rst`",
-            "- **Files**: `docs/{.rst`",
-            "- **Files**: ` docs/guide.rst `",
-            "- Files: `docs/guide.rst`",
-        ] {
-            assert!(declared_from(&[field]).is_none(), "{field}");
-        }
-    }
-
-    #[test]
-    fn documentation_config_does_not_replace_legacy_authoritative_commands() {
-        let project = "<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"cargo test --workspace\",\"cargo clippy --workspace\"],\"documentation\":{\"paths\":[\"README.md\"],\"command\":[\"node check.mjs\"]}}\n```";
-        assert_eq!(
-            super::super::finalize_check::locate_authoritative_commands(project),
-            Some(vec![
-                "cargo test --workspace".into(),
-                "cargo clippy --workspace".into()
-            ])
-        );
-        assert_eq!(
-            parse_documentation_config(project).unwrap().commands,
-            vec![vec!["node".to_string(), "check.mjs".to_string()]]
-        );
-    }
-
-    /// A guarded documentation run whose one task was accepted through the production checkpoint
-    /// flow, then ended as a verified goal and archived.
-    struct ArchivedDocsFixture {
-        _repo: tempfile::TempDir,
-        root: std::path::PathBuf,
-        prompt: std::path::PathBuf,
-        scope: std::path::PathBuf,
-        text: String,
-        base: String,
-        task: String,
-    }
-
-    /// Runs a test body that changes the process directory, under the shared lock, and restores
-    /// the directory even when the body panics.
-    fn in_restored_directory(body: impl FnOnce()) {
-        let _guard = crate::commands::ENV_GUARD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let original = std::env::current_dir().unwrap();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
-        std::env::set_current_dir(original).unwrap();
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
-        }
-    }
-
-    fn archived_docs_git(root: &Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .current_dir(root)
-            .args([
-                "-c",
-                "user.name=fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
-    }
-
-    impl ArchivedDocsFixture {
-        fn accepted_run(outcome: &str) -> Self {
-            let repo = tempfile::tempdir().unwrap();
-            let root = repo.path().canonicalize().unwrap();
-            let root = std::path::PathBuf::from(
-                super::super::pipeline_execution::binding_path_text(&root),
-            );
-            let git = |args: &[&str]| archived_docs_git(&root, args);
-            git(&["init", "-q", "-b", "main"]);
-            git(&["config", "core.autocrlf", "false"]);
-            for directory in [".dev/plans", "docs"] {
-                std::fs::create_dir_all(root.join(directory)).unwrap();
-            }
-            std::fs::write(root.join(".gitignore"), ".dev/pipeline/\n.dev/reports/\n").unwrap();
-            std::fs::write(root.join(".dev/project.md"), "<!-- gal:authoritative-check -->\n```json\n{\"command\":[\"cargo test\"],\"documentation\":{\"paths\":[\"docs/\"],\"command\":[\"node --version\"]}}\n```\n").unwrap();
-            std::fs::write(root.join("docs/guide.rst"), "Original guide\n").unwrap();
-            let task = format!("T-{:02}", 1);
-            let probe = task.replacen('T', "TP", 1);
-            let text = format!(
-                "# Documentation fixture\n\n## Goal\nUpdate the guide.\n\n## Success Criteria\nThe guide describes the feature.\n\n## Tasks\n\n- [ ] {task} — Update the guide\n  - **Verification Impact**: {{\"contract_docs\":true,\"code_logic\":false,\"cli_surface\":false,\"cross_boundary\":false}}\n  - **Files**: `docs/guide.rst`\n  - **Change**: Update the guide.\n  - **Acceptance**: `node --version`\n\n## Verification Map\n\n| Task | Layer | Proof Command | Expected | Producer | Evidence |\n| --- | --- | --- | --- | --- | --- |\n| {task} | contract-doc | `node --version` | pass | ORCHESTRATOR | command output |\n\n## Test Plan\n\n| ID | Type | Description | Covers |\n| --- | --- | --- | --- |\n| {probe} | documentation | Check the guide | {task} |\n\n## Status\n\nWorkflow: IMPLEMENT\nCurrent Task: {task}\nTask Base Commit: pending\nTask Final Commit: pending\nTest Retry Count: 0\nReview Retry Count: 0\n"
-            );
-            let prompt = root.join(".dev/plans/documentation.prompt.md");
-            std::fs::write(&prompt, &text).unwrap();
-            std::fs::write(prompt.with_file_name("documentation.md"), &text).unwrap();
-            git(&["add", "."]);
-            git(&["commit", "-q", "-m", "fixture base"]);
-            let base = git(&["rev-parse", "HEAD"]);
-            git(&["checkout", "-q", "-b", "documentation"]);
-            std::fs::write(root.join("docs/guide.rst"), "Updated guide\n").unwrap();
-            git(&["add", "docs/guide.rst"]);
-            git(&["commit", "-q", "-m", "update guide"]);
-            let head = git(&["rev-parse", "HEAD"]);
-            let started = text
-                .replace(
-                    "Task Base Commit: pending",
-                    &format!("Task Base Commit: {base}"),
-                )
-                .replace(
-                    "Task Final Commit: pending",
-                    &format!("Task Final Commit: {head}"),
-                );
-            std::fs::write(&prompt, &started).unwrap();
-            let scope = root.join(".dev/pipeline/documentation");
-            std::fs::create_dir_all(&scope).unwrap();
-            let preflight = scope.join("preflight.receipt.md");
-            std::fs::write(
-                &preflight,
-                "run_id: docs-run\nhost: none\ndispatch_mode: routed\n",
-            )
-            .unwrap();
-            let policy = json!({"paths":["docs/"],"command":[["node","--version"]]});
-            let content = json!({"git_base":base,"documentation_binding":{"candidate_head":base,
-                "integration_head":base,"common_base":base,
-                "policy_sha256":digest(&serde_json::to_vec(&policy).unwrap()),
-                "prompt_snapshot":text,"source_snapshot":text}});
-            store(&root)
-                .unwrap()
-                .publish(&pipeline::report::EvidenceRecord {
-                    schema_version: 1,
-                    event_id: "run".into(),
-                    operation_id: "fixture".into(),
-                    run_id: "docs-run".into(),
-                    plan_generation: None,
-                    task_id: None,
-                    attempt_id: None,
-                    parent_attempt_id: None,
-                    phase: "pipeline".into(),
-                    source_kind: "run".into(),
-                    source_version: "1".into(),
-                    recorded_at_unix_ms: 0,
-                    content_hash: digest(&serde_json::to_vec(&content).unwrap()),
-                    content,
-                })
-                .unwrap();
-            std::env::set_current_dir(&root).unwrap();
-
-            let executable = std::env::current_exe()
-                .and_then(std::fs::canonicalize)
-                .unwrap();
-            let binding = super::super::pipeline_driver::coordinator_execution_binding(
-                "documentation",
-                &std::fs::canonicalize(&root).unwrap(),
-                &executable,
-            )
-            .unwrap();
-            let mut state = CoordinatorState::new_legacy(
-                "documentation",
-                digest(started.as_bytes()),
-                &task,
-                "test",
-            );
-            state.activate_codex_stop_v1("activation".into()).unwrap();
-            state.guarded_entry(binding.clone()).unwrap();
-            let custody =
-                super::super::pipeline_driver::OperationCustody::acquire(&root, "documentation")
-                    .unwrap();
-            assert!(
-                request_checkpoint(&custody, &mut state, &root, &prompt, &started, &task).unwrap()
-            );
-            let checkpoint = state.checkpoint.clone().unwrap();
-            let selection = select_task(&root, &prompt, &started, &task).unwrap();
-            let checks = selection
-                .checks
-                .iter()
-                .flat_map(|check| {
-                    selection.commands.iter().map(|command| DocumentationCheck {
-                        check_id: check.clone(),
-                        command: command.clone(),
-                        exit_code: 0,
-                        output: "v1".into(),
-                        output_sha256: digest(b"v1"),
-                    })
-                })
-                .collect();
-            let evidence = DocumentationEvidence { selection, checks };
-            let receipt = CheckpointReceipt {
-                receipt_id: "docs-receipt".into(),
-                checkpoint_id: checkpoint.checkpoint_id.clone(),
-                revision: checkpoint.revision,
-                prompt_sha256: checkpoint.prompt_sha256.clone(),
-                execution_binding_sha256: checkpoint.execution_binding_sha256.clone(),
-                commit: checkpoint.commit.clone(),
-                accepted: true,
-            };
-            let raw = serde_json::to_vec(&json!({"documentation":evidence.value()})).unwrap();
-            submit_checkpoint(&custody, &mut state, &scope, receipt, &raw, &head).unwrap();
-            drop(custody);
-            std::fs::write(
-                scope.join("coordinator.json"),
-                serde_json::to_vec(&state).unwrap(),
-            )
-            .unwrap();
-
-            let finished = started.replace(
-                &format!("- [ ] {task} — Update the guide"),
-                &format!("- [x] {task} — Update the guide *({})*", &head[..9]),
-            );
-            std::fs::write(&prompt, &finished).unwrap();
-            git(&["add", ".dev/plans"]);
-            git(&["commit", "-q", "-m", "record task"]);
-            let verified = git(&["rev-parse", "HEAD"]);
-            let coordinator = std::fs::canonicalize(scope.join("coordinator.json")).unwrap();
-            let envelope = format!(
-                "binding_scope: coordinator:documentation\nexecution_binding_sha256: {}\nexecutable_path: {}\nexecutable_sha256: {}\nplan_scope: documentation\ncoordinator_path: {}\n",
-                binding.digest().unwrap(),
-                binding.executable_path,
-                binding.executable_sha256,
-                coordinator.to_string_lossy().replace('\\', "/"),
-            );
-            std::fs::write(
-                &preflight,
-                format!("{envelope}run_id: docs-run\nhost: none\ndispatch_mode: routed\n"),
-            )
-            .unwrap();
-            let commit = state
-                .checkpoint
-                .as_ref()
-                .and_then(|checkpoint| checkpoint.commit.clone())
-                .unwrap_or_else(|| "none".into());
-            std::fs::write(
-                scope.join("pipeline-handback-check.receipt.md"),
-                format!(
-                    "{envelope}decision: goal-verified\nvoluntary_response_authorized: true\nhead: {verified}\ncoordinator_revision: {}\ncoordinator_commit: {commit}\n",
-                    state.revision
-                ),
-            )
-            .unwrap();
-            super::super::report_capture::associate_run(
-                &root.join(".git"),
-                &preflight,
-                "docs-run",
-                "op-docs",
-            )
-            .unwrap();
-            super::super::report_capture::record_pipeline_terminal(
-                &root, &prompt, "docs-run", outcome,
-            )
-            .unwrap();
-            super::super::report_capture::assemble_run_archive(
-                &root,
-                &super::super::report_capture::ArchiveIdentity::Run("docs-run".into()),
-            )
-            .unwrap();
-            Self {
-                _repo: repo,
-                root,
-                prompt,
-                scope,
-                text: finished,
-                base,
-                task,
-            }
-        }
-
-        /// Everything that a documentation consumer reads about the ended run.
-        fn consumer_view(&self) -> Vec<String> {
-            let pin = super::super::pipeline_preflight::read_verification_pin(&self.prompt);
-            let selection = select_finalize(&self.root, &self.prompt, &self.text);
-            let history = integration_history_commands(
-                &self.root,
-                &self.prompt,
-                &self.text,
-                "main",
-                &self.base,
-                &self.base,
-            );
-            vec![
-                format!("{pin:?}"),
-                format!("{selection:?}"),
-                format!("{history:?}"),
-            ]
-        }
-
-        fn envelope(&self) -> Result<super::super::finalize_check::ReceiptEnvelope, String> {
-            super::super::finalize_check::receipt_envelope(Some("coordinator:documentation"), None)
-        }
-
-        fn terminal_record_files(&self) -> Vec<std::path::PathBuf> {
-            let mut pending = vec![self.root.join(".git/gal/evidence/v1/docs-run")];
-            let mut found = Vec::new();
-            while let Some(directory) = pending.pop() {
-                for entry in std::fs::read_dir(directory).unwrap() {
-                    let path = entry.unwrap().path();
-                    if path.is_dir() {
-                        pending.push(path);
-                    } else if path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("pipeline-terminal."))
-                    {
-                        found.push(path);
-                    }
-                }
-            }
-            found.sort();
-            found
-        }
-
-        fn assert_custody_refused(&self, reason: &str) {
-            let error = self.envelope().expect_err(reason);
-            assert!(error.contains(reason), "{reason}: {error}");
-            let selection = select_finalize(&self.root, &self.prompt, &self.text);
-            assert!(selection.is_err(), "{reason}: {selection:?}");
-            assert_eq!(
-                super::super::pipeline_preflight::read_verification_pin(&self.prompt),
-                Err(super::super::pipeline_preflight::PinError::Unparseable),
-                "{reason}"
-            );
-        }
-    }
-
-    #[test]
-    fn report_reader_documentation_consumers_agree_after_scope_removal() {
-        in_restored_directory(|| {
-            let fixture = ArchivedDocsFixture::accepted_run("goal-verified");
-            let before = fixture.consumer_view();
-            assert!(before[1].contains("route: \"documentation\""), "{before:?}");
-            assert!(before[2].starts_with("Ok("), "{before:?}");
-            let live = fixture.envelope().unwrap();
-            let receipt =
-                std::fs::read_to_string(fixture.scope.join("preflight.receipt.md")).unwrap();
-            let identity = super::super::pipeline_handback_check::runtime_receipt_identity(
-                &fixture.prompt,
-                &fixture.root,
-            )
-            .unwrap();
-
-            std::fs::remove_dir_all(&fixture.scope).unwrap();
-            assert_eq!(fixture.consumer_view(), before);
-            let archived = fixture.envelope().unwrap();
-            let citation = archived.success_handoff.clone().unwrap();
-            assert_eq!(live.success_handoff, None);
-            assert_eq!(
-                super::super::finalize_check::ReceiptEnvelope {
-                    success_handoff: None,
-                    ..archived.clone()
-                },
-                live
-            );
-            // The receipt from the live scope and a later bound receipt both verify.
-            super::super::finalize_check::verify_receipt_envelope(&receipt, &archived).unwrap();
-            let later = super::super::finalize_check::bind_receipt("later: gate".into(), &archived)
-                .unwrap();
-            assert!(later.contains(&format!("success_handoff_sha256: {citation}")));
-            let forged = later.replace(&citation, &"0".repeat(64));
-            assert!(
-                super::super::finalize_check::verify_receipt_envelope(&forged, &archived).is_err()
-            );
-            assert_eq!(
-                super::super::pipeline_handback_check::runtime_receipt_identity(
-                    &fixture.prompt,
-                    &fixture.root,
-                )
-                .unwrap(),
-                format!("{identity}success_handoff_sha256: {citation}\n")
-            );
-            assert!(!fixture.scope.exists());
-        });
-    }
-
-    #[test]
-    fn report_reader_live_pin_refuses_what_verification_pin_still_reads() {
-        use super::super::pipeline_preflight::{read_pin, read_verification_pin, PinError};
-        in_restored_directory(|| {
-            let fixture = ArchivedDocsFixture::accepted_run("goal-verified");
-            let live = read_pin(&fixture.prompt).unwrap();
-            let accepted =
-                || verified_task(&fixture.root, &fixture.prompt, &fixture.text, &fixture.task);
-            assert!(matches!(accepted(), Some(Ok(_))));
-
-            std::fs::remove_dir_all(&fixture.scope).unwrap();
-            assert_eq!(read_pin(&fixture.prompt), Err(PinError::Missing));
-            assert_eq!(read_verification_pin(&fixture.prompt), Ok(live));
-            // The per-task reader drives AUDIT and TEST, so an ended run gives it nothing.
-            assert!(accepted().is_none(), "{:?}", accepted());
-            assert!(!fixture.scope.exists());
-        });
-    }
-
-    #[test]
-    fn report_reader_refuses_each_broken_custody_without_downgrade() {
-        in_restored_directory(|| {
-            use super::super::report_capture::read_archived_handoff;
-            let fixture = ArchivedDocsFixture::accepted_run("goal-verified");
-            let read = |name: &str| std::fs::read_to_string(fixture.scope.join(name)).unwrap();
-            let preflight = read("preflight.receipt.md");
-            let handback = read("pipeline-handback-check.receipt.md");
-            let coordinator = std::fs::read(fixture.scope.join("coordinator.json")).unwrap();
-            std::fs::remove_dir_all(&fixture.scope).unwrap();
-            let handoff = read_archived_handoff(&fixture.root, "documentation")
-                .unwrap()
-                .unwrap();
-            let name = "pipeline-handback-check.receipt.md";
-            handoff.check_receipt(name, &handback).unwrap();
-            handoff
-                .check_receipt("preflight.receipt.md", &preflight)
-                .unwrap();
-            for (field, value) in [
-                ("head: ", "0000000"),
-                ("coordinator_revision: ", "999"),
-                ("coordinator_commit: ", "0000000"),
-            ] {
-                let altered: String = handback
-                    .lines()
-                    .map(|line| match line.strip_prefix(field) {
-                        Some(_) => format!("{field}{value}\n"),
-                        None => format!("{line}\n"),
-                    })
-                    .collect();
-                assert!(handoff.check_receipt(name, &altered).is_err(), "{field}");
-                assert!(
-                    handoff.check_receipt("later.receipt.md", &altered).is_err(),
-                    "{field}"
-                );
-            }
-            let other_run = preflight.replace("run_id: docs-run", "run_id: other-run");
-            assert!(handoff
-                .check_receipt("later.receipt.md", &other_run)
-                .is_err());
-            // Another scope has no retired run, so nothing stands in for its files.
-            assert!(read_archived_handoff(&fixture.root, "other")
-                .unwrap()
-                .is_none());
-
-            let mut advanced: CoordinatorState = serde_json::from_slice(&coordinator).unwrap();
-            advanced.revision += 1;
-            std::fs::create_dir_all(&fixture.scope).unwrap();
-            std::fs::write(
-                fixture.scope.join("coordinator.json"),
-                serde_json::to_vec(&advanced).unwrap(),
-            )
-            .unwrap();
-            let error = read_archived_handoff(&fixture.root, "documentation")
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(error.contains("coordinator advanced"), "{error}");
-            std::fs::remove_dir_all(&fixture.scope).unwrap();
-
-            let branch = archived_docs_git(&fixture.root, &["rev-parse", "--abbrev-ref", "HEAD"]);
-            archived_docs_git(&fixture.root, &["checkout", "-q", "main"]);
-            let error = fixture.envelope().unwrap_err();
-            assert!(error.contains("commit mismatch"), "{error}");
-            archived_docs_git(&fixture.root, &["checkout", "-q", &branch]);
-
-            let evidences = fixture.root.join(".dev/reports/evidences");
-            let archive = std::fs::read_dir(&evidences)
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .path();
-            let intact = std::fs::read(&archive).unwrap();
-            std::fs::write(&archive, &intact[..intact.len() / 2]).unwrap();
-            fixture.assert_custody_refused("ZIP read");
-            std::fs::remove_file(&archive).unwrap();
-            fixture.assert_custody_refused("archive unavailable");
-            std::fs::write(&archive, &intact).unwrap();
-            fixture.envelope().unwrap();
-
-            let files = fixture.terminal_record_files();
-            let stored: Vec<_> = files
-                .iter()
-                .map(|path| std::fs::read(path).unwrap())
-                .collect();
-            let record = files
-                .iter()
-                .position(|path| path.to_string_lossy().ends_with(".record.json"))
-                .unwrap();
-            let altered = String::from_utf8(stored[record].clone()).unwrap();
-            std::fs::write(&files[record], altered.replacen("docs-run", "docs-ran", 3)).unwrap();
-            assert!(fixture.envelope().is_err());
-            assert!(select_finalize(&fixture.root, &fixture.prompt, &fixture.text).is_err());
-            for path in &files {
-                std::fs::remove_file(path).unwrap();
-            }
-            fixture.assert_custody_refused("success handoff is missing");
-            for (path, bytes) in files.iter().zip(&stored) {
-                std::fs::write(path, bytes).unwrap();
-            }
-            fixture.envelope().unwrap();
-
-            // A preflight creates the scope directory before it associates its run.
-            std::fs::create_dir_all(&fixture.scope).unwrap();
-            super::super::report_capture::associate_run(
-                &fixture.root.join(".git"),
-                &fixture.scope.join("preflight.receipt.md"),
-                "docs-run-two",
-                "op-two",
-            )
-            .unwrap();
-            fixture.assert_custody_refused("newer run generation");
-            assert!(!fixture.scope.join("coordinator.json").exists());
-        });
-    }
-
-    #[test]
-    fn report_reader_never_accepts_a_failed_handoff() {
-        in_restored_directory(|| {
-            let fixture = ArchivedDocsFixture::accepted_run("design-defect");
-            std::fs::remove_dir_all(&fixture.scope).unwrap();
-            fixture.assert_custody_refused("no success handoff");
-        });
-    }
-}
+mod tests;
 
 #[cfg(test)]
 pub(crate) mod trusted_proof_fixture {

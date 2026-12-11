@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use tempfile::TempDir;
 
 mod common;
@@ -20,7 +20,7 @@ impl Fixture {
         let binary_dir = temp.path().join("bin");
         fs::create_dir_all(&binary_dir).unwrap();
         let binary = binary_dir.join(format!("gal{}", std::env::consts::EXE_SUFFIX));
-        copy_executable(Path::new(env!("CARGO_BIN_EXE_gal")), &binary);
+        copy_executable(common::cargo_built_gal_path(), &binary);
         let blocked_home = temp.path().join("blocked-home");
         fs::write(&blocked_home, b"not a directory").unwrap();
         Self {
@@ -48,11 +48,11 @@ impl Fixture {
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(&self.binary)
+        common::gal_command_at!(&self.binary, args[0])
             .current_dir(cwd)
             .env("USERPROFILE", &self.blocked_home)
             .env("HOME", &self.blocked_home)
-            .args(args)
+            .args(&args[1..])
             .output()
             .unwrap()
     }
@@ -202,12 +202,12 @@ fn init_refresh_and_render_adapters_preserve_materialization_reason() {
             fs::write(repo.join(".dev/project.md"), "# Fixture\n").unwrap();
         }
         let output = if name == "refresh-repo" {
-            Command::new(&fixture.binary)
+            common::gal_command_at!(&fixture.binary, args[0])
                 .current_dir(&repo)
                 .env("USERPROFILE", &fixture.blocked_home)
                 .env("HOME", &fixture.blocked_home)
                 .env("GAL_REFRESH_PATH", fixture.binary.parent().unwrap())
-                .args(&args)
+                .args(&args[1..])
                 .output()
                 .unwrap()
         } else {

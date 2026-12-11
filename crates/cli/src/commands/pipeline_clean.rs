@@ -1,10 +1,10 @@
 //! `gal pipeline-clean` — remove one closed plan runtime directory.
 
-use super::dispatch::resolve_scope;
 use super::report_capture::{
-    linked_metadata, read_link_node, refuse_proofless_cleanup, resolve_run, LinkNode,
-    RunAssociation,
+    refuse_open_operations_cleanup, refuse_proofless_cleanup, scope_link_nodes,
 };
+use super::run_state::run_binding::{resolve_run, RunAssociation};
+use crate::commands::run_state::plan_input::resolve_scope;
 use gal_engine::ExitCode;
 use gal_foundation::validated_repo_path::{ValidatedRepoPath, ValidatedRepoPathMode};
 use std::path::{Path, PathBuf};
@@ -79,13 +79,16 @@ fn pipeline_clean_impl(
     };
     let target = top.join(".dev").join("pipeline").join(&scope);
 
-    let common = match super::usage::git_common_dir_in(&top) {
+    let common = match pipeline::support::git_dir::git_common_dir_in(&top) {
         Ok(common) => common,
         Err(reason) => return refuse(err, &target, reason),
     };
     let receipt = target.join("preflight.receipt.md");
     match (resolve_run(&common, &receipt), proof) {
         (RunAssociation::None, None) => {
+            if let Err(reason) = refuse_open_operations_cleanup(&common, &receipt) {
+                return refuse(err, &target, reason);
+            }
             if let Err(reason) = refuse_proofless_cleanup(&common, &scope) {
                 return refuse(err, &target, reason);
             }
@@ -180,27 +183,6 @@ fn unlink_scope_links(scope: &Path) -> Result<(), String> {
             .map_err(|error| format!("{}: {error}", path.display()))?;
     }
     Ok(())
-}
-
-/// Classifies every link node under the scope without following any of them. An unsupported node
-/// is an error.
-pub(crate) fn scope_link_nodes(scope: &Path) -> Result<Vec<(PathBuf, LinkNode)>, String> {
-    let mut pending = vec![scope.to_path_buf()];
-    let mut links = Vec::new();
-    while let Some(directory) = pending.pop() {
-        let failed = |error: std::io::Error| format!("{}: {error}", directory.display());
-        for entry in std::fs::read_dir(&directory).map_err(failed)? {
-            let path = entry.map_err(failed)?.path();
-            let metadata = std::fs::symlink_metadata(&path).map_err(failed)?;
-            if linked_metadata(&metadata) {
-                let node = read_link_node(&path).map_err(|error| error.to_string())?;
-                links.push((path, node));
-            } else if metadata.is_dir() {
-                pending.push(path);
-            }
-        }
-    }
-    Ok(links)
 }
 
 #[cfg(test)]
@@ -398,6 +380,122 @@ mod tests {
         assert_eq!(exit, ExitCode::Success);
         assert!(!target_dir.exists());
         assert_sibling_unchanged(&sib_file, &sib_data);
+    }
+
+    /// A retired run `run`, with a preflight receipt naming it in the scope of `sample-plan`,
+    /// so the two-argument cleanup reads the scope as unbound. `operations` lists each
+    /// operation of the run and whether it has an end record.
+    fn retired_run_scope(repo: &Path, run: &str, operations: &[(&str, bool)]) -> PathBuf {
+        use crate::commands::run_state::evidence_record::{entry_id, event};
+        let store = pipeline::report::EvidenceStore::open(&repo.join(".git")).unwrap();
+        let terminal = event(
+            run,
+            "op-0000000000000000",
+            crate::commands::run_state::run_binding::TERMINAL_EVENT,
+            "pipeline",
+            "pipeline-terminal",
+            serde_json::json!({}),
+        );
+        store.publish(&terminal).unwrap();
+        for (operation, ended) in operations {
+            let entry = entry_id(operation).unwrap();
+            let begin = event(
+                &entry,
+                operation,
+                operation,
+                "finalize",
+                "operation-begin",
+                serde_json::json!({"run_id": run, "phase": "finalize"}),
+            );
+            store.publish(&begin).unwrap();
+            if *ended {
+                let end = event(
+                    &entry,
+                    operation,
+                    &format!("{operation}-end"),
+                    "finalize",
+                    "operation-end",
+                    serde_json::json!({"status": "completed"}),
+                );
+                store.publish(&end).unwrap();
+            }
+        }
+        let scope = repo.join(".dev").join("pipeline").join("sample-plan");
+        fs::create_dir_all(&scope).unwrap();
+        fs::write(
+            scope.join("preflight.receipt.md"),
+            format!("# pipeline-preflight receipt\nrun_id: {run}\n"),
+        )
+        .unwrap();
+        scope
+    }
+
+    fn clean_sample_plan(repo: &Path) -> (ExitCode, String) {
+        let _guard = CwdGuard::enter(repo);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = pipeline_clean_impl(
+            &[
+                "pipeline-clean".into(),
+                ".dev/plans/sample-plan.prompt.md".into(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        (code, String::from_utf8_lossy(&err).into_owned())
+    }
+
+    #[test]
+    fn cleanup_refuses_while_an_operation_of_the_run_has_no_end_record() {
+        let tmp = TempDir::new().unwrap();
+        let repo = init_test_repo(&tmp);
+        let scope = retired_run_scope(
+            &repo,
+            "run-clean-1",
+            &[
+                ("op-00000000000000a1", false),
+                ("op-00000000000000a2", true),
+            ],
+        );
+        let (code, err) = clean_sample_plan(&repo);
+        assert_eq!(code, ExitCode::Error, "{err}");
+        assert!(err.contains("op-00000000000000a1"), "{err}");
+        assert!(!err.contains("op-00000000000000a2"), "{err}");
+        assert!(
+            err.contains(
+                "gal usage end --operation op-00000000000000a1 --status stopped --reason <code>"
+            ),
+            "{err}"
+        );
+        assert!(
+            scope.join("preflight.receipt.md").exists(),
+            "nothing removed"
+        );
+    }
+
+    #[test]
+    fn cleanup_does_not_refuse_when_every_operation_of_the_run_is_ended() {
+        let tmp = TempDir::new().unwrap();
+        let repo = init_test_repo(&tmp);
+        let scope = retired_run_scope(&repo, "run-clean-2", &[("op-00000000000000b1", true)]);
+        let (code, err) = clean_sample_plan(&repo);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        assert!(!scope.exists());
+    }
+
+    #[test]
+    fn cleanup_does_not_refuse_an_open_operation_when_the_scope_names_no_run() {
+        let tmp = TempDir::new().unwrap();
+        let repo = init_test_repo(&tmp);
+        let scope = retired_run_scope(&repo, "run-clean-3", &[("op-00000000000000c1", false)]);
+        fs::write(
+            scope.join("preflight.receipt.md"),
+            "# pipeline-preflight receipt\n",
+        )
+        .unwrap();
+        let (code, err) = clean_sample_plan(&repo);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        assert!(!scope.exists());
     }
 
     #[test]

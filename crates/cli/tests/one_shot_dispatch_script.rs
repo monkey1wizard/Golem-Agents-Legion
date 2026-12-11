@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
+mod common;
+
 fn dispatch_script(args: &[&str], home: &Path, cwd: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_gal"))
+    common::gal_command!("dispatch-script")
         .current_dir(cwd)
-        .args(["dispatch-script"])
         .args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)

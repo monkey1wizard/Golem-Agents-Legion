@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "gal-cli"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "dirs",
  "dispatch",
@@ -315,9 +315,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "test-engine",
  "thiserror 2.0.18",
  "unicode-normalization",
- "wait-timeout",
  "windows-sys 0.61.2",
  "zip",
 ]
@@ -605,6 +605,7 @@ dependencies = [
  "base64",
  "dispatch",
  "fs2",
+ "regex",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -612,6 +613,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "unicode-normalization",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -660,7 +662,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.18",
  "toml",
 ]
 
@@ -933,6 +935,24 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "test-engine"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "dispatch",
+ "fs2",
+ "gal-foundation",
+ "libc",
+ "pipeline",
+ "regex",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "wait-timeout",
  "windows-sys 0.61.2",
 ]
 

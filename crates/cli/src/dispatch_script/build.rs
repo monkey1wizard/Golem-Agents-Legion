@@ -2,12 +2,24 @@
 //! `build_dispatch_block` dispatcher. Composes `super::model`.
 
 use super::model::*;
-use crate::commands::pipeline_preflight::{read_pin, DispatchMode as PinMode, PinError};
+use crate::commands::pipeline_preflight::{read_host_mode, HostMode};
+use crate::commands::run_state::preflight_pin::read_pin;
+use dispatch::host_session::HostKind;
 use dispatch::routing::{
     resolve_one_shot_route, resolve_worker_route, HostRouteCapability, ResolvedOneShotRoute,
     RoutingTable, SelectedRoute, WorkerRoute,
 };
 use dispatch::stage::{DispatchMode, Phase};
+use pipeline::preflight_pin::{DispatchMode as PinMode, PinError};
+
+/// Returns `(supports_model_selection, supports_effort_selection)` for a host name.
+fn host_capability_flags(host: &str) -> (bool, bool) {
+    match HostKind::parse(host) {
+        Some(HostKind::Claude) => (true, false),
+        Some(HostKind::Codex) => (true, true),
+        Some(HostKind::OpenCode | HostKind::Copilot | HostKind::Agy) | None => (false, false),
+    }
+}
 
 /// Build a golem dispatch block for the direct (non-pipeline) case. ACTION mirrors
 /// gal.ps1 L950-957: when extra dispatch tokens are present they are echoed (joined);
@@ -204,10 +216,34 @@ fn unreadable_preflight_block() -> DispatchBlock {
 /// carries the spec body. Placeholders are filled from the published attempt manifest.
 const HOST_SPAWN_REFERENCE: &str = "Bounded reference. spec_path: <published spec_path>. attempt_id: <attempt-id>. phase: <phase>. task: <task>. allowed_files: <allowed files from the published spec>. receipt_path: <receipt path from the published spec>. write_back: write the receipt at receipt_path as the spec instructs. Read the whole spec file at spec_path before acting, and follow it. Final reply: at most 15 lines with the outcome and receipt path, plus the first error with file and line range on failure. Do not include file contents, diffs, or passing-test output.";
 
+/// Appended to the implement SPAWN instruction under the `thin` host mode.
+const THIN_SELF_CHECK_LOOP: &str = " Thin self-check loop: after the edits, run `cargo check -p <crate> --message-format=short` for each changed crate, then run `gal test-run --mode affected --base <Task Base Commit> --head HEAD`, where the Task Base Commit is the value recorded in the execution prompt Status. Fix any failures and repeat the loop for at most three rounds. Report the final result truthfully, even when a failure remains. Make no commit, no push, and no edit to the execution prompt.";
+
+/// The ACTION text of a host-subagent block.
+const HOST_ACTION: &str = "OPEN, then SPAWN with the published spec and accepted model policy in fresh context, wait for final agent completion, then CLOSE. On native tool rejection or unsupported model/effort STOP without substitution or CLOSE. On timeout or unfinished agent STOP and do not CLOSE. Do not role-play the phase or launch an external CLI executor.";
+
+/// Appended to the test ACTION text under the `thin` host mode.
+const THIN_TEST_SKIP: &str =
+    "When OPEN prints `TEST_RECEIPT: gal-test-entry`, skip SPAWN and CLOSE.";
+
+/// `thin` guidance applies only when the preflight receipt holds a valid host-subagent pin and the
+/// `thin` host mode. A failed receipt can keep the host mode without a valid pin, so the pin is
+/// checked first.
+fn thin_host_mode(prompt: &str, repo_root: &str) -> bool {
+    let path = std::path::Path::new(prompt);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::Path::new(repo_root).join(path)
+    };
+    read_pin(&path).is_ok_and(|pin| pin.dispatch_mode == PinMode::HostSubagent)
+        && read_host_mode(&path) == HostMode::Thin
+}
+
 /// Native tool instructions use the immutable attempt published by OPEN as their
 /// model-policy source. Values in angle brackets are filled from that output.
 #[allow(clippy::too_many_arguments)]
-fn host_subagent_block(
+pub(super) fn host_subagent_block(
     golem: &str,
     phase: &str,
     task: &str,
@@ -227,7 +263,7 @@ fn host_subagent_block(
         effort: None,
     };
     offload_block(&target, phase, task, prompt, repo_root, fix)?;
-    let receipt = crate::commands::dispatch::resolve_receipt_path(
+    let receipt = pipeline::support::receipt_path::resolve_receipt_path(
         Some(std::path::Path::new(prompt)),
         Some(task),
         format!("{task}-{phase}.receipt.md"),
@@ -268,8 +304,8 @@ fn host_subagent_block(
             host: host.to_owned(),
             model: request.model.clone(),
             effort: request.effort.clone(),
-            supports_model_selection: matches!(host, "codex" | "claude"),
-            supports_effort_selection: host == "codex",
+            supports_model_selection: host_capability_flags(host).0,
+            supports_effort_selection: host_capability_flags(host).1,
         };
         let resolved =
             resolve_one_shot_route(&request, &RoutingTable::default(), Some(&capability))
@@ -318,16 +354,36 @@ fn host_subagent_block(
             r#"{"kind":"resume_host_subagent","binding":<exact driver-emitted binding>}"#.into(),
         ],
     };
-    let spawn = match host {
-        "codex" => format!(
+    let thin = thin_host_mode(prompt, repo_root);
+    let mut spawn = match HostKind::parse(host).ok_or("preflight receipt unreadable")? {
+        HostKind::Codex => format!(
             r#"Call collaboration.spawn_agent with {{agent_type: "default", task_name: "<attempt-id>", message: "{reference}", fork_turns: "none", model: "<MODEL>", reasoning_effort: "<EFFORT>"}}. Copy model and reasoning_effort from HOST_SUBAGENT_ATTEMPT. Explicit inherit omits model and reasoning_effort overrides. Omit reasoning_effort when effort=none."#,
             reference = HOST_SPAWN_REFERENCE
         ),
-        "claude" => format!(
+        HostKind::Claude => format!(
             r#"Use the Agent tool with subagent_type: "general-purpose", model: "<MODEL>", and prompt: "{reference}". Copy the accepted model from HOST_SUBAGENT_ATTEMPT. Include effort only when supported and configured. Explicit inherit omits model and effort overrides."#,
             reference = HOST_SPAWN_REFERENCE
         ),
-        _ => return Err("preflight receipt unreadable".into()),
+        HostKind::OpenCode => format!(
+            r#"Use the task tool with subagent_type: "general", and prompt: "{reference}". Take the child sessionID from the task tool result and record it as opencode:<ref> in CLOSE. The model always inherits from the parent session."#,
+            reference = HOST_SPAWN_REFERENCE
+        ),
+        HostKind::Copilot => format!(
+            r#"Use the task tool with subagent_type: "general-purpose", mode: "sync", and prompt: "{reference}". Then read COPILOT_AGENT_SESSION_ID in the shell and record it as copilot:<ref> in CLOSE. The model always inherits from the parent session."#,
+            reference = HOST_SPAWN_REFERENCE
+        ),
+        HostKind::Agy => format!(
+            r#"Use define_subagent to define a subagent type with TypeName and Role, then call invoke_subagent with that TypeName and prompt: "{reference}". Take the child conversationId from the invoke_subagent result and record it as agy:<ref> in CLOSE. The model always inherits from the parent session."#,
+            reference = HOST_SPAWN_REFERENCE
+        ),
+    };
+    if thin && matches!(Phase::from_str(phase), Ok(Phase::Implement)) {
+        spawn.push_str(THIN_SELF_CHECK_LOOP);
+    }
+    let action = if thin && matches!(Phase::from_str(phase), Ok(Phase::Test)) {
+        format!("{HOST_ACTION} {THIN_TEST_SKIP}")
+    } else {
+        HOST_ACTION.to_owned()
     };
     let mut block = DispatchBlock::new();
     block.push("ROLE", golem)
@@ -349,7 +405,7 @@ fn host_subagent_block(
         .push("FORBIDDEN_AGENTS", "golem-implementer, golem-tester, golem-auditor")
         .push("OPEN", format!("Run: {}. Optional --tier <tier> requires --tier-reason <reason>. Read the published attempt ID and spec path plus HOST_SUBAGENT_ATTEMPT before spawning. STOP if OPEN fails or its output is incomplete.", open.render()))
         .push("CLOSE", format!("Require final agent completion before CLOSE. Read profile from the published attempt manifest. For legacy_interactive run: {}. Substitute the exact published attempt ID and returned native session reference. For guarded codex_stop_v1 use: {} with kind resume_host_subagent and the exact binding emitted by the driver after durable checkpoint publication. Never fabricate the binding or use legacy --close/--session for a guarded attempt.", command.render(), guarded.render()))
-        .push("ACTION", "OPEN, then SPAWN with the published spec and accepted model policy in fresh context, wait for final agent completion, then CLOSE. On native tool rejection or unsupported model/effort STOP without substitution or CLOSE. On timeout or unfinished agent STOP and do not CLOSE. Do not role-play the phase or launch an external CLI executor.")
+        .push("ACTION", action)
         .push("ON_COMPLETE", format!("Record Dispatch: phase={phase} task={task} role={} executor=host-subagent host={host} model=<model> tier=<tier> effort=<effort> state=<state> session_id={host}:<ref> log=<path> attempt_id=<attempt-id> using validated CLOSE evidence, preserving all emitted fields. Write Verification Independence: DEGRADED_HOST_SUBAGENT in the execution prompt. Only completed validated evidence permits phase advancement.", Phase::from_str(phase).map_err(|e| e.to_string())?.role()));
     if fix {
         block.push("FIX_MODE", "true");
@@ -451,7 +507,7 @@ fn offload_block_with_route_args(
         );
     }
     Phase::from_str(phase).map_err(|_| format!("unsupported OFFLOAD phase '{phase}'"))?;
-    let receipt = crate::commands::dispatch::resolve_receipt_path(
+    let receipt = pipeline::support::receipt_path::resolve_receipt_path(
         Some(std::path::Path::new(dispatch_target)),
         Some(task_scope),
         format!("{task_scope}-{phase}.receipt.md"),
@@ -537,8 +593,8 @@ fn routed_role_block(
             host: host.to_owned(),
             model: None,
             effort: None,
-            supports_model_selection: matches!(host, "codex" | "claude"),
-            supports_effort_selection: host == "codex",
+            supports_model_selection: host_capability_flags(host).0,
+            supports_effort_selection: host_capability_flags(host).1,
         });
     let resolved = resolve_one_shot_route(request, routing, host_capability.as_ref())
         .map_err(|error| error.to_string())?;
@@ -589,9 +645,13 @@ fn routed_role_block(
         action_kind
     };
     let directive = if formal {
-        format!("Run the formal {role} review under its existing role contract and source snapshot. The orchestrator alone validates the verdict and applies planning changes. {directive}")
+        format!(
+            "Run the formal {role} review under its existing role contract and source snapshot. The orchestrator alone validates the verdict and applies planning changes. {directive}"
+        )
     } else if role == "golem-architect" {
-        format!("Treat the architect result as advisory. It cannot write the plan or set CLEAR. {directive}")
+        format!(
+            "Treat the architect result as advisory. It cannot write the plan or set CLEAR. {directive}"
+        )
     } else {
         directive
     };
@@ -678,7 +738,9 @@ pub fn build_dispatch_block(
             return error_block("--review-role must be architect, analyst, designer, or steward");
         }
         if resolve_golem(review_role).as_deref() != resolve_golem(intent).as_deref() {
-            return error_block("--review-role must match the dispatched role; refusing to consume an unused conditional route");
+            return error_block(
+                "--review-role must match the dispatched role; refusing to consume an unused conditional route",
+            );
         }
     }
     let route_context = if role_tokens.first().is_some_and(|token| {
@@ -745,8 +807,8 @@ pub fn build_dispatch_block(
             return error_block(
                 "Whole-branch audit is not dispatchable through dispatch-script. \
                  Finalize dispatches its top-down review with `gal pipeline <execution-prompt> \
-                 --phase finalize-review` on the AUDITOR route. Only an absent route degrades \
-                 to an in-process review marked DEGRADED_SAME_RUNTIME.",
+                 --phase finalize-review`. Finalize review runs on a host-subagent pin or the \
+                 AUDITOR route.",
             );
         }
         if mode == "bound" {
@@ -791,6 +853,9 @@ pub fn build_dispatch_block(
                 }),
                 pin.as_ref().and_then(|pin| pin.host.as_deref()),
             ) {
+                Ok(DispatchMode::Text) if parsed_phase == Phase::FinalizeReview => {
+                    return error_block(dispatch::run::FINALIZE_REVIEW_UNROUTED);
+                }
                 Ok(mode) => mode,
                 Err(error) => return error_block(&error.0),
             };
@@ -833,7 +898,9 @@ pub fn build_dispatch_block(
                     route_context.as_ref()
                 {
                     let Some(base) = base_target.as_ref() else {
-                        return error_block("one-shot model or effort override requires an effective routed phase route");
+                        return error_block(
+                            "one-shot model or effort override requires an effective routed phase route",
+                        );
                     };
                     if context.request.host_subagent.is_some() {
                         return error_block(

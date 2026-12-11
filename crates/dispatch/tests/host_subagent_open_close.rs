@@ -1,4 +1,7 @@
-use dispatch::host_attempt_state::{HostAttemptState, HostAttemptStateError};
+use dispatch::host_attempt_state::{
+    attempt_head_unmoved, HostAttemptState, HostAttemptStateError, HOST_ATTEMPT_CLOSE_HEAD_HEADER,
+    HOST_ATTEMPT_OPEN_HEAD_HEADER,
+};
 use sha2::Digest;
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
@@ -244,12 +247,14 @@ fn state() -> HostAttemptState {
         observed_model: None,
         observed_effort: None,
         prompt_sha256: Some("b".repeat(64)),
+        prompt_contract_sha256: None,
         receipt_sha256: Some("c".repeat(64)),
         log_sha256: Some("d".repeat(64)),
         snapshot_sha256: Some("e".repeat(64)),
         worktree_status_sha256: Some("f".repeat(64)),
         worktree_diff_sha256: Some("0".repeat(64)),
         receipt_format: None,
+        open_head: Some("1".repeat(40)),
     }
 }
 
@@ -3097,7 +3102,7 @@ fn host_subagent_finalize_review_inherit_closes_without_model_verification() {
 }
 
 #[test]
-fn host_subagent_finalize_review_routed_route_stays_routed_without_host_inherit() {
+fn finalize_review_host_pin_wins_over_route() {
     let root = tempfile::tempdir().unwrap();
     let state = finalize_state(root.path());
     let routing = root.path().join("routing.json");
@@ -3111,7 +3116,6 @@ fn host_subagent_finalize_review_routed_route_stays_routed_without_host_inherit(
         selected,
         dispatch::routing::SelectedRoute::Route(_)
     ));
-    // The host request stays pinned here, so the finalize-review precedence is what keeps the route.
     assert_eq!(
         dispatch::run::resolve_dispatch_mode(
             dispatch::stage::Phase::FinalizeReview,
@@ -3119,16 +3123,12 @@ fn host_subagent_finalize_review_routed_route_stays_routed_without_host_inherit(
             Some(dispatch::stage::DispatchMode::HostSubagent),
             None,
         ),
-        Ok(dispatch::stage::DispatchMode::Routed)
+        Ok(dispatch::stage::DispatchMode::HostSubagent)
     );
     let (args, spec) = finalize_args(root.path(), state.clone(), routing);
     let outcome = dispatch::run::run_dispatch(&args, &spec);
-    // No receipt path is configured, so the routed run stops at the receipt gate before any
-    // executor launches, and the host inherit path never opens an attempt.
-    assert_eq!(outcome.exit_code, 2);
-    assert_eq!(outcome.reason.as_deref(), Some("pipeline-receipt-required"));
-    assert!(!state.manifest_path().unwrap().exists());
-    assert!(!state.log_path.exists());
+    assert_eq!(outcome.exit_code, 0, "reason={:?}", outcome.reason);
+    assert!(state.manifest_path().unwrap().exists());
 }
 
 fn map_based_open(
@@ -3774,4 +3774,552 @@ fn missing_lease_recovery_preserves_red_proof_on_refusal_and_cleans_on_success()
     );
     assert!(!checkout.exists());
     assert_eq!(lease_counts(root.path()), (0, 0));
+}
+
+#[test]
+fn opencode_host_attempt_open_inherits_model() {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = local_state(root.path());
+    state.host = "opencode".into();
+    let (args, spec) = open_args(root.path(), state.clone());
+    let outcome = dispatch::run::run_dispatch(&args, &spec);
+    assert_eq!(outcome.exit_code, 0, "{:?}", outcome.reason);
+    let manifest =
+        HostAttemptState::load(&state.manifest_path().unwrap(), &state.attempt_id).unwrap();
+    assert_eq!(manifest.host, "opencode");
+    assert_eq!(manifest.model, "inherit");
+    assert_eq!(manifest.effort, None);
+    assert!(!manifest.policy_applied);
+}
+
+#[test]
+fn agy_host_attempt_open_inherits_model() {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = local_state(root.path());
+    state.host = "agy".into();
+    let (args, spec) = open_args(root.path(), state.clone());
+    let outcome = dispatch::run::run_dispatch(&args, &spec);
+    assert_eq!(outcome.exit_code, 0, "{:?}", outcome.reason);
+    let manifest =
+        HostAttemptState::load(&state.manifest_path().unwrap(), &state.attempt_id).unwrap();
+    assert_eq!(manifest.host, "agy");
+    assert_eq!(manifest.model, "inherit");
+    assert_eq!(manifest.effort, None);
+    assert!(!manifest.policy_applied);
+}
+
+#[test]
+fn copilot_host_attempt_open_inherits_model() {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = local_state(root.path());
+    state.host = "copilot".into();
+    let (args, spec) = open_args(root.path(), state.clone());
+    let outcome = dispatch::run::run_dispatch(&args, &spec);
+    assert_eq!(outcome.exit_code, 0, "{:?}", outcome.reason);
+    let manifest =
+        HostAttemptState::load(&state.manifest_path().unwrap(), &state.attempt_id).unwrap();
+    assert_eq!(manifest.host, "copilot");
+    assert_eq!(manifest.model, "inherit");
+    assert_eq!(manifest.effort, None);
+    assert!(!manifest.policy_applied);
+}
+
+#[test]
+fn host_close_committed_no_writeback_publishes_log_and_releases_leases() {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = local_state(root.path());
+    let home = host_fixture(root.path(), &mut state);
+    let (args, spec) = open_args(root.path(), state.clone());
+    assert_eq!(dispatch::run::run_dispatch(&args, &spec).exit_code, 0);
+    std::fs::write(state.receipt_path.as_ref().unwrap(), b"receipt").unwrap();
+    let result = dispatch::run::close_host_attempt(
+        root.path(),
+        &root.path().join(".dev/pipeline/task-a"),
+        "task-a",
+        &state.attempt_id,
+        "task-a",
+        "implement",
+        "claude",
+        "claude:a1",
+        home.path(),
+        &[],
+        &mut |_| Ok(()),
+        &dispatch::run::HostAttemptCloseHooks {
+            publish_no_writeback: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        result,
+        Err(dispatch::run::HostAttemptCloseError::NoWriteback)
+    );
+    let log = std::fs::read_to_string(&state.log_path).unwrap();
+    assert!(log.contains("terminal_state:  no-writeback"), "{log}");
+    assert_eq!(lease_counts(root.path()), (0, 0));
+    assert!(!close_claim_path(root.path(), &state.attempt_id).exists());
+    assert!(!state.snapshot_path.exists());
+    assert!(!state.spec_path.exists());
+    // HEAD did not move, so the log records the same commit at open and at close.
+    let head = git_head(root.path());
+    let manifest =
+        HostAttemptState::load(&state.manifest_path().unwrap(), &state.attempt_id).unwrap();
+    assert_eq!(manifest.open_head.as_deref(), Some(head.as_str()));
+    assert_eq!(
+        log_header(&log, HOST_ATTEMPT_OPEN_HEAD_HEADER),
+        Some(head.clone())
+    );
+    assert_eq!(log_header(&log, HOST_ATTEMPT_CLOSE_HEAD_HEADER), Some(head));
+}
+
+fn git_head(root: &std::path::Path) -> String {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn log_header(log: &str, key: &str) -> Option<String> {
+    log.lines()
+        .take_while(|line| *line != "---STDOUT---")
+        .find_map(|line| {
+            line.split_once(':')
+                .filter(|(name, _)| name.trim() == key)
+                .map(|(_, value)| value.trim().to_owned())
+        })
+}
+
+#[test]
+fn host_close_no_writeback_after_a_subagent_commit_records_the_moved_head() {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = local_state(root.path());
+    let home = host_fixture(root.path(), &mut state);
+    let (args, spec) = open_args(root.path(), state.clone());
+    assert_eq!(dispatch::run::run_dispatch(&args, &spec).exit_code, 0);
+    let open_head = git_head(root.path());
+    // The subagent commits its edits, so the worktree is clean at close.
+    std::fs::write(root.path().join("edit.rs"), "pub fn edit() {}\n").unwrap();
+    for args in [
+        vec!["add", "edit.rs"],
+        vec![
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "subagent edit",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(root.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let close_head = git_head(root.path());
+    assert_ne!(open_head, close_head);
+    std::fs::write(state.receipt_path.as_ref().unwrap(), b"receipt").unwrap();
+    let result = dispatch::run::close_host_attempt(
+        root.path(),
+        &root.path().join(".dev/pipeline/task-a"),
+        "task-a",
+        &state.attempt_id,
+        "task-a",
+        "implement",
+        "claude",
+        "claude:a1",
+        home.path(),
+        &[],
+        &mut |_| Ok(()),
+        &dispatch::run::HostAttemptCloseHooks {
+            publish_no_writeback: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        result,
+        Err(dispatch::run::HostAttemptCloseError::NoWriteback)
+    );
+    let log = std::fs::read_to_string(&state.log_path).unwrap();
+    assert!(log.contains("terminal_state:  no-writeback"), "{log}");
+    let recorded_open = log_header(&log, HOST_ATTEMPT_OPEN_HEAD_HEADER);
+    let recorded_close = log_header(&log, HOST_ATTEMPT_CLOSE_HEAD_HEADER);
+    assert_eq!(recorded_open.as_deref(), Some(open_head.as_str()));
+    assert_eq!(recorded_close.as_deref(), Some(close_head.as_str()));
+    assert!(!attempt_head_unmoved(
+        recorded_open.as_deref(),
+        recorded_close.as_deref()
+    ));
+}
+
+#[test]
+fn attempt_head_unmoved_requires_two_equal_full_commit_ids() {
+    let head = "a".repeat(40);
+    assert!(attempt_head_unmoved(Some(&head), Some(&head)));
+    assert!(attempt_head_unmoved(
+        Some(&"b".repeat(64)),
+        Some(&"b".repeat(64))
+    ));
+    assert!(!attempt_head_unmoved(Some(&head), Some(&"c".repeat(40))));
+    assert!(!attempt_head_unmoved(None, Some(&head)));
+    assert!(!attempt_head_unmoved(Some(&head), None));
+    assert!(!attempt_head_unmoved(None, None));
+    assert!(!attempt_head_unmoved(Some("none"), Some("none")));
+    assert!(!attempt_head_unmoved(Some(&head[..7]), Some(&head[..7])));
+}
+
+#[test]
+fn legacy_manifest_without_open_head_decodes_as_none() {
+    let mut legacy = serde_json::to_value(state()).unwrap();
+    legacy.as_object_mut().unwrap().remove("open_head");
+    let decoded: HostAttemptState = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded.open_head, None);
+}
+
+/// Runs one accepted host OPEN when the parent test asks for it, so the parent can read the
+/// stderr of a real open. Without the variable it does nothing.
+#[test]
+fn host_attempt_open_workdir_child_helper() {
+    if std::env::var_os("GAL_HOST_OPEN_WORKDIR_CHILD").is_none() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let state = local_state(root.path());
+    let (args, spec) = open_args(root.path(), state.clone());
+    let outcome = dispatch::run::run_dispatch(&args, &spec);
+    assert_eq!(outcome.exit_code, 0, "{:?}", outcome.reason);
+    println!("OPENED {}|{}", state.attempt_id, state.worktree.display());
+}
+
+#[test]
+fn host_attempt_open_prints_the_worktree_the_subagent_must_use_on_stderr() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "host_attempt_open_workdir_child_helper",
+            "--nocapture",
+        ])
+        .env("GAL_HOST_OPEN_WORKDIR_CHILD", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    let opened = stdout
+        .lines()
+        .find_map(|line| line.split_once("OPENED "))
+        .map(|(_, rest)| rest.trim().to_owned())
+        .unwrap_or_else(|| panic!("the child did not open: {stdout}{stderr}"));
+    let (attempt, worktree) = opened.split_once('|').unwrap();
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == format!("HOST_SUBAGENT_WORKDIR: {attempt} {worktree}")),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("HOST_SUBAGENT_WORKDIR"),
+        "stdout must not change: {stdout}"
+    );
+}
+
+fn open_attempt_for_tier_update() -> (tempfile::TempDir, HostAttemptState, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = local_state(root.path());
+    let home = host_fixture(root.path(), &mut state);
+    let (args, spec) = open_args(root.path(), state.clone());
+    let opened = dispatch::run::run_dispatch(&args, &spec);
+    assert_eq!(opened.exit_code, 0, "{:?}", opened.reason);
+    (root, state, home)
+}
+
+fn tier_update_for<'a>(
+    root: &'a std::path::Path,
+    state: &'a HostAttemptState,
+    routing: &'a PathBuf,
+) -> dispatch::run::HostAttemptTierUpdate<'a> {
+    dispatch::run::HostAttemptTierUpdate {
+        task_scope_dir: Box::leak(Box::new(root.join(".dev/pipeline/task-a"))),
+        attempt_id: &state.attempt_id,
+        phase: dispatch::stage::Phase::Implement,
+        signals: dispatch::model_tier::TaskSignals {
+            phase: dispatch::stage::Phase::Implement,
+            prior_failed_attempts: 0,
+            implement: None,
+            test: None,
+        },
+        tier: dispatch::model_tier::ModelTier::Standard,
+        reason: "the task needs more than the light tier",
+        routing_path: Some(routing),
+        prior_standard_failure: false,
+        stdout_quiet: true,
+    }
+}
+
+fn close_after_tier_update(
+    root: &std::path::Path,
+    state: &HostAttemptState,
+    home: &std::path::Path,
+) -> Result<String, dispatch::run::HostAttemptCloseError> {
+    std::fs::write(state.receipt_path.as_ref().unwrap(), b"receipt").unwrap();
+    std::fs::write(root.join("product.txt"), b"changed").unwrap();
+    dispatch::run::close_host_attempt(
+        root,
+        &root.join(".dev/pipeline/task-a"),
+        "task-a",
+        &state.attempt_id,
+        "task-a",
+        "implement",
+        "claude",
+        "claude:a1",
+        home,
+        &[],
+        &mut |_| Ok(()),
+        &Default::default(),
+    )
+}
+
+fn replace_transcript_model(home: &std::path::Path, from: &str, to: &str) {
+    let transcript = home.join(".claude/projects/hash/instance/subagents/agent-a1.jsonl");
+    let text = std::fs::read_to_string(&transcript)
+        .unwrap()
+        .replace(from, to);
+    std::fs::write(transcript, text).unwrap();
+}
+
+#[test]
+fn a_tier_update_on_a_clean_open_attempt_lets_a_close_at_the_new_tier_pass() {
+    let (root, state, home) = open_attempt_for_tier_update();
+    let routing = root.path().join("absent-routing.json");
+    let updated =
+        dispatch::run::update_host_attempt_tier(&tier_update_for(root.path(), &state, &routing))
+            .unwrap();
+    assert_eq!(updated.old_tier, "light");
+    assert_eq!(updated.new_tier, "standard");
+    let manifest =
+        HostAttemptState::load(&state.manifest_path().unwrap(), &state.attempt_id).unwrap();
+    assert_eq!(manifest.tier.as_deref(), Some("standard"));
+    assert_eq!(manifest.tier_source.as_deref(), Some("override"));
+    assert_eq!(manifest.model, "sonnet");
+    let log = std::fs::read_to_string(&state.log_path).unwrap();
+    assert!(log.contains("tier:            standard"), "{log}");
+    assert!(log.contains("terminal_state:  started"));
+    replace_transcript_model(
+        home.path(),
+        "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-5-20250929",
+    );
+    assert!(close_after_tier_update(root.path(), &state, home.path()).is_ok());
+}
+
+#[test]
+fn a_tier_update_appends_one_audit_entry_and_keeps_the_earlier_state() {
+    let (root, state, _home) = open_attempt_for_tier_update();
+    let routing = root.path().join("absent-routing.json");
+    dispatch::run::update_host_attempt_tier(&tier_update_for(root.path(), &state, &routing))
+        .unwrap();
+    let audit = HostAttemptState::tier_updates_path_for(
+        &root.path().join(".dev/pipeline/task-a"),
+        &state.attempt_id,
+    )
+    .unwrap();
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(audit)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["old_tier"], "light");
+    assert_eq!(lines[0]["new_tier"], "standard");
+    assert_eq!(
+        lines[0]["reason"],
+        "the task needs more than the light tier"
+    );
+    assert!(lines[0]["at_unix_ms"].as_u64().unwrap() > 0);
+    assert!(state.snapshot_path.is_file() && state.spec_path.is_file());
+}
+
+#[test]
+fn a_tier_update_is_refused_after_the_working_tree_changed() {
+    let (root, state, _home) = open_attempt_for_tier_update();
+    std::fs::write(root.path().join("product.txt"), b"edited by the subagent").unwrap();
+    let routing = root.path().join("absent-routing.json");
+    let error =
+        dispatch::run::update_host_attempt_tier(&tier_update_for(root.path(), &state, &routing))
+            .unwrap_err();
+    assert_eq!(error, "the working tree changed since the attempt opened");
+    let manifest =
+        HostAttemptState::load(&state.manifest_path().unwrap(), &state.attempt_id).unwrap();
+    assert_eq!(manifest.tier.as_deref(), Some("light"));
+}
+
+#[test]
+fn a_tier_update_is_refused_after_the_worktree_head_moved() {
+    let (root, state, _home) = open_attempt_for_tier_update();
+    assert!(std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "moved",
+        ])
+        .current_dir(root.path())
+        .status()
+        .unwrap()
+        .success());
+    let routing = root.path().join("absent-routing.json");
+    let error =
+        dispatch::run::update_host_attempt_tier(&tier_update_for(root.path(), &state, &routing))
+            .unwrap_err();
+    assert_eq!(error, "the worktree HEAD changed since the attempt opened");
+}
+
+#[test]
+fn a_close_still_fails_when_the_subagent_ran_at_the_old_tier_after_a_tier_update() {
+    let (root, state, home) = open_attempt_for_tier_update();
+    let routing = root.path().join("absent-routing.json");
+    dispatch::run::update_host_attempt_tier(&tier_update_for(root.path(), &state, &routing))
+        .unwrap();
+    // The transcript still shows the light-tier model, so the close compares it with the new tier.
+    assert_eq!(
+        close_after_tier_update(root.path(), &state, home.path()),
+        Err(dispatch::run::HostAttemptCloseError::ModelTierMismatch)
+    );
+    assert!(std::fs::read_to_string(&state.log_path)
+        .unwrap()
+        .contains("terminal_state:  model-tier-mismatch"));
+}
+
+#[test]
+fn a_tier_update_is_refused_for_a_closed_attempt_and_for_finalize_review() {
+    let (root, state, home) = open_attempt_for_tier_update();
+    let routing = root.path().join("absent-routing.json");
+    let mut review = tier_update_for(root.path(), &state, &routing);
+    review.phase = dispatch::stage::Phase::FinalizeReview;
+    assert_eq!(
+        dispatch::run::update_host_attempt_tier(&review).unwrap_err(),
+        "tier options do not apply to finalize-review"
+    );
+    close_after_tier_update(root.path(), &state, home.path()).unwrap();
+    let error =
+        dispatch::run::update_host_attempt_tier(&tier_update_for(root.path(), &state, &routing))
+            .unwrap_err();
+    assert_eq!(error, "the attempt is no longer open");
+}
+
+/// Stands in for the plan contract digest: the prompt text without its `decision:` lines.
+fn contract_digest_without_decision_lines(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(
+        text.lines()
+            .filter(|line| !line.starts_with("decision:"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn open_attempt_with_contract_digest() -> (tempfile::TempDir, HostAttemptState, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = local_state(root.path());
+    let home = host_fixture(root.path(), &mut state);
+    state.prompt_contract_sha256 =
+        contract_digest_without_decision_lines(b"canonical prompt bytes");
+    let (args, spec) = open_args(root.path(), state.clone());
+    let opened = dispatch::run::run_dispatch(&args, &spec);
+    assert_eq!(opened.exit_code, 0, "{:?}", opened.reason);
+    (root, state, home)
+}
+
+fn close_with_contract_hooks(
+    root: &std::path::Path,
+    state: &HostAttemptState,
+    home: &std::path::Path,
+    hooks: &dispatch::run::HostAttemptCloseHooks,
+) -> Result<String, dispatch::run::HostAttemptCloseError> {
+    std::fs::write(state.receipt_path.as_ref().unwrap(), b"receipt").unwrap();
+    std::fs::write(root.join("product.txt"), b"changed").unwrap();
+    dispatch::run::close_host_attempt(
+        root,
+        &root.join(".dev/pipeline/task-a"),
+        "task-a",
+        &state.attempt_id,
+        "task-a",
+        "implement",
+        "claude",
+        "claude:a1",
+        home,
+        &[],
+        &mut |_| Ok(()),
+        hooks,
+    )
+}
+
+#[test]
+fn a_prompt_edit_outside_the_contract_text_does_not_block_the_close() {
+    let (root, state, home) = open_attempt_with_contract_digest();
+    std::fs::write(
+        &state.prompt,
+        "canonical prompt bytes\ndecision: a row added while the attempt was open\n",
+    )
+    .unwrap();
+    let hooks = dispatch::run::HostAttemptCloseHooks {
+        prompt_contract_digest: Some(contract_digest_without_decision_lines),
+        ..Default::default()
+    };
+    close_with_contract_hooks(root.path(), &state, home.path(), &hooks).unwrap();
+}
+
+#[test]
+fn a_prompt_edit_inside_the_contract_text_still_blocks_the_close() {
+    let (root, state, home) = open_attempt_with_contract_digest();
+    std::fs::write(&state.prompt, "canonical prompt bytes, edited\n").unwrap();
+    let hooks = dispatch::run::HostAttemptCloseHooks {
+        prompt_contract_digest: Some(contract_digest_without_decision_lines),
+        ..Default::default()
+    };
+    assert_eq!(
+        close_with_contract_hooks(root.path(), &state, home.path(), &hooks),
+        Err(dispatch::run::HostAttemptCloseError::Prompt)
+    );
+}
+
+#[test]
+fn a_contract_digest_attempt_refuses_to_close_without_the_digest_function() {
+    let (root, state, home) = open_attempt_with_contract_digest();
+    assert_eq!(
+        close_with_contract_hooks(root.path(), &state, home.path(), &Default::default()),
+        Err(dispatch::run::HostAttemptCloseError::Prompt)
+    );
+}
+
+#[test]
+fn an_attempt_without_a_contract_digest_still_compares_the_whole_prompt() {
+    let (root, state, home) = open_attempt_for_tier_update();
+    let manifest =
+        HostAttemptState::load(&state.manifest_path().unwrap(), &state.attempt_id).unwrap();
+    assert_eq!(manifest.prompt_contract_sha256, None);
+    std::fs::write(
+        &state.prompt,
+        "canonical prompt bytes\ndecision: a row added while the attempt was open\n",
+    )
+    .unwrap();
+    assert_eq!(
+        close_with_contract_hooks(root.path(), &state, home.path(), &Default::default()),
+        Err(dispatch::run::HostAttemptCloseError::Prompt)
+    );
+}
+
+#[test]
+fn an_attempt_without_a_contract_digest_closes_on_an_unchanged_prompt() {
+    let (root, state, home) = open_attempt_for_tier_update();
+    close_with_contract_hooks(root.path(), &state, home.path(), &Default::default()).unwrap();
 }

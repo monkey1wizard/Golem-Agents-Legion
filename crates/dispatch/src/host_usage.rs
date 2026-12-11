@@ -18,7 +18,8 @@ use crate::executors::{
     count_in, scoped_observation, unsupported_cost, unsupported_token, CounterTotal,
 };
 use crate::host_session::{
-    self, contains_token, epoch_seconds, HostKind, HostSessionError, HostSessionRef,
+    self, contains_token, epoch_seconds, opencode_model_label, HostKind, HostSessionError,
+    HostSessionRef,
 };
 use crate::usage::{
     Availability, CounterRelation, CounterSemantics, DescendantScope, Metric, ModelRecord,
@@ -241,13 +242,413 @@ pub fn collect(
     window: &UsageWindow,
     cursor: Option<&HostUsageCursor>,
 ) -> Result<HostUsagePage, HostUsageError> {
-    if cursor.is_some_and(|cursor| cursor.epoch != epoch_key(reference)) {
+    if cursor.is_some_and(|cursor| cursor.epoch != cursor_epoch(reference, role)) {
         return Err(HostUsageError::IdentityMismatch);
     }
     match reference.host {
         HostKind::Codex => collect_codex(reference, role, workdir, roots, window, cursor),
         HostKind::Claude => collect_claude(reference, role, workdir, roots, window, cursor),
+        HostKind::OpenCode => collect_opencode(reference, role, workdir, window, cursor),
+        HostKind::Copilot => collect_copilot(reference, role, workdir, roots, window, cursor),
+        HostKind::Agy => collect_agy(reference, role, workdir, roots, window, cursor),
     }
+}
+
+const COPILOT_SOURCE_VERSION: &str = "copilot.events.usage_record.v1";
+
+/// Sums the usage records of one Copilot subagent from the orchestrator events file. The agent is
+/// the one `copilot_agent_id` selects, the same selection verification uses. A record that lacks
+/// the usage fields makes the observation unverified, and a wrongly typed field is malformed.
+pub fn copilot_usage_from_events(
+    events_text: &str,
+    attempt_id: &str,
+) -> Result<UsageObservation, HostUsageError> {
+    let events = host_session::parse_copilot_events(events_text)?;
+    let agent_id = host_session::copilot_agent_id(&events, attempt_id)?;
+    let for_agent =
+        |event: &&Value| event.get("agentId").and_then(Value::as_str) == Some(agent_id.as_str());
+    let mut input: u64 = 0;
+    let mut output: u64 = 0;
+    let mut records = 0_usize;
+    let mut complete = true;
+    let mut observed = None;
+    for event in events.iter().filter(for_agent) {
+        match event.get("type").and_then(Value::as_str) {
+            Some("session.usage_record") => {
+                records += 1;
+                let usage = event.get("data").and_then(|data| data.get("usage"));
+                let Some(usage) = usage else {
+                    complete = false;
+                    continue;
+                };
+                if !usage.is_object() {
+                    return Err(HostUsageError::MalformedRecord);
+                }
+                match (usage.get("inputTokens"), usage.get("outputTokens")) {
+                    (Some(used_in), Some(used_out)) => {
+                        let used_in = used_in.as_u64().ok_or(HostUsageError::MalformedRecord)?;
+                        let used_out = used_out.as_u64().ok_or(HostUsageError::MalformedRecord)?;
+                        input = input
+                            .checked_add(used_in)
+                            .ok_or(HostUsageError::MalformedRecord)?;
+                        output = output
+                            .checked_add(used_out)
+                            .ok_or(HostUsageError::MalformedRecord)?;
+                    }
+                    _ => complete = false,
+                }
+            }
+            Some("assistant.message") if observed.is_none() => {
+                observed = event
+                    .pointer("/data/model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            _ => {}
+        }
+    }
+    if records == 0 || !complete {
+        return Ok(unverified_host_observation(
+            "copilot",
+            "copilot subagent has no complete usage record",
+        ));
+    }
+    let exclusive = |value: u64| -> Result<TokenMetric, HostUsageError> {
+        Ok(TokenMetric {
+            count: Metric {
+                value: Availability::Reported {
+                    value: TokenCount::new(value)?,
+                },
+                semantics: CounterSemantics::Delta,
+                descendants: DescendantScope::Own,
+                window: None,
+            },
+            relation: CounterRelation::Exclusive,
+        })
+    };
+    let tokens = TokenUsage {
+        input: exclusive(input)?,
+        output: exclusive(output)?,
+        cached_input: unsupported_token("copilot usage record has no cache read counter"),
+        cache_write: unsupported_token("copilot usage record has no cache write counter"),
+        reasoning: unsupported_token("copilot usage record has no reasoning counter"),
+        other: unsupported_token("copilot usage record has no other counter"),
+    };
+    Ok(scoped_observation(
+        "copilot",
+        COPILOT_SOURCE_VERSION,
+        tokens,
+        unsupported_cost("copilot usage record reports no cost"),
+        ModelRecord {
+            observed,
+            configured: None,
+        },
+    ))
+}
+
+/// Collects a Copilot subagent after the same events file passes identity checks. The usage read
+/// uses the agent that `copilot_agent_id` selects, so it reads the agent verification accepted.
+fn collect_copilot(
+    reference: &HostSessionRef,
+    role: &HostUsageRole,
+    workdir: &Path,
+    roots: &HostRoots,
+    window: &UsageWindow,
+    cursor: Option<&HostUsageCursor>,
+) -> Result<HostUsagePage, HostUsageError> {
+    let observation = match role {
+        HostUsageRole::Orchestrator => unverified_host_observation(
+            "copilot",
+            "copilot orchestrator usage has no verified source",
+        ),
+        HostUsageRole::Child { attempt_id } => {
+            let text = host_session::read_copilot_events(&roots.home, &reference.reference)?;
+            let attempt_start = format!("epoch+{}s", window.start);
+            host_session::verify_copilot_events(
+                &text,
+                workdir,
+                &attempt_start,
+                attempt_id,
+                "usage",
+                &[],
+            )?;
+            copilot_usage_from_events(&text, attempt_id)?
+        }
+    };
+    let counted_before = cursor.is_some();
+    Ok(HostUsagePage {
+        observations: if counted_before {
+            Vec::new()
+        } else {
+            vec![identify(observation, reference, role, 0)]
+        },
+        cursor: HostUsageCursor {
+            epoch: cursor_epoch(reference, role),
+            offset: 0,
+            through_unix_ms: window.end.unwrap_or(window.start) * 1000,
+            totals: None,
+            activity_after_usage: false,
+        },
+        status: PageStatus::Complete,
+        final_turn_pending: false,
+        quota: host_child_quota(),
+        unallocated: Vec::new(),
+    })
+}
+
+const AGY_SOURCE_VERSION: &str = "agy.transcript.tokens.v1";
+
+/// Sums the token counts of one Antigravity child conversation from its transcript. Each
+/// `PLANNER_RESPONSE` step carries its own counts. A step that lacks them makes the observation
+/// unverified, and a wrongly typed count is malformed.
+pub fn agy_usage_from_transcript(
+    child_transcript: &str,
+) -> Result<UsageObservation, HostUsageError> {
+    let rows = host_session::parse_agy_rows(child_transcript)?;
+    let steps: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE"))
+        .collect();
+    let mut input: u64 = 0;
+    let mut output: u64 = 0;
+    let mut complete = !steps.is_empty();
+    for step in &steps {
+        match (step.get("input_tokens"), step.get("output_tokens")) {
+            (Some(used_in), Some(used_out)) => {
+                let used_in = used_in.as_u64().ok_or(HostUsageError::MalformedRecord)?;
+                let used_out = used_out.as_u64().ok_or(HostUsageError::MalformedRecord)?;
+                input = input
+                    .checked_add(used_in)
+                    .ok_or(HostUsageError::MalformedRecord)?;
+                output = output
+                    .checked_add(used_out)
+                    .ok_or(HostUsageError::MalformedRecord)?;
+            }
+            _ => complete = false,
+        }
+    }
+    if !complete {
+        return Ok(unverified_host_observation(
+            "agy",
+            "agy child transcript has no complete step token counts",
+        ));
+    }
+    let observed = steps
+        .first()
+        .and_then(|step| step.get("model"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let exclusive = |value: u64| -> Result<TokenMetric, HostUsageError> {
+        Ok(TokenMetric {
+            count: Metric {
+                value: Availability::Reported {
+                    value: TokenCount::new(value)?,
+                },
+                semantics: CounterSemantics::Delta,
+                descendants: DescendantScope::Own,
+                window: None,
+            },
+            relation: CounterRelation::Exclusive,
+        })
+    };
+    let tokens = TokenUsage {
+        input: exclusive(input)?,
+        output: exclusive(output)?,
+        cached_input: unsupported_token("agy step usage has no cache read counter"),
+        cache_write: unsupported_token("agy step has no cache write counter"),
+        reasoning: unsupported_token("agy step has no reasoning counter"),
+        other: unsupported_token("agy step has no other counter"),
+    };
+    Ok(scoped_observation(
+        "agy",
+        AGY_SOURCE_VERSION,
+        tokens,
+        unsupported_cost("agy transcript reports no cost"),
+        ModelRecord {
+            observed,
+            configured: None,
+        },
+    ))
+}
+
+/// Collects an Antigravity child after the same parent and child pair passes verification. The
+/// second read of the child is the one whose counts are summed.
+fn collect_agy(
+    reference: &HostSessionRef,
+    role: &HostUsageRole,
+    workdir: &Path,
+    roots: &HostRoots,
+    window: &UsageWindow,
+    cursor: Option<&HostUsageCursor>,
+) -> Result<HostUsagePage, HostUsageError> {
+    let observation = match role {
+        HostUsageRole::Orchestrator => {
+            unverified_host_observation("agy", "agy orchestrator usage has no verified source")
+        }
+        HostUsageRole::Child { attempt_id } => {
+            let attempt_start = format!("epoch+{}s", window.start);
+            host_session::verify_agy_session(
+                reference,
+                workdir,
+                &roots.home,
+                &attempt_start,
+                attempt_id,
+                "usage",
+                &[],
+            )?;
+            let child = host_session::read_agy_transcript(&roots.home, &reference.reference)?;
+            agy_usage_from_transcript(&child)?
+        }
+    };
+    let counted_before = cursor.is_some();
+    Ok(HostUsagePage {
+        observations: if counted_before {
+            Vec::new()
+        } else {
+            vec![identify(observation, reference, role, 0)]
+        },
+        cursor: HostUsageCursor {
+            epoch: epoch_key(reference),
+            offset: 0,
+            through_unix_ms: window.end.unwrap_or(window.start) * 1000,
+            totals: None,
+            activity_after_usage: false,
+        },
+        status: PageStatus::Complete,
+        final_turn_pending: false,
+        quota: host_child_quota(),
+        unallocated: Vec::new(),
+    })
+}
+
+const OPENCODE_SOURCE_VERSION: &str = "opencode.export.tokens.v1";
+
+/// Reads a child session's usage from one `opencode session export` output. The export reports
+/// the session total, so the observation is that total. A missing `info.tokens` is unverified.
+pub fn opencode_usage_from_export(export_json: &str) -> Result<UsageObservation, HostUsageError> {
+    let root: Value =
+        serde_json::from_str(export_json).map_err(|_| HostUsageError::MalformedRecord)?;
+    let Some(tokens) = root
+        .pointer("/info/tokens")
+        .filter(|tokens| tokens.is_object())
+    else {
+        return Ok(unverified_host_observation(
+            "opencode",
+            "opencode export has no info.tokens field",
+        ));
+    };
+    let optional_counter = |value: Option<&Value>| -> Result<Option<u64>, HostUsageError> {
+        match value {
+            None => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .map(Some)
+                .ok_or(HostUsageError::MalformedRecord),
+        }
+    };
+    let (Some(input), Some(output)) = (
+        optional_counter(tokens.get("input"))?,
+        optional_counter(tokens.get("output"))?,
+    ) else {
+        return Ok(unverified_host_observation(
+            "opencode",
+            "opencode export info.tokens lacks input or output",
+        ));
+    };
+    let cache = tokens.get("cache");
+    let cache_read = optional_counter(cache.and_then(|cache| cache.get("read")))?;
+    let cache_write = optional_counter(cache.and_then(|cache| cache.get("write")))?;
+    let exclusive = |value: u64| -> Result<TokenMetric, HostUsageError> {
+        Ok(TokenMetric {
+            count: Metric {
+                value: Availability::Reported {
+                    value: TokenCount::new(value)?,
+                },
+                semantics: CounterSemantics::Delta,
+                descendants: DescendantScope::Own,
+                window: None,
+            },
+            relation: CounterRelation::Exclusive,
+        })
+    };
+    let tokens = TokenUsage {
+        input: exclusive(input)?,
+        output: exclusive(output)?,
+        cached_input: match cache_read {
+            Some(value) => exclusive(value)?,
+            None => unsupported_token("opencode export has no cache read counter"),
+        },
+        cache_write: match cache_write {
+            Some(value) => exclusive(value)?,
+            None => unsupported_token("opencode export has no cache write counter"),
+        },
+        reasoning: unsupported_token("opencode export has no reasoning counter"),
+        other: unsupported_token("opencode export has no other counter"),
+    };
+    let observed = match root.pointer("/info/model") {
+        Some(Value::String(model)) => Some(model.to_owned()),
+        Some(Value::Object(model)) => Some(opencode_model_label(model)?),
+        None | Some(_) => None,
+    };
+    Ok(scoped_observation(
+        "opencode",
+        OPENCODE_SOURCE_VERSION,
+        tokens,
+        unsupported_cost("opencode export reports no cost"),
+        ModelRecord {
+            observed,
+            configured: None,
+        },
+    ))
+}
+
+/// Collects a child opencode session after its identity checks. A second read of the same
+/// session returns no observation, because the export total was already counted.
+fn collect_opencode(
+    reference: &HostSessionRef,
+    role: &HostUsageRole,
+    workdir: &Path,
+    window: &UsageWindow,
+    cursor: Option<&HostUsageCursor>,
+) -> Result<HostUsagePage, HostUsageError> {
+    let observation = match role {
+        HostUsageRole::Orchestrator => unverified_host_observation(
+            "opencode",
+            "opencode orchestrator usage has no verified source",
+        ),
+        HostUsageRole::Child { attempt_id } => {
+            let export = host_session::opencode_session_export(&reference.reference)?;
+            let attempt_start = format!("epoch+{}s", window.start);
+            host_session::verify_opencode_export(
+                &export,
+                workdir,
+                &attempt_start,
+                attempt_id,
+                "usage",
+                &[],
+            )?;
+            opencode_usage_from_export(&export)?
+        }
+    };
+    let counted_before = cursor.is_some();
+    Ok(HostUsagePage {
+        observations: if counted_before {
+            Vec::new()
+        } else {
+            vec![identify(observation, reference, role, 0)]
+        },
+        cursor: HostUsageCursor {
+            epoch: epoch_key(reference),
+            offset: 0,
+            through_unix_ms: window.end.unwrap_or(window.start) * 1000,
+            totals: None,
+            activity_after_usage: false,
+        },
+        status: PageStatus::Complete,
+        final_turn_pending: false,
+        quota: host_child_quota(),
+        unallocated: Vec::new(),
+    })
 }
 
 /// Scope of a host child quota. The transcript names no account that is verified against the
@@ -725,6 +1126,17 @@ fn epoch_key(reference: &HostSessionRef) -> String {
     format!("{}:{}", reference.host.as_str(), reference.reference)
 }
 
+/// Identity of a cursor epoch. Copilot children share one orchestrator session reference, so each
+/// child adds its attempt id. Every other host keeps the session epoch for all roles.
+fn cursor_epoch(reference: &HostSessionRef, role: &HostUsageRole) -> String {
+    match (reference.host, role) {
+        (HostKind::Copilot, HostUsageRole::Child { attempt_id }) => {
+            format!("{}#{attempt_id}", epoch_key(reference))
+        }
+        _ => epoch_key(reference),
+    }
+}
+
 fn locate_codex_transcript(
     reference: &HostSessionRef,
     workdir: &Path,
@@ -797,8 +1209,8 @@ fn codex_header(
         .get("cwd")
         .and_then(Value::as_str)
         .ok_or(HostUsageError::MalformedRecord)?;
-    if host_session::canonical(Path::new(cwd)) != host_session::canonical(workdir) {
-        return Err(HostSessionError::CwdMismatch.into());
+    if !host_session::same_worktree(Path::new(cwd), workdir) {
+        return Err(HostSessionError::cwd_mismatch(workdir, cwd).into());
     }
     match role {
         HostUsageRole::Orchestrator => {
@@ -844,8 +1256,8 @@ fn claude_header(path: &Path, role: &HostUsageRole, workdir: &Path) -> Result<()
         }
     }
     let cwd = cwd.ok_or(HostUsageError::MalformedRecord)?;
-    if host_session::canonical(Path::new(&cwd)) != host_session::canonical(workdir) {
-        return Err(HostSessionError::CwdMismatch.into());
+    if !host_session::same_worktree(Path::new(&cwd), workdir) {
+        return Err(HostSessionError::cwd_mismatch(workdir, &cwd).into());
     }
     if matches!(role, HostUsageRole::Child { .. }) && !attempt_bound {
         return Err(HostSessionError::AttemptIdNotInUserMessage.into());
@@ -865,7 +1277,7 @@ fn identify(
         HostUsageRole::Child { attempt_id } => Some(attempt_id.clone()),
     };
     observation.source.cursor = Some(SourceCursor {
-        epoch: epoch_key(reference),
+        epoch: cursor_epoch(reference, role),
         position: position.to_string(),
     });
     observation

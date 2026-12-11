@@ -35,6 +35,7 @@ cargo test --workspace
 cargo clippy --workspace
 cargo fmt --check
 gal naming-gate
+gal comment-gate
 gal render-adapters
 ```
 
@@ -122,6 +123,7 @@ wrapper の既定の経路は `cli` です。公式 MCP から同じ完全なレ
 | `gal release-notes` | マージされた変更点からリリースノートを自動生成します。 |
 | `gal marketplace-snapshot --source <dir> --out <dir>` | 個人設定やホストバイナリを除外し、公開マーケットプレイス用プラグインツリーを出力します。 |
 | `gal naming-gate` | コミット前チェック（pre-commit）において用語登録簿の規則を適用します。 |
+| `gal comment-gate [--all-warnings] [--base <rev>]` | Rust のコメントが理由を述べているかを検査します。エラーはコミットを止めます。警告は基準との差分がある行だけを対象にします。 |
 | `gal translation-freshness` | `docs/i18n` 配下の翻訳の鮮度状態を評価・レポートします。 |
 
 ### 開発用チェックアウトの更新
@@ -196,7 +198,6 @@ GAL には、コード実装や技術文書作成を支援する複数の組み�
 | [`doc-sync`](../../../plugins/gal-core/skills/doc-sync/SKILL.md) | NDJSON 構造マップの保守、およびコードとドキュメント間の乖離を検出します。 |
 | [`local-first-search`](../../../plugins/gal-core/skills/local-first-search/SKILL.md) | 外部ノートや外部バックエンドを参照する前に、まずローカルリポジトリ内のファイルを検索します。 |
 | [`defuddle`](../../../plugins/gal-core/skills/defuddle/SKILL.md) | Web ページから不要なノイズを除去したクリーンな Markdown を抽出し、トークン消費を抑えます。 |
-| [`skill-creator`](../../../plugins/gal-core/skills/skill-creator/SKILL.md) | 再利用可能なエージェントスキルの開発、修正、評価を行います。 |
 | [`mcp-builder`](../../../plugins/gal-core/skills/mcp-builder/SKILL.md) | カスタム Model Context Protocol（MCP）サーバーの構築とテストを行います。 |
 | [`install-gal`](../../../plugins/gal-core/skills/install-gal/SKILL.md) | 新しい環境への `gal` バイナリのインストールと検証を行います。 |
 | [`adversarial-review`](../../../plugins/gal-core/skills/adversarial-review/SKILL.md) | レビュー担当ロールが実装計画、差分、アーキテクチャの主張を批判的に監査するための手法を提供します。 |

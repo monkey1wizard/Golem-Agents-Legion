@@ -4,7 +4,7 @@
 //! - How to build the CLI invocation (args + spec delivery method)
 //! - How to extract the provider-native session/job id from stdout
 //!
-//! Invocation flags are locked by the Phase 0 spike results:
+//! Invocation flags per tool:
 //! | Tool     | Flags                                            | Session id field               |
 //! |----------|--------------------------------------------------|-------------------------------|
 //! | claude   | `-p --model <m> --output-format json --dangerously-skip-permissions` | `session_id` (JSON root)      |

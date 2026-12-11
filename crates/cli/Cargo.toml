@@ -1,6 +1,6 @@
 [package]
 name = "gal-cli"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2021"
 description = "GAL — Golem Agents Legion bootstrap CLI (binary: gal)"
 license = "MIT"
@@ -21,10 +21,10 @@ regex = "1.0"
 thiserror = "2.0"
 sha2 = "0.10"
 fs2 = "0.4"
-wait-timeout = "0.2"
 unicode-normalization = "0.1"
 dispatch = { path = "../dispatch" }
 pipeline = { path = "../pipeline" }
+test-engine = { path = "../test-engine" }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -38,4 +38,5 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+test-engine = { path = "../test-engine", features = ["test-support"] }
 tempfile = "3"

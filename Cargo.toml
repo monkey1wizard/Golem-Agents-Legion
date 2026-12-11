@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/gal-foundation", "crates/mcp", "crates/cli", "crates/gal-engine", "crates/dispatch", "crates/pipeline", "crates/projection"]
+members = ["crates/gal-foundation", "crates/mcp", "crates/cli", "crates/gal-engine", "crates/dispatch", "crates/pipeline", "crates/test-engine", "crates/projection"]
 resolver = "2"
 
 [profile.dev]
@@ -7,3 +7,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The tests hash the gal executable on every receipt envelope, so sha2 is built optimized.
+[profile.dev.package.sha2]
+opt-level = 3

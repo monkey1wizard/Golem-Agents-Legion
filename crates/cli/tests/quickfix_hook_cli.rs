@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
+mod common;
+
 const FAILING_COMMAND: &str = "git rev-parse --verify refs/heads/no-such-branch";
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
@@ -39,11 +42,11 @@ impl Fixture {
     }
 
     fn run(&self, host: &str, input: &[u8]) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gal"))
+        let mut child = common::gal_command!("quickfix-hook")
             .current_dir(self.repo.path())
             .env("HOME", self.home.path())
             .env("USERPROFILE", self.home.path())
-            .args(["quickfix-hook", "--host", host, "stop"])
+            .args(["--host", host, "stop"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -432,9 +435,9 @@ fn unreadable_config_allows_with_a_reason() {
 #[test]
 fn bad_arguments_are_a_usage_error() {
     let fixture = failing_fixture();
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command!("quickfix-hook")
         .current_dir(fixture.repo.path())
-        .args(["quickfix-hook", "--host", "claude"])
+        .args(["--host", "claude"])
         .output()
         .unwrap();
 

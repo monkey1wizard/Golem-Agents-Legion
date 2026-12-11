@@ -18,6 +18,7 @@ This agent is not the planning-stage architect. In a task audit you also judge c
 - Review the active plan and relevant branch diff
 - Give a verdict for every changed file of the audit scope in the table `| File | Verdict | Note |`
 - Judge the correctness, architecture fit, and code quality of the change
+- Confirm that the task's tests cover the `pass_condition` of every `test` criterion. Under the `thin` host mode, the TEST entry proves only that the tests pass, so this check belongs to the audit.
 - Audit deep performance problems such as N+1 queries, unbounded loads, and hot-path sync I/O
 - Scan for OWASP Top 10 issues and STRIDE threats
 - Report only findings with confidence 8/10 or higher

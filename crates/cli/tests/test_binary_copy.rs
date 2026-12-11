@@ -33,7 +33,7 @@ fn copy_dirs(target: &Path) -> Vec<PathBuf> {
 #[test]
 fn binary_copy_reuses_one_dir_for_repeated_calls() {
     let target = scratch_dir("repeat");
-    let src = Path::new(env!("CARGO_BIN_EXE_gal"));
+    let src = common::cargo_built_gal_exe();
     let first = common::stable_binary_copy(src, &target);
     let second = common::stable_binary_copy(src, &target);
     assert_eq!(first, second);
@@ -44,7 +44,7 @@ fn binary_copy_reuses_one_dir_for_repeated_calls() {
 #[test]
 fn binary_copy_concurrent_calls_share_one_path() {
     let target = scratch_dir("threads");
-    let src = Path::new(env!("CARGO_BIN_EXE_gal"));
+    let src = common::cargo_built_gal_exe();
     let paths: Vec<PathBuf> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..4)
             .map(|_| scope.spawn(|| common::stable_binary_copy(src, &target)))
@@ -68,9 +68,8 @@ fn binary_copy_concurrent_calls_share_one_path() {
 #[test]
 fn binary_copy_runs_version() {
     let target = scratch_dir("version");
-    let copy = common::stable_binary_copy(Path::new(env!("CARGO_BIN_EXE_gal")), &target);
-    let output = std::process::Command::new(&copy)
-        .arg("--version")
+    let copy = common::stable_binary_copy(common::cargo_built_gal_exe(), &target);
+    let output = common::gal_command_at!(&copy, "--version")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -80,7 +79,7 @@ fn binary_copy_runs_version() {
 #[test]
 fn binary_copy_test_gal_exe_dir_name_is_hashed() {
     let exe = common::test_gal_exe();
-    if exe == Path::new(env!("CARGO_BIN_EXE_gal")) {
+    if exe == common::cargo_built_gal_exe() {
         return;
     }
     let name = exe.parent().unwrap().file_name().unwrap().to_string_lossy();

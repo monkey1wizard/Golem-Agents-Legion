@@ -54,6 +54,48 @@ fn main() {
 
     // Always emit the key so `env!("GAL_GIT_STAMP")` resolves; empty = no stamp.
     println!("cargo:rustc-env=GAL_GIT_STAMP={stamp}");
+
+    // The commit that a rebind of a retired run compares, as the full SHA. Its dirty marker, and
+    // only this marker, ignores changes under `.dev/`: nothing there is a build input, so a
+    // `.dev/` edit cannot make the binary differ from the commit. GAL_GIT_STAMP and
+    // `gal --version` keep counting every change.
+    // `#` pads the value to a fixed 48 bytes, so a test can give a copy of the binary another
+    // build commit without moving any other byte. The runtime trims the padding.
+    let commit = rebind_commit(Path::new("."));
+    println!("cargo:rustc-env=GAL_GIT_COMMIT={commit:#<48}");
+}
+
+/// The full SHA of HEAD in `dir`, with `-dirty` appended when any path outside `.dev/` has a
+/// tracked or untracked change. Empty when git is unavailable.
+pub(crate) fn rebind_commit(dir: &Path) -> String {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let Some(sha) = git(&["rev-parse", "--verify", "HEAD^{commit}"]) else {
+        return String::new();
+    };
+    let dirty = git(&[
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--",
+        ":(top)",
+        ":(top,exclude).dev",
+    ])
+    .map(|out| !out.is_empty())
+    .unwrap_or(true);
+    if dirty {
+        format!("{sha}-dirty")
+    } else {
+        sha
+    }
 }
 
 /// Ask git where a path inside the git directory really lives and watch it when

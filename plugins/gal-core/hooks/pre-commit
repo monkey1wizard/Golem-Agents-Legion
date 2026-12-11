@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# pre-commit hook — three independent gates, each can block the commit:
+# pre-commit hook — four independent gates, each can block the commit:
 #   1. naming-authority gate (plan-task IDs / retired terms) — always runs
-#   2. .dev commit policy — blocks .gitignore-ignored .dev/* (force-added local state)
-#   3. personal-path leak scan — blocks config.json values in staged content
+#   2. comment gate (Rust comments that draw dividers, record history, or point to documents)
+#      — runs only when .dev/project.md lists `gal comment-gate`
+#   3. .dev commit policy — blocks .gitignore-ignored .dev/* (force-added local state)
+#   4. personal-path leak scan — blocks config.json values in staged content
 #      (catches leaks from files NOT covered by the .gitattributes clean filter)
 
 set -euo pipefail
@@ -25,6 +27,25 @@ fi
 if [ -n "$NG_BIN" ]; then
     if ! "$NG_BIN" naming-gate --staged; then
         echo "pre-commit: naming-authority gate failed — fix the violations above before committing (see docs/glossary.md)." >&2
+        exit 1
+    fi
+fi
+
+# --- Comment gate (Rust comments) — BLOCKING on errors, warnings only print ---
+# Reuses the `gal` binary that the naming gate resolved. The comment rules are a
+# house style, so the gate runs only in a repository that opts in: its
+# `.dev/project.md` lists `gal comment-gate` among the verification commands. Every
+# other repository that installs this hook keeps its own comment style.
+# Exit 64 is the usage error of a `gal` that predates this command. That binary has
+# no comment rules to enforce, so its output is dropped and the commit continues.
+if [ -n "$NG_BIN" ] && grep -qF '"gal comment-gate"' "$NG_ROOT/.dev/project.md" 2>/dev/null; then
+    cg_rc=0
+    cg_out="$("$NG_BIN" comment-gate 2>&1)" || cg_rc=$?
+    if [ "$cg_rc" -ne 64 ] && [ -n "$cg_out" ]; then
+        printf '%s\n' "$cg_out" >&2
+    fi
+    if [ "$cg_rc" -ne 0 ] && [ "$cg_rc" -ne 64 ]; then
+        echo "pre-commit: comment gate failed — fix the errors above before committing." >&2
         exit 1
     fi
 fi

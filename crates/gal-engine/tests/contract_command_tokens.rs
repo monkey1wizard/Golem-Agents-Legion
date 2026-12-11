@@ -1,6 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// The subcommand named by the first token after `gal `, or `None` when the
+/// token is a flag or a message prefix. A token that ends with `:`, such as
+/// `finalize:` in "gal finalize: land ...", labels a message, not a command.
+fn subcommand_token(raw_token: &str) -> Option<String> {
+    let token = raw_token.trim_end_matches('`');
+    (!token.is_empty() && !token.starts_with('-') && !token.ends_with(':'))
+        .then(|| token.to_string())
+}
+
 pub fn gal_invocations(content: &str) -> Vec<(usize, String)> {
     let mut results = Vec::new();
     let mut in_fence = false;
@@ -34,9 +43,8 @@ pub fn gal_invocations(content: &str) -> Vec<(usize, String)> {
                 if !preceded_excluded {
                     let remainder = &line[pos + pattern.len()..];
                     if let Some(raw_token) = remainder.split_whitespace().next() {
-                        let token = raw_token.trim_end_matches('`');
-                        if !token.starts_with('-') && !token.is_empty() {
-                            results.push((line_num, token.to_string()));
+                        if let Some(token) = subcommand_token(raw_token) {
+                            results.push((line_num, token));
                         }
                     }
                 }
@@ -50,9 +58,8 @@ pub fn gal_invocations(content: &str) -> Vec<(usize, String)> {
                 if idx % 2 == 1 {
                     if let Some(remainder) = part.strip_prefix("gal ") {
                         if let Some(raw_token) = remainder.split_whitespace().next() {
-                            let token = raw_token.trim_end_matches('`');
-                            if !token.starts_with('-') && !token.is_empty() {
-                                results.push((line_num, token.to_string()));
+                            if let Some(token) = subcommand_token(raw_token) {
+                                results.push((line_num, token));
                             }
                         }
                     }
@@ -120,6 +127,24 @@ Line 2: `gal fake-subcommand-two`
     assert_eq!(
         gal_invocations(fixture_fenced_inline),
         vec![(2, "finalize-check".to_string())]
+    );
+}
+
+#[test]
+fn gal_invocations_skip_message_prefixes_inline_and_fenced() {
+    let fixture = "\
+Inline: `gal finalize: land the plan` and `gal status`.
+```text
+\"gal pipeline: host close passed\"
+gal pipeline-preflight x.prompt.md
+```
+";
+    assert_eq!(
+        gal_invocations(fixture),
+        vec![
+            (1, "status".to_string()),
+            (4, "pipeline-preflight".to_string())
+        ]
     );
 }
 

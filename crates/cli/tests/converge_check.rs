@@ -13,9 +13,9 @@ fn tid(n: u32) -> String {
 }
 
 fn run_gal(repo: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_gal"))
+    common::gal_command!(args[0])
         .current_dir(repo)
-        .args(args)
+        .args(&args[1..])
         .output()
         .unwrap()
 }
@@ -1150,10 +1150,9 @@ fn canonical_execution_converge_rebuilds_the_dispatched_spec_without_narrative_p
     ))
     .unwrap();
 
-    let dispatched = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let dispatched = common::gal_command!("pipeline")
         .current_dir(repo)
         .args([
-            "pipeline",
             &format!(".dev/plans/{slug}.prompt.md"),
             "--task",
             &task,

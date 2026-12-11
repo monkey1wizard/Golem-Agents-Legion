@@ -31,6 +31,7 @@ cargo test --workspace
 cargo clippy --workspace
 cargo fmt --check
 gal naming-gate
+gal comment-gate
 gal render-adapters
 ```
 
@@ -118,6 +119,7 @@ The following maintenance subcommands are reserved for repo maintainers and rele
 | `gal release-notes` | Generates release notes from merged changes. |
 | `gal marketplace-snapshot --source <dir> --out <dir>` | Exports the public marketplace plugin tree. Emits only core assets without personal configurations or host binaries. |
 | `gal naming-gate` | Enforces term registry rules during pre-commit checks. |
+| `gal comment-gate [--all-warnings] [--base <rev>]` | Checks that Rust comments state reasons. The pre-commit hook runs it only in a repository whose `.dev/project.md` lists `gal comment-gate` among the verification commands, and there an error blocks the commit. Warnings cover only the lines that differ from the base. |
 | `gal translation-freshness` | Evaluates translation freshness across `docs/i18n`. |
 
 ### Refreshing a development checkout
@@ -198,7 +200,6 @@ GAL includes several built-in skills to support code implementation and technica
 | [`doc-sync`](plugins/gal-core/skills/doc-sync/SKILL.md) | Maintaining the NDJSON structure map and detecting code-to-documentation drift. |
 | [`local-first-search`](plugins/gal-core/skills/local-first-search/SKILL.md) | Querying local repository files first before consulting external notes or backends. |
 | [`defuddle`](plugins/gal-core/skills/defuddle/SKILL.md) | Extracting clean Markdown from web pages to minimize token consumption. |
-| [`skill-creator`](plugins/gal-core/skills/skill-creator/SKILL.md) | Developing, modifying, and evaluating reusable agent skills. |
 | [`mcp-builder`](plugins/gal-core/skills/mcp-builder/SKILL.md) | Building and testing custom Model Context Protocol (MCP) servers. |
 | [`install-gal`](plugins/gal-core/skills/install-gal/SKILL.md) | Installing and verifying the `gal` binary in new environments. |
 | [`adversarial-review`](plugins/gal-core/skills/adversarial-review/SKILL.md) | Methodologies used by review roles to audit implementation plans, diffs, and architectural claims. |

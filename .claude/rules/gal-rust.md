@@ -43,4 +43,4 @@ Real deviations from — or additions to — the official baseline, kept because
 - **Non-blocking check findings**: represent checks that ran and found an
   advisory issue with an explicit `Advisory` state. Advisory findings do not
   fail an aggregate receipt; `Fail` and `NotRun` remain blocking.
-- **Test placement**: unit tests in `mod tests` at the bottom of the source file; integration tests in the crate's `tests/` directory.
+- **Test placement**: unit tests in `mod tests` at the bottom of the source file. Integration tests in the crate's `tests/` directory. The `#[cfg(test)] mod tests;` declaration at the bottom of a source file may point to a separate `tests.rs` in the directory that has the same name as the source file.

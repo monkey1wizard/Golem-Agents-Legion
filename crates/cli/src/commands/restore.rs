@@ -4,7 +4,6 @@
 //! Peer of finalize-check / refresh / release.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use gal_engine::ExitCode;
 
@@ -103,15 +102,12 @@ fn cwd() -> Option<PathBuf> {
 
 /// Run a git command in `dir`, return stdout on success.
 fn git_output(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
+    let out = crate::commands::support::git::run_git_in(dir, args)
         .map_err(|e| format!("git spawn failed: {e}"))?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(crate::commands::support::git::trim_stdout(&out))
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        Err(crate::commands::support::git::trim_stderr(&out))
     }
 }
 

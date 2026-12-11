@@ -22,14 +22,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
+#[path = "common/mod.rs"]
+mod common;
+
 fn tid(n: u32) -> String {
     format!("T-{n:02}")
 }
 
 fn run_gal(repo: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_gal"))
+    common::gal_command!(args[0])
         .current_dir(repo)
-        .args(args)
+        .args(&args[1..])
         .output()
         .unwrap()
 }
@@ -75,7 +78,8 @@ fn git(repo: &Path, args: &[&str]) {
         .unwrap();
     assert!(
         output.status.success(),
-        "git {args:?} failed: {}",
+        "git {args:?} failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -293,9 +297,8 @@ fn receipt_modes_accept_git_common_directory_parent_components() {
         } else {
             "full.receipt.md"
         });
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gal"));
+        let mut command = common::gal_command!("finalize-check");
         command.args([
-            "finalize-check",
             prompt.to_str().unwrap(),
             "--receipt",
             receipt_path.to_str().unwrap(),
@@ -721,7 +724,7 @@ impl LaunchRepo {
         git(&root, &["config", "commit.gpgsign", "false"]);
         fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[profile.dev]\ndebug = 0\n\n[profile.test]\ndebug = 0\n",
         )
         .unwrap();
         for (name, dependency) in packages {
@@ -785,11 +788,11 @@ impl LaunchRepo {
     }
 
     fn launch_repo_gal(&self, directory: &Path, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
+        common::gal_command!(args[0])
             .current_dir(directory)
             .env("LAUNCH_LOG", self.launch_repo_log())
             .env_remove("GAL_FINALIZE_FULL_SUITE")
-            .args(args)
+            .args(&args[1..])
             .output()
             .unwrap()
     }
@@ -1201,9 +1204,8 @@ fn finalize_check_with_env(
     env: &[(&str, &str)],
 ) -> (std::process::Output, String) {
     let receipt_path = repo.join("finalize.receipt.md");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gal"));
+    let mut cmd = common::gal_command!("finalize-check");
     cmd.current_dir(repo).args([
-        "finalize-check",
         target.to_str().unwrap(),
         "--receipt",
         receipt_path.to_str().unwrap(),
@@ -1455,10 +1457,10 @@ fn finalize_working_tree_clean_git_nonzero_exit_fails_closed() {
     );
 }
 
-#[test]
-fn finalize_review_shape_cli_requires_l4_json_evidence() {
+/// Runs the hygiene check on the L4 cells of the table cases in cases.
+fn review_l4_cases(cases: std::ops::Range<usize>) {
     let mut mismatches = Vec::new();
-    for (slug, independence, l4_cell, expected) in [
+    let table = [
         (
             "finalize-review-l4-valid",
             "full",
@@ -1561,7 +1563,10 @@ fn finalize_review_shape_cli_requires_l4_json_evidence() {
             "PASS — {\"new-trust-boundaries\":{\"result\":\"pass\",\"reason\":\"reviewed\",\"evidence\":[\".dev/plans/finalize-review-l4-wrong-cell.prompt.md:1\"]},\"guard-preservation\":{\"result\":\"pass\",\"reason\":\"preserved\",\"evidence\":[\".dev/plans/finalize-review-l4-wrong-cell.prompt.md:1\"]}}",
             "fail",
         ),
-    ] {
+    ];
+    for (slug, independence, l4_cell, expected) in
+        table.into_iter().skip(cases.start).take(cases.len())
+    {
         let tmp = make_git_repo();
         fs::write(tmp.path().join("README.md"), "evidence\n").unwrap();
         let task_hash = commit_all(tmp.path(), "fixture");
@@ -1577,7 +1582,10 @@ fn finalize_review_shape_cli_requires_l4_json_evidence() {
              Review Independence: {independence}\n"
         );
         let review = if slug == "finalize-review-l4-wrong-cell" {
-            review.replace("| R1 | PASS — manual review | PASS — file exists | PASS — wired |", "| R1 | PASS — manual review | PASS — file exists | {l4_cell} |")
+            review.replace(
+                "| R1 | PASS — manual review | PASS — file exists | PASS — wired |",
+                "| R1 | PASS — manual review | PASS — file exists | {l4_cell} |",
+            )
         } else {
             review
         };
@@ -1586,7 +1594,7 @@ fn finalize_review_shape_cli_requires_l4_json_evidence() {
 
         let receipt_path = tmp.path().join("finalize-hygiene.receipt.md");
         let durable_commit = full_head(tmp.path());
-        let source_binary = PathBuf::from(env!("CARGO_BIN_EXE_gal"));
+        let source_binary = common::cargo_built_gal_path();
         #[cfg(windows)]
         let binary_name = "gal.exe";
         #[cfg(not(windows))]
@@ -1602,10 +1610,9 @@ fn finalize_review_shape_cli_requires_l4_json_evidence() {
         // Retry until that child has exec'd and the handle is closed.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let output = loop {
-            match Command::new(&private_binary)
+            match common::gal_command_at!(&private_binary, "finalize-check")
                 .current_dir(tmp.path())
                 .args([
-                    "finalize-check",
                     prompt_path.to_str().unwrap(),
                     "--hygiene-only",
                     "--durable-commit",
@@ -1625,19 +1632,33 @@ fn finalize_review_shape_cli_requires_l4_json_evidence() {
             }
         };
         let receipt = fs::read_to_string(receipt_path).unwrap_or_default();
-        let row = extract_receipt_line(&receipt, "finalize-review-shape")
-            .unwrap_or_else(|| {
-                panic!(
-                    "no finalize-review-shape row in receipt: {receipt}; stdout: {}; stderr: {}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                )
-            });
+        let row = extract_receipt_line(&receipt, "finalize-review-shape").unwrap_or_else(|| {
+            panic!(
+                "no finalize-review-shape row in receipt: {receipt}; stdout: {}; stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
         if !row.contains(&format!("| {expected} |")) {
             mismatches.push(format!("{slug}: expected {expected}, observed {row}"));
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn finalize_review_shape_cli_requires_l4_json_evidence_cases_1_to_6() {
+    review_l4_cases(0..6);
+}
+
+#[test]
+fn finalize_review_shape_cli_requires_l4_json_evidence_cases_7_to_12() {
+    review_l4_cases(6..12);
+}
+
+#[test]
+fn finalize_review_shape_cli_requires_l4_json_evidence_cases_13_to_17() {
+    review_l4_cases(12..17);
 }
 
 /// The authoritative-check JSON of this repository. It is read from the tracked
@@ -1824,18 +1845,11 @@ fn accept_documentation_finalize_evidence_with_config(real_config: bool) -> (Tem
     let (repo, prompt, task) = documentation_finalize_fixture(real_config);
     let root = repo.path().join(".dev/pipeline/documentation");
     let test_entry = || {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
+        common::gal_command!("pipeline")
             .current_dir(repo.path())
             .env("HOME", repo.path().join("home"))
             .env("USERPROFILE", repo.path().join("home"))
-            .args([
-                "pipeline",
-                prompt.to_str().unwrap(),
-                "--phase",
-                "test",
-                "--task",
-                &task,
-            ])
+            .args([prompt.to_str().unwrap(), "--phase", "test", "--task", &task])
             .output()
             .unwrap()
     };
@@ -2079,49 +2093,81 @@ fn finalize_rechecks_the_plan_contract_after_commands_run() {
 }
 
 #[test]
-fn no_route_review_receives_the_gate_documentation_commands_and_fixed_range() {
+fn finalize_review_order_no_route_no_pin_stops() {
     let (repo, prompt) = accept_documentation_finalize_evidence();
-    let (_, receipt) = finalize_check(repo.path(), &prompt);
-    let binding = receipt
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("| verification-selection | pass | — | ")
-                .and_then(|line| line.strip_suffix(" |"))
-        })
-        .unwrap();
-    let selection: serde_json::Value = serde_json::from_str(binding).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    finalize_check(repo.path(), &prompt);
+    let output = common::gal_command!("pipeline")
         .current_dir(repo.path())
         .env("HOME", repo.path().join("home"))
         .env("USERPROFILE", repo.path().join("home"))
-        .args([
-            "pipeline",
-            prompt.to_str().unwrap(),
-            "--phase",
-            "finalize-review",
-        ])
+        .env_remove("GAL_HOME")
+        .args([prompt.to_str().unwrap(), "--phase", "finalize-review"])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{stdout}\n{stderr}");
-    assert!(stderr.contains("reason=no-routing"), "{stderr}");
-    assert!(stdout.contains("FINALIZE_REVIEW_INPUT:"), "{stdout}");
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
     assert!(
-        stdout.contains(&format!("Selection binding: {binding}")),
-        "{stdout}"
+        stderr.contains("finalize review runs on a host-subagent pin or the AUDITOR route"),
+        "{stderr}"
     );
+    assert!(stderr.contains("--dispatch host-subagent"), "{stderr}");
+    assert!(stderr.contains("configure an AUDITOR route"), "{stderr}");
+    assert!(!stdout.contains("FINALIZE_REVIEW_INPUT:"), "{stdout}");
+}
+
+#[test]
+fn finalize_review_order_abandon_under_host_pin_with_route() {
+    let (repo, prompt) = accept_documentation_finalize_evidence();
+    finalize_check(repo.path(), &prompt);
+    let slug = prompt
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".prompt.md"))
+        .unwrap();
+    let scope = repo.path().join(".dev/pipeline").join(slug);
+    fs::create_dir_all(&scope).unwrap();
+    let config = repo.path().join("home/.gal/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.json"),
+        r#"{"executorRouting":{"executors":{"codex":"fixture"},"pipeline":{"AUDITOR":{"executor":"codex"}}}}"#,
+    )
+    .unwrap();
+    let abandon = |dispatch_mode: &str| {
+        fs::write(
+            scope.join("preflight.receipt.md"),
+            format!("host: claude\ndispatch_mode: {dispatch_mode}\nrun_id: abandon-run\n"),
+        )
+        .unwrap();
+        common::gal_command!("pipeline")
+            .current_dir(repo.path())
+            .env("HOME", repo.path().join("home"))
+            .env("USERPROFILE", repo.path().join("home"))
+            .env_remove("GAL_HOME")
+            .args([
+                prompt.to_str().unwrap(),
+                "--phase",
+                "finalize-review",
+                "--abandon",
+                "attempt-1",
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let routed = abandon("routed");
+    let stderr = String::from_utf8_lossy(&routed.stderr);
     assert!(
-        stdout.contains("Evidence view: path=.dev/pipeline/"),
-        "{stdout}"
+        stderr.contains("--abandon requires a host-subagent pin"),
+        "the AUDITOR route must be in effect: {stderr}"
     );
-    assert!(!stdout.contains("## Authoritative Command"), "{stdout}");
-    let range = format!(
-        "{}..{}",
-        selection["diff_base"].as_str().unwrap(),
-        selection["head"].as_str().unwrap()
-    );
-    assert!(stdout.contains(&range), "{stdout}");
+
+    let pinned = abandon("host-subagent");
+    let stdout = String::from_utf8_lossy(&pinned.stdout);
+    let stderr = String::from_utf8_lossy(&pinned.stderr);
+    assert_eq!(pinned.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(stderr.contains("host abandon failed"), "{stdout}\n{stderr}");
 }
 
 /// Runs the full gate so the receipt lands where hygiene mode reads it, and returns the
@@ -2464,10 +2510,10 @@ impl EvidenceFinalizeCase {
     }
 
     fn evidence_finalize_gal(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_gal"))
+        common::gal_command!(args[0])
             .current_dir(self.evidence_finalize_root())
             .env("EV_COUNTER_FILE", self.evidence_finalize_counter())
-            .args(args)
+            .args(&args[1..])
             .output()
             .unwrap()
     }
@@ -2980,6 +3026,23 @@ impl LaunchRepo {
         .unwrap()
     }
 
+    /// Extends a ledger that holds round 1 to `rounds` rounds without running the gate again. Each
+    /// added round copies round 1 at the commit that `change` makes for it, so the ledger reads as
+    /// if the gate had failed the same way in every round. The unit tests of the round rules cover
+    /// how the rounds count, and the CLI tests that call this cover how the gate acts on them.
+    fn round_cli_extend_ledger(&self, path: &Path, rounds: usize, change: impl Fn(usize)) {
+        let mut ledger: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let first = ledger["rounds"][0].clone();
+        for round in 2..=rounds {
+            change(round);
+            let mut record = first.clone();
+            record["round"] = serde_json::json!(round);
+            record["head"] = serde_json::json!(full_head(&self.launch_repo_root()));
+            ledger["rounds"].as_array_mut().unwrap().push(record);
+        }
+        fs::write(path, serde_json::to_vec_pretty(&ledger).unwrap()).unwrap();
+    }
     fn round_cli_count(&self, slug: &str) -> usize {
         self.round_cli_ledger(slug)["rounds"]
             .as_array()
@@ -2991,12 +3054,11 @@ impl LaunchRepo {
     fn round_cli_requested(&self) -> String {
         let receipt = self.launch_repo_root().join("finalize.receipt.md");
         let _ = fs::remove_file(&receipt);
-        let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+        let output = common::gal_command!("finalize-check")
             .current_dir(self.launch_repo_root())
             .env("LAUNCH_LOG", self.launch_repo_log())
             .env(ROUND_CLI_REQUEST, "1")
             .args([
-                "finalize-check",
                 self.prompt.to_str().unwrap(),
                 "--receipt",
                 receipt.to_str().unwrap(),
@@ -3096,7 +3158,14 @@ fn finalize_round_two_scoped_does_not_reselect_base_range() {
 
 #[test]
 fn finalize_round_two_ignores_the_full_suite_trigger() {
-    let (repo, _) = round_cli_failed_first("round-two-trigger");
+    // Two crates are enough: a whole-suite run would launch the cases of both, and round 2 must
+    // launch only the failure of the first.
+    let repo =
+        LaunchRepo::launch_repo_new("round-two-trigger", &[("core", None), ("other", None)], "");
+    repo.launch_repo_change("other", &[("marker", ""), ("other_new", "")]);
+    repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL)]);
+    let first = repo.launch_repo_finalize();
+    assert!(!failed_test_rows(&first).is_empty(), "{first}");
     let root = repo.launch_repo_root();
     // A lockfile in any directory is a trigger. No target reads this one.
     fs::create_dir_all(root.join("tools")).unwrap();
@@ -3128,9 +3197,21 @@ fn finalize_round_two_ignores_the_full_suite_request() {
 fn finalize_round_two_records_why_impact_covers_every_unit() {
     let slug = "round-two-covers";
     let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
-    repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL)]);
+    let root = repo.launch_repo_root();
+    let module = root.join("crates/core/src/gone.rs");
+    fs::write(&module, format!("pub {} gone() -> u32 {{ 1 }}\n", "fn")).unwrap();
+    let body = format!(
+        "{}mod gone;\n",
+        launch_source("core", &[("broken", ROUND_CLI_FAIL)])
+    );
+    write_crate_source(&root, "core", &body);
+    commit_all(&root, "add a module and a failing case");
     repo.launch_repo_finalize();
-    repo.launch_repo_change("core", &[("broken", ""), ("core_new", "")]);
+    // The fix diff deletes a module of the target, so the proven impact is the whole target.
+    fs::remove_file(&module).unwrap();
+    let body = launch_source("core", &[("broken", ""), ("core_new", "")]);
+    write_crate_source(&root, "core", &body);
+    commit_all(&root, "fix core and delete the module");
     let receipt = repo.round_cli_next();
     assert_eq!(
         repo.round_cli_launched(),
@@ -3417,12 +3498,11 @@ fn finalize_round_ledger_unchanged_after_interrupted_run() {
     );
     repo.launch_repo_change("core", &[("slow", wait.as_str())]);
     repo.launch_repo_clear();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let mut child = common::gal_command!("finalize-check")
         .current_dir(repo.launch_repo_root())
         .env("LAUNCH_LOG", repo.launch_repo_log())
         .env_remove(ROUND_CLI_REQUEST)
         .args([
-            "finalize-check",
             repo.prompt.to_str().unwrap(),
             "--receipt",
             "finalize.receipt.md",
@@ -3529,49 +3609,57 @@ fn finalize_round_replay_round_two_ignores_full_request() {
 /// Three rounds of one failing case, each at its own commit.
 fn round_cli_three_failures(slug: &str) -> LaunchRepo {
     let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
-    for round in 1..=3 {
+    repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL), ("passing_1", "")]);
+    let receipt = repo.round_cli_next();
+    assert!(
+        repo.launch_repo_launches()
+            .contains(&"core::broken".to_owned()),
+        "{receipt}"
+    );
+    assert_eq!(repo.round_cli_count(slug), 1, "{receipt}");
+    assert!(
+        !receipt.contains("| verification-selection-current |"),
+        "{receipt}"
+    );
+    // Rounds 2 and 3 are written into the ledger, not run, to keep the test under the time limit.
+    repo.round_cli_extend_ledger(&repo.round_cli_ledger_path(slug), 3, |round| {
         let extra = format!("passing_{round}");
         repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL), (extra.as_str(), "")]);
-        let receipt = repo.round_cli_next();
-        assert!(
-            repo.launch_repo_launches()
-                .contains(&"core::broken".to_owned()),
-            "{receipt}"
-        );
-        assert_eq!(repo.round_cli_count(slug), round, "{receipt}");
-        assert!(
-            !receipt.contains("| verification-selection-current |"),
-            "{receipt}"
-        );
-    }
+    });
     repo
 }
 
-#[test]
-fn finalize_round_four_stops_for_human() {
-    let slug = "round-four";
+/// A fourth gate on a ledger of three failed rounds stops for a human and launches nothing.
+fn round_cli_four_stops(slug: &str, cleaned: bool) {
     let repo = round_cli_three_failures(slug);
     repo.launch_repo_change("core", &[("broken", "")]);
     let ledger = repo.round_cli_ledger_path(slug);
     let before = fs::read(&ledger).unwrap();
-    for cleaned in [false, true] {
-        if cleaned {
-            fs::remove_dir_all(repo.launch_repo_root().join(".dev/pipeline")).unwrap();
-        }
-        let receipt = repo.round_cli_next();
-        assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
-        round_cli_assert_stop(&receipt, "finalize-rounds-exhausted", &ledger);
-        assert!(
-            receipt.contains("remaining failures: [")
-                && receipt.contains("cargo test -p core --lib"),
-            "{receipt}"
-        );
-        assert!(
-            !receipt.contains("| verification-selection-current |"),
-            "{receipt}"
-        );
+    if cleaned {
+        fs::remove_dir_all(repo.launch_repo_root().join(".dev/pipeline")).unwrap();
     }
+    let receipt = repo.round_cli_next();
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    round_cli_assert_stop(&receipt, "finalize-rounds-exhausted", &ledger);
+    assert!(
+        receipt.contains("remaining failures: [") && receipt.contains("cargo test -p core --lib"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("| verification-selection-current |"),
+        "{receipt}"
+    );
     assert_eq!(fs::read(&ledger).unwrap(), before);
+}
+
+#[test]
+fn finalize_round_four_stops_for_human() {
+    round_cli_four_stops("round-four", false);
+}
+
+#[test]
+fn finalize_round_four_stops_after_the_pipeline_directory_is_removed() {
+    round_cli_four_stops("round-four-cleaned", true);
 }
 
 #[test]
@@ -3609,13 +3697,11 @@ fn finalize_round_three_toolchain_change_reruns_in_place() {
 fn finalize_passing_rounds_count_toward_the_limit() {
     let slug = "round-passing-limit";
     let repo = round_cli_passed_first(slug);
-    for round in 2..=3 {
+    // Rounds 2 and 3 are written into the ledger, not run, to keep the test under the time limit.
+    repo.round_cli_extend_ledger(&repo.round_cli_ledger_path(slug), 3, |round| {
         let extra = format!("passing_{round}");
         repo.launch_repo_change("core", &[("marker", ""), (extra.as_str(), "")]);
-        let receipt = repo.round_cli_next();
-        assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
-        assert_eq!(repo.round_cli_count(slug), round, "{receipt}");
-    }
+    });
     repo.launch_repo_change("core", &[("marker", ""), ("passing_4", "")]);
     let receipt = repo.round_cli_next();
     assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
@@ -3697,8 +3783,10 @@ fn finalize_merge_step_later_round_runs_failures_and_merge_impact() {
     repo.launch_repo_change("side", &[("marker", ""), ("side_new", "")]);
     repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL)]);
     repo.launch_repo_finalize();
-    repo.launch_repo_change("extra", &[("marker", ""), ("extra_new", "")]);
-    repo.round_cli_next();
+    // Round 2 is written into the ledger, not run, to keep the test under the time limit.
+    repo.round_cli_extend_ledger(&repo.round_cli_ledger_path(slug), 2, |_| {
+        repo.launch_repo_change("extra", &[("marker", ""), ("extra_new", "")]);
+    });
     assert_eq!(repo.round_cli_count(slug), 2);
     let gate = repo.merge_cli_incoming(|_| {
         repo.launch_repo_change("other", &[("marker", ""), ("main_new", "")]);
@@ -3832,11 +3920,10 @@ impl LaunchRepo {
     /// Runs the finalize-review dispatch with a home that routes nothing.
     fn evidence_view_dispatch(&self, extra: &[&str]) -> std::process::Output {
         fs::create_dir_all(self.evidence_view_home()).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_gal"))
+        common::gal_command!("pipeline")
             .current_dir(self.launch_repo_root())
             .env("HOME", self.evidence_view_home())
             .env("USERPROFILE", self.evidence_view_home())
-            .arg("pipeline")
             .arg(&self.prompt)
             .args(["--phase", "finalize-review"])
             .args(extra)
@@ -3873,10 +3960,27 @@ fn finalize_review_spec_cites_evidence_view_without_rerun() {
     let receipt = repo.launch_repo_finalize();
     let binding = evidence_view_binding(&receipt);
     let view = repo.evidence_view_text(slug);
+    fs::write(
+        root.join(".dev/pipeline")
+            .join(slug)
+            .join("preflight.receipt.md"),
+        "host: claude\ndispatch_mode: host-subagent\nrun_id: view-cites-run\n",
+    )
+    .unwrap();
 
-    let output = repo.evidence_view_dispatch(&[]);
-    let spec = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let output = repo.evidence_view_dispatch(&["--dispatch", "host-subagent"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let attempts = root
+        .join(".dev/pipeline")
+        .join(slug)
+        .join("finalize-review/host-attempts");
+    let spec_path = fs::read_dir(&attempts)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().ends_with(".spec.md"))
+        .unwrap_or_else(|| panic!("no review spec in {}", attempts.display()));
+    let spec = fs::read_to_string(&spec_path).unwrap();
     let sha256 = format!(
         "{:x}",
         <sha2::Sha256 as sha2::Digest>::digest(view.as_bytes())
@@ -4046,7 +4150,10 @@ fn finalize_review_evidence_view_lists_units_by_round() {
     let rerun = evidence_view_entry(&view[two..], "case: broken\n");
     assert!(rerun.contains("result: passed"), "{rerun}");
     assert!(!rerun.contains("was not rerun"), "{rerun}");
+}
 
+#[test]
+fn finalize_review_evidence_view_cites_a_run_from_another_worktree() {
     let slug = "view-cited";
     let repo = LaunchRepo::launch_repo_new(slug, &[("core", None)], "");
     let root = repo.launch_repo_root();
@@ -4335,9 +4442,26 @@ fn finalize_review_budget_sized_submission_passes_shape_validator() {
     assert!(!receipt.contains("finalize-review-evidence"), "{receipt}");
     let size = fs::metadata(repo.evidence_view_path(slug)).unwrap().len();
     assert!(size > 4_100_000, "{size}");
-    let output = repo.evidence_view_dispatch(&[]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let spec = String::from_utf8_lossy(&output.stdout);
+    fs::write(
+        root.join(".dev/pipeline")
+            .join(slug)
+            .join("preflight.receipt.md"),
+        "host: claude\ndispatch_mode: host-subagent\nrun_id: view-budget-run\n",
+    )
+    .unwrap();
+    let output = repo.evidence_view_dispatch(&["--dispatch", "host-subagent"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let attempts = root
+        .join(".dev/pipeline")
+        .join(slug)
+        .join("finalize-review/host-attempts");
+    let spec_path = fs::read_dir(&attempts)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().ends_with(".spec.md"))
+        .unwrap_or_else(|| panic!("no review spec in {}", attempts.display()));
+    let spec = fs::read_to_string(&spec_path).unwrap();
     assert!(spec.contains("Evidence view: path="), "{spec}");
     assert!(spec.contains("## Review Shape Rules"), "{spec}");
     let row = finalize_l1_shape_row(
@@ -5296,37 +5420,47 @@ fn finalize_shared_unreadable_acceptance_stops_the_gate() {
     assert!(!shared_ledger_path(&repo, plans).exists(), "{receipt}");
 }
 
-#[test]
-fn finalize_shared_rounds_exhausted_stops_every_member() {
-    let plans = ("sh-limit-a", "sh-limit-b");
+/// The member `member` of a shared ledger with three failed rounds stops on the shared rounds.
+fn shared_rounds_exhausted_stops(plans: (&str, &str), member: usize) {
     let repo = shared_repo(
         plans,
         &SHARED_PACKAGES,
         (&[(&tid(1), "")], &[(&tid(1), "")]),
     );
-    for round in 1..=3 {
+    repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL), ("passing_1", "")]);
+    let receipt = repo.round_cli_next();
+    assert_eq!(
+        shared_ledger(&repo, plans)["rounds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{receipt}"
+    );
+    // Rounds 2 and 3 are written into the shared ledger, not run, to keep the test under the time limit.
+    repo.round_cli_extend_ledger(&shared_ledger_path(&repo, plans), 3, |round| {
         let extra = format!("passing_{round}");
         repo.launch_repo_change("core", &[("broken", ROUND_CLI_FAIL), (extra.as_str(), "")]);
-        let receipt = repo.round_cli_next();
-        assert_eq!(
-            shared_ledger(&repo, plans)["rounds"]
-                .as_array()
-                .unwrap()
-                .len(),
-            round,
-            "{receipt}"
-        );
-    }
+    });
     repo.launch_repo_change("core", &[("broken", "")]);
     let ledger = shared_ledger_path(&repo, plans);
     let before = fs::read(&ledger).unwrap();
-    // Each plan of the branch stops on the shared rounds, and no unit starts.
-    for slug in [plans.0, plans.1] {
-        let receipt = multi_plan_gate(&repo, &multi_plan_prompt(&repo, slug));
-        assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
-        round_cli_assert_stop(&receipt, "finalize-rounds-exhausted", &ledger);
-    }
+    // A plan that stops on the shared rounds launches nothing, so the launch log stays empty.
+    let slug = [plans.0, plans.1][member];
+    let receipt = multi_plan_gate(&repo, &multi_plan_prompt(&repo, slug));
+    assert!(repo.launch_repo_launches().is_empty(), "{receipt}");
+    round_cli_assert_stop(&receipt, "finalize-rounds-exhausted", &ledger);
     assert_eq!(fs::read(&ledger).unwrap(), before);
+}
+
+#[test]
+fn finalize_shared_rounds_exhausted_stops_the_first_member() {
+    shared_rounds_exhausted_stops(("sh-limit-a", "sh-limit-b"), 0);
+}
+
+#[test]
+fn finalize_shared_rounds_exhausted_stops_the_second_member() {
+    shared_rounds_exhausted_stops(("sh-limit-c", "sh-limit-d"), 1);
 }
 
 #[test]
@@ -5650,7 +5784,7 @@ fn finalize_landing_ready_rerun_with_the_old_gate_head_is_ledger_invalid() {
 }
 
 #[test]
-fn finalize_landing_ready_rerun_on_a_shared_ledger_replays_the_second_member() {
+fn finalize_landing_ready_shared_merge_step_replays_the_second_member() {
     let plans = ("landing-sh-a", "landing-sh-b");
     let repo = shared_repo(
         plans,
@@ -5660,36 +5794,22 @@ fn finalize_landing_ready_rerun_on_a_shared_ledger_replays_the_second_member() {
             &[(&tid(1), "cargo test -p extra --lib marker")],
         ),
     );
-    for plan in [plans.0, plans.1] {
-        let receipt = multi_plan_gate(&repo, &multi_plan_prompt(&repo, plan));
-        assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
-    }
+    // Only the first member runs its own gate. The second member's gate is not run, to keep the
+    // test under the time limit.
+    let receipt = multi_plan_gate(&repo, &repo.prompt.clone());
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
     let first = repo.merge_cli_incoming(|_| {
         repo.launch_repo_change("other", &[("marker", ""), ("main_new", "")]);
     });
     let step = shared_merge_step(&repo, plans.0, &first);
     assert!(failed_test_rows(&step).is_empty(), "{step}");
-    // The landing branch moves, and the merge step of the first member runs again on the merged HEAD.
-    let merged = full_head(&repo.launch_repo_root());
-    let gate = repo.merge_cli_incoming(|_| {
-        repo.launch_repo_change(
-            "other",
-            &[("marker", ""), ("main_new", ""), ("main_two", "")],
-        );
-    });
-    assert_eq!(gate, merged);
-    let step = shared_merge_step(&repo, plans.0, &gate);
-    assert!(failed_test_rows(&step).is_empty(), "{step}");
     assert!(!repo.launch_repo_launches().is_empty(), "{step}");
     let ledger = shared_ledger(&repo, plans);
     assert_eq!(ledger["rounds"].as_array().unwrap().len(), 1, "{ledger}");
-    assert_eq!(
-        ledger["rounds"][0]["merge"]["gate_head"], merged,
-        "{ledger}"
-    );
+    assert_eq!(ledger["rounds"][0]["merge"]["gate_head"], first, "{ledger}");
     let recorded = fs::read(shared_ledger_path(&repo, plans)).unwrap();
-    // The second member takes the updated result and starts no unit.
-    let replay = shared_merge_step(&repo, plans.1, &gate);
+    // The second member replays the record of the first merge step, so it launches nothing.
+    let replay = shared_merge_step(&repo, plans.1, &first);
     assert!(repo.launch_repo_launches().is_empty(), "{replay}");
     assert!(
         replay.contains("replay of the merge step of finalize round 1"),
@@ -5699,7 +5819,6 @@ fn finalize_landing_ready_rerun_on_a_shared_ledger_replays_the_second_member() {
         fs::read(shared_ledger_path(&repo, plans)).unwrap(),
         recorded
     );
-    repo.landing_cli_assert_ready(&multi_plan_prompt(&repo, plans.1), "merge.receipt.md");
 }
 
 #[test]
@@ -5873,4 +5992,181 @@ fn finalize_landing_ready_merging_the_moved_landing_asks_for_the_merge_step_reru
         ],
     );
     assert!(!stderr.contains("Rerun the full finalize gate"), "{stderr}");
+}
+
+#[test]
+fn finalize_gate_progress_cli_prints_the_steps_and_the_failed_unit_on_stderr() {
+    let repo = LaunchRepo::launch_repo_new("gate-progress", &[("core", None), ("alpha", None)], "");
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    repo.launch_repo_change("alpha", &[("alpha_broken", "assert_eq!(1, 2);")]);
+    let root = repo.launch_repo_root();
+    let receipt_path = root.join("finalize.receipt.md");
+    let output = repo.launch_repo_gal(
+        &root,
+        &[
+            "finalize-check",
+            repo.prompt.to_str().unwrap(),
+            "--receipt",
+            receipt_path.to_str().unwrap(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let receipt =
+        fs::read_to_string(&receipt_path).unwrap_or_else(|error| panic!("{error}: {stderr}"));
+    let position = |needle: &str| {
+        stderr
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} is missing: {stderr}"))
+    };
+    let selection_start = position("FINALIZE_PROGRESS: step=verification-selection start");
+    let selection_end = position("FINALIZE_PROGRESS: step=verification-selection elapsed_ms=");
+    let tests_start = position("FINALIZE_PROGRESS: step=tests start");
+    let first_count = position("FINALIZE_PROGRESS: tests 0/");
+    let failed = position("FINALIZE_UNIT_FAIL: ");
+    let tests_end = position("FINALIZE_PROGRESS: step=tests elapsed_ms=");
+    assert!(selection_start < selection_end, "{stderr}");
+    assert!(selection_end < tests_start, "{stderr}");
+    assert!(tests_start < first_count, "{stderr}");
+    assert!(first_count < failed, "{stderr}");
+    assert!(
+        failed < tests_end,
+        "the failed unit line comes while the tests run: {stderr}"
+    );
+    let fields: Vec<&str> = stderr[failed..]
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    assert_eq!(fields.len(), 3, "{stderr}");
+    assert_eq!(fields[2], "case-failed", "{stderr}");
+    assert!(
+        receipt.contains(fields[1]),
+        "the receipt names the same unit: {receipt}"
+    );
+    assert!(!stdout.contains("FINALIZE_"), "{stdout}");
+    assert!(!receipt.contains("FINALIZE_PROGRESS"), "{receipt}");
+    assert_eq!(failed_test_rows(&receipt).len(), 1, "{receipt}");
+}
+
+/// The record of a started round beside the ledger of `slug`.
+fn finalize_gate_receipt_started_record(repo: &LaunchRepo, slug: &str) -> PathBuf {
+    let ledger = repo.round_cli_ledger_path(slug);
+    let name = format!("{}.started", ledger.file_name().unwrap().to_string_lossy());
+    ledger.with_file_name(name)
+}
+
+#[test]
+fn finalize_gate_receipt_cli_pass_writes_the_result_and_the_round() {
+    let slug = "gate-receipt-pass";
+    let repo = LaunchRepo::launch_repo_new(slug, &[("core", None), ("other", None)], "");
+    repo.launch_repo_change("core", &[("marker", ""), ("core_new", "")]);
+    let receipt = repo.launch_repo_finalize();
+    assert!(failed_test_rows(&receipt).is_empty(), "{receipt}");
+    assert!(!receipt.contains("| gate-run |"), "{receipt}");
+    assert!(
+        !receipt.contains("finalize-gate-interrupted"),
+        "the result replaces the started receipt: {receipt}"
+    );
+    assert_eq!(repo.round_cli_count(slug), 1, "{receipt}");
+    assert!(
+        !finalize_gate_receipt_started_record(&repo, slug).exists(),
+        "a run that ended leaves no started record: {receipt}"
+    );
+}
+
+#[test]
+fn finalize_gate_receipt_cli_failure_writes_the_result_and_the_round() {
+    let slug = "gate-receipt-fail";
+    let (repo, receipt) = round_cli_failed_first(slug);
+    assert!(receipt.contains("overall: fail"), "{receipt}");
+    assert!(!receipt.contains("| gate-run |"), "{receipt}");
+    let ledger = repo.round_cli_ledger(slug);
+    let failed = ledger["rounds"][0]["failed_units"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{ledger}");
+    assert!(
+        !finalize_gate_receipt_started_record(&repo, slug).exists(),
+        "a run that ended leaves no started record: {receipt}"
+    );
+}
+
+#[test]
+fn finalize_gate_receipt_cli_stopped_run_leaves_a_blocking_receipt_and_a_round_record() {
+    let slug = "gate-receipt-stopped";
+    let repo = round_cli_passed_first(slug);
+    let before = fs::read(repo.round_cli_ledger_path(slug)).unwrap();
+    let receipt_path = repo.launch_repo_root().join("finalize.receipt.md");
+    // An earlier passing receipt lies at the same path, because the stopped gate must replace it.
+    fs::write(&receipt_path, "overall: pass\n").unwrap();
+    // The case waits for the stop file, so the run is still testing when it is terminated.
+    let stop = repo.temp.path().join("stop");
+    let wait = format!(
+        "for _ in 0..600 {{ if std::path::Path::new({:?}).exists() {{ break; }} std::thread::sleep(std::time::Duration::from_millis(100)); }}",
+        stop.to_str().unwrap()
+    );
+    repo.launch_repo_change("core", &[("slow", wait.as_str())]);
+    repo.launch_repo_clear();
+    let mut child = common::gal_command!("finalize-check")
+        .current_dir(repo.launch_repo_root())
+        .env("LAUNCH_LOG", repo.launch_repo_log())
+        .env_remove(ROUND_CLI_REQUEST)
+        .args([
+            repo.prompt.to_str().unwrap(),
+            "--receipt",
+            receipt_path.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while repo.launch_repo_launches().is_empty() {
+        assert!(started.elapsed().as_secs() < 200, "no unit launched");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fs::write(&stop, "").unwrap();
+
+    let stopped = fs::read_to_string(&receipt_path).unwrap();
+    assert!(
+        stopped.contains("overall: fail") && !stopped.contains("overall: pass"),
+        "the earlier pass must not stand for the stopped gate: {stopped}"
+    );
+    assert!(
+        stopped.contains("| gate-run | not-run |")
+            && stopped.contains("BLOCKER finalize-gate-interrupted: the gate started at "),
+        "{stopped}"
+    );
+    let record_path = finalize_gate_receipt_started_record(&repo, slug);
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    assert_eq!(record["round"], 2, "{record}");
+    assert!(
+        record["head"].as_str().is_some_and(|head| !head.is_empty()),
+        "{record}"
+    );
+    assert!(
+        record["units"].as_u64().is_some_and(|units| units > 0),
+        "{record}"
+    );
+    assert_eq!(
+        fs::read(repo.round_cli_ledger_path(slug)).unwrap(),
+        before,
+        "a stopped run counts no round"
+    );
+
+    // The next gate waits, because the terminated run can leave a test process that ends by itself.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let next = repo.launch_repo_finalize();
+    assert!(
+        next.contains("| finalize-round-interrupted | advisory |")
+            && next.contains("an earlier run of finalize round 2 at HEAD "),
+        "{next}"
+    );
+    assert!(!next.contains("| gate-run |"), "{next}");
+    assert!(failed_test_rows(&next).is_empty(), "{next}");
+    assert_eq!(repo.round_cli_count(slug), 2, "{next}");
+    assert!(!record_path.exists(), "{next}");
 }

@@ -6,10 +6,10 @@ pub mod store;
 
 pub use evidence::{
     artifact_snapshot, criterion_status, embedded_roster, parse_design_roster_version,
-    read_design_roster_version, ArtifactSnapshot, ArtifactState, ArtifactValidity,
-    CriterionBinding, CriterionDeclaration, CriterionMapping, CriterionPayload, CriterionRow,
-    CriterionSecurity, CriterionSource, CriterionStatus, CriterionTestPlan, DesignRosterVersion,
-    EvidenceRecord,
+    read_design_roster_version, validate_artifact_path, ArtifactSnapshot, ArtifactState,
+    ArtifactValidity, CriterionBinding, CriterionDeclaration, CriterionMapping, CriterionPayload,
+    CriterionRow, CriterionSecurity, CriterionSource, CriterionStatus, CriterionTestPlan,
+    DesignRosterVersion, EvidenceRecord,
 };
 pub use metrics::{
     aggregate_runs, cost_efficiency, cost_efficiency_with_inputs, failure_recovery,

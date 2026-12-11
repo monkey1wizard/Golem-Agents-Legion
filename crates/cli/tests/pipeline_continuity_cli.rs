@@ -43,13 +43,9 @@ fn add_verification_contract(prompt: String, task_id: &str) -> String {
 }
 
 fn run(root: &Path, prompt: &Path, extra: &[&str]) -> std::process::Output {
-    Command::new(test_gal_exe())
+    common::gal_command!("pipeline")
         .current_dir(root)
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .args(extra)
         .output()
         .unwrap()
@@ -154,18 +150,11 @@ fn documentation_fixture_with_bound_paths(paths: &[&str]) -> (TempDir, PathBuf, 
 }
 
 fn documentation_test_entry(repo: &Path, prompt: &Path, task: &str) -> std::process::Output {
-    Command::new(test_gal_exe())
+    common::gal_command!("pipeline")
         .current_dir(repo)
         .env("HOME", repo.join("home"))
         .env("USERPROFILE", repo.join("home"))
-        .args([
-            "pipeline",
-            prompt.to_str().unwrap(),
-            "--phase",
-            "test",
-            "--task",
-            task,
-        ])
+        .args([prompt.to_str().unwrap(), "--phase", "test", "--task", task])
         .output()
         .unwrap()
 }
@@ -370,87 +359,108 @@ fn documentation_project_history_mismatch_keeps_in_scope_changes_on_full_verific
         .exists());
 }
 
-#[test]
-fn documentation_history_config_and_path_changes_keep_full_verification() {
-    for change in [
-        "transient-reader",
-        "integration-reader",
-        "rename",
-        "executable",
-        "config",
-        "contract",
-    ] {
-        let (repo, prompt, task) = documentation_fixture();
-        let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .current_dir(repo.path())
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{change}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        match change {
-            "transient-reader" => {
-                fs::write(repo.path().join("reader.rs"), "fn read_guide() {}\n").unwrap();
-                git(&["add", "reader.rs"]);
-                git(&["commit", "-q", "-m", "add reader"]);
-                git(&["rm", "reader.rs"]);
-                git(&["commit", "-q", "-m", "remove reader"]);
-            }
-            "integration-reader" => {
-                git(&["checkout", "main"]);
-                fs::write(repo.path().join("reader.rs"), "fn read_guide() {}\n").unwrap();
-                git(&["add", "reader.rs"]);
-                git(&["commit", "-q", "-m", "add integration reader"]);
-                git(&["checkout", "documentation"]);
-            }
-            "rename" => {
-                git(&["mv", "docs/guide.rst", "reader.rs"]);
-                git(&["commit", "-q", "-m", "rename outside docs"]);
-            }
-            "executable" => {
-                git(&["update-index", "--chmod=+x", "docs/guide.rst"]);
-                git(&["commit", "-q", "-m", "change executable mode"]);
-            }
-            "config" => {
-                let project = repo.path().join(".dev/project.md");
-                fs::write(
-                    &project,
-                    fs::read_to_string(&project)
-                        .unwrap()
-                        .replace("docs/", "other/"),
-                )
-                .unwrap();
-                git(&["add", ".dev/project.md"]);
-                git(&["commit", "-q", "-m", "change policy"]);
-            }
-            _ => {
-                fs::write(
-                    &prompt,
-                    fs::read_to_string(&prompt)
-                        .unwrap()
-                        .replace("Update the guide.", "Change the acceptance contract."),
-                )
-                .unwrap();
-            }
+// Each change below must keep the full verification and offer no documentation action.
+fn check_full_verification_after(change: &str) {
+    let (repo, prompt, task) = documentation_fixture();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{change}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    match change {
+        "transient-reader" => {
+            fs::write(repo.path().join("reader.rs"), "fn read_guide() {}\n").unwrap();
+            git(&["add", "reader.rs"]);
+            git(&["commit", "-q", "-m", "add reader"]);
+            git(&["rm", "reader.rs"]);
+            git(&["commit", "-q", "-m", "remove reader"]);
         }
-        let output = documentation_test_entry(repo.path(), &prompt, &task);
-        assert!(
-            !String::from_utf8_lossy(&output.stdout).contains("DOCUMENTATION_ACTION"),
-            "{change}"
-        );
-        assert!(
-            !repo
-                .path()
-                .join(".dev/pipeline/documentation/documentation-action.json")
-                .exists(),
-            "{change}"
-        );
+        "integration-reader" => {
+            git(&["checkout", "main"]);
+            fs::write(repo.path().join("reader.rs"), "fn read_guide() {}\n").unwrap();
+            git(&["add", "reader.rs"]);
+            git(&["commit", "-q", "-m", "add integration reader"]);
+            git(&["checkout", "documentation"]);
+        }
+        "rename" => {
+            git(&["mv", "docs/guide.rst", "reader.rs"]);
+            git(&["commit", "-q", "-m", "rename outside docs"]);
+        }
+        "executable" => {
+            git(&["update-index", "--chmod=+x", "docs/guide.rst"]);
+            git(&["commit", "-q", "-m", "change executable mode"]);
+        }
+        "config" => {
+            let project = repo.path().join(".dev/project.md");
+            fs::write(
+                &project,
+                fs::read_to_string(&project)
+                    .unwrap()
+                    .replace("docs/", "other/"),
+            )
+            .unwrap();
+            git(&["add", ".dev/project.md"]);
+            git(&["commit", "-q", "-m", "change policy"]);
+        }
+        _ => {
+            fs::write(
+                &prompt,
+                fs::read_to_string(&prompt)
+                    .unwrap()
+                    .replace("Update the guide.", "Change the acceptance contract."),
+            )
+            .unwrap();
+        }
     }
+    let output = documentation_test_entry(repo.path(), &prompt, &task);
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("DOCUMENTATION_ACTION"),
+        "{change}"
+    );
+    assert!(
+        !repo
+            .path()
+            .join(".dev/pipeline/documentation/documentation-action.json")
+            .exists(),
+        "{change}"
+    );
+}
+
+#[test]
+fn documentation_full_verification_is_kept_after_a_transient_reader_commit() {
+    check_full_verification_after("transient-reader");
+}
+
+#[test]
+fn documentation_full_verification_is_kept_after_a_reader_on_the_integration_branch() {
+    check_full_verification_after("integration-reader");
+}
+
+#[test]
+fn documentation_full_verification_is_kept_after_a_rename_outside_the_documentation_paths() {
+    check_full_verification_after("rename");
+}
+
+#[test]
+fn documentation_full_verification_is_kept_after_an_executable_mode_change() {
+    check_full_verification_after("executable");
+}
+
+#[test]
+fn documentation_full_verification_is_kept_after_a_policy_change() {
+    check_full_verification_after("config");
+}
+
+#[test]
+fn documentation_full_verification_is_kept_after_a_changed_acceptance_contract() {
+    check_full_verification_after("contract");
 }
 
 #[test]
@@ -483,14 +493,9 @@ fn documentation_converge_rechecks_consumed_evidence_after_state_recording() {
         fs::write(root.join(&task).join(format!("20261114-000000-000000-{task}-{phase}.log")), format!("GAL-DISPATCH-LOG v1\nevidence_contract: v1\nexecutor: codex\ntask_id: {task}\nphase: {phase}\ntimestamp_start: 2026-11-14T00:00:00Z\nterminal_state: completed\n---STDOUT---\n")).unwrap();
     }
     let converge = || {
-        Command::new(test_gal_exe())
+        common::gal_command!("pipeline-converge-check")
             .current_dir(repo.path())
-            .args([
-                "pipeline-converge-check",
-                prompt.to_str().unwrap(),
-                "--task",
-                &task,
-            ])
+            .args([prompt.to_str().unwrap(), "--task", &task])
             .output()
             .unwrap()
     };
@@ -2482,13 +2487,9 @@ fn run_with_env(
     extra: &[&str],
     envs: &[(&str, &std::ffi::OsStr)],
 ) -> std::process::Output {
-    let mut cmd = Command::new(test_gal_exe());
+    let mut cmd = common::gal_command!("pipeline");
     cmd.current_dir(root)
-        .args([
-            "pipeline",
-            "--require-codex-stop-v1",
-            prompt.to_str().unwrap(),
-        ])
+        .args(["--require-codex-stop-v1", prompt.to_str().unwrap()])
         .args(extra);
     for (k, v) in envs {
         cmd.env(k, v);
@@ -2882,174 +2883,252 @@ fn guarded_implement_segment_drives_in_process_dispatch_and_boundary_check() {
     );
 }
 
-#[test]
-fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
-    let task_id = task(1);
-    let repo = TempDir::new().unwrap();
-    init_git_repo(repo.path());
-    write_empty_cargo_package(repo.path());
+// The guarded test and audit segments share one fixture. Each test starts from a coordinator state
+// that names the scenario and runs only the launches that it needs.
+struct GuardedFixture {
+    repo: TempDir,
+    prompt: PathBuf,
+    user_home: TempDir,
+    path: std::ffi::OsString,
+    coordinator_path: PathBuf,
+    task_id: String,
+    state: CoordinatorState,
+}
 
-    fs::write(repo.path().join(".gitignore"), ".dev/pipeline/\ntarget/\n").unwrap();
+impl GuardedFixture {
+    fn new() -> Self {
+        let task_id = task(1);
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        write_empty_cargo_package(repo.path());
 
-    let conv_dir = repo.path().join("plugins/gal-core/conventions");
-    fs::create_dir_all(&conv_dir).unwrap();
-    fs::write(
-        conv_dir.join("task-quality.md"),
-        "# Task Quality\n\nCanonical questions for checking whether a task is sufficiently specified\n",
-    )
-    .unwrap();
+        fs::write(repo.path().join(".gitignore"), ".dev/pipeline/\ntarget/\n").unwrap();
 
-    let agents_dir = repo.path().join("plugins/gal-core/agents");
-    fs::create_dir_all(&agents_dir).unwrap();
-    fs::write(
-        agents_dir.join("golem-implementer.agent.md"),
-        "---\nname: golem-implementer\n---\n",
-    )
-    .unwrap();
-    fs::write(
-        agents_dir.join("golem-tester.agent.md"),
-        "---\nname: golem-tester\n---\n",
-    )
-    .unwrap();
-    fs::write(
-        agents_dir.join("golem-auditor.agent.md"),
-        "---\nname: golem-auditor\n---\n",
-    )
-    .unwrap();
-
-    let target_dir = repo.path().join("crates/pipeline/src");
-    fs::create_dir_all(&target_dir).unwrap();
-    let target_file = target_dir.join("task_spec.rs");
-    fs::write(&target_file, b"// original content\n").unwrap();
-
-    let state_md = repo.path().join(".dev/state.md");
-    fs::create_dir_all(state_md.parent().unwrap()).unwrap();
-    fs::write(
-        &state_md,
-        "# State\n\n| continuity | .dev/plans/continuity.prompt.md |\n",
-    )
-    .unwrap();
-
-    assert!(Command::new("git")
-        .current_dir(repo.path())
-        .args(["add", "."])
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .current_dir(repo.path())
-        .args(["commit", "-q", "-m", "init"])
-        .status()
-        .unwrap()
-        .success());
-
-    let head_out = Command::new("git")
-        .current_dir(repo.path())
-        .args(["rev-parse", "HEAD"])
-        .output()
+        let conv_dir = repo.path().join("plugins/gal-core/conventions");
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::write(
+            conv_dir.join("task-quality.md"),
+            "# Task Quality\n\nCanonical questions for checking whether a task is sufficiently specified\n",
+        )
         .unwrap();
-    assert!(head_out.status.success());
-    let base = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
-    let head = commit_owned_package_change(repo.path());
 
-    let prompt_dir = repo.path().join(".dev/plans");
-    fs::create_dir_all(&prompt_dir).unwrap();
-    let prompt = prompt_dir.join("continuity.prompt.md");
-    let probe_id = task_id.replacen('T', "TP", 1);
-    let prompt_content = format!(
-        "# Plan Prompt: Continuity\n\n\
-        ## Files to Create or Modify\n\n\
-        - `crates/pipeline/src/task_spec.rs`\n\n\
-        ## Tasks\n\n\
-        - [ ] {task_id} — Task goal description.\n  \
-          - Targets: `crates/pipeline/src/task_spec.rs`\n  \
-          - **Files**: `crates/pipeline/src/task_spec.rs`\n  \
-          - Change: Implement test and audit segments.\n  \
-          - Acceptance: Verifies all transitions.\n\n\
-        ## Status\n\n\
-        Workflow: IMPLEMENT\n\
-        Task Base Commit: {base}\n\
-        Task Final Commit: {head}\n\n\
-        ## Test Results\n\n\
-        ## Review Results\n\n\
-        ## Test Plan\n\n\
-        | ID | Type | Description | Covers |\n\
-        | --- | --- | --- | --- |\n\
-        | {probe_id} | integration | Continuity probe | {task_id} |\n"
-    );
-    let prompt_content = add_verification_contract(prompt_content, &task_id);
-    fs::write(&prompt, &prompt_content).unwrap();
-
-    // Fixture executor and mock routing home
-    let fixture_dir = ensure_fixture_executor();
-    let user_home = TempDir::new().unwrap();
-    let cfg_dir = user_home.path().join(".gal/config");
-    fs::create_dir_all(&cfg_dir).unwrap();
-    let routing_json = r#"{
-        "executorRouting": {
-            "executors": { "agy": "gemini-2.5-pro" },
-            "pipeline": {
-                "TESTER": { "executor": "agy" },
-                "AUDITOR": { "executor": "agy" },
-                "CODER": { "executor": "agy" }
-            }
+        let agents_dir = repo.path().join("plugins/gal-core/agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        for role in ["implementer", "tester", "auditor"] {
+            fs::write(
+                agents_dir.join(format!("golem-{role}.agent.md")),
+                format!("---\nname: golem-{role}\n---\n"),
+            )
+            .unwrap();
         }
-    }"#;
-    fs::write(cfg_dir.join("config.json"), routing_json).unwrap();
 
-    let mut paths = vec![fixture_dir.to_path_buf()];
-    if let Some(existing) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&existing));
+        let target_dir = repo.path().join("crates/pipeline/src");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("task_spec.rs"), b"// original content\n").unwrap();
+
+        let state_md = repo.path().join(".dev/state.md");
+        fs::create_dir_all(state_md.parent().unwrap()).unwrap();
+        fs::write(
+            &state_md,
+            "# State\n\n| continuity | .dev/plans/continuity.prompt.md |\n",
+        )
+        .unwrap();
+
+        assert!(Command::new("git")
+            .current_dir(repo.path())
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .current_dir(repo.path())
+            .args(["commit", "-q", "-m", "init"])
+            .status()
+            .unwrap()
+            .success());
+
+        let head_out = Command::new("git")
+            .current_dir(repo.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(head_out.status.success());
+        let base = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+        let head = commit_owned_package_change(repo.path());
+
+        let prompt_dir = repo.path().join(".dev/plans");
+        fs::create_dir_all(&prompt_dir).unwrap();
+        let prompt = prompt_dir.join("continuity.prompt.md");
+        let probe_id = task_id.replacen('T', "TP", 1);
+        let prompt_content = format!(
+            "# Plan Prompt: Continuity\n\n\
+            ## Files to Create or Modify\n\n\
+            - `crates/pipeline/src/task_spec.rs`\n\n\
+            ## Tasks\n\n\
+            - [ ] {task_id} — Task goal description.\n  \
+              - Targets: `crates/pipeline/src/task_spec.rs`\n  \
+              - **Files**: `crates/pipeline/src/task_spec.rs`\n  \
+              - Change: Implement test and audit segments.\n  \
+              - Acceptance: Verifies all transitions.\n\n\
+            ## Status\n\n\
+            Workflow: IMPLEMENT\n\
+            Task Base Commit: {base}\n\
+            Task Final Commit: {head}\n\n\
+            ## Test Results\n\n\
+            ## Review Results\n\n\
+            ## Test Plan\n\n\
+            | ID | Type | Description | Covers |\n\
+            | --- | --- | --- | --- |\n\
+            | {probe_id} | integration | Continuity probe | {task_id} |\n"
+        );
+        let prompt_content = add_verification_contract(prompt_content, &task_id);
+        fs::write(&prompt, &prompt_content).unwrap();
+
+        // Fixture executor and mock routing home
+        let fixture_dir = ensure_fixture_executor();
+        let user_home = TempDir::new().unwrap();
+        let cfg_dir = user_home.path().join(".gal/config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let routing_json = r#"{
+            "executorRouting": {
+                "executors": { "agy": "gemini-2.5-pro" },
+                "pipeline": {
+                    "TESTER": { "executor": "agy" },
+                    "AUDITOR": { "executor": "agy" },
+                    "CODER": { "executor": "agy" }
+                }
+            }
+        }"#;
+        fs::write(cfg_dir.join("config.json"), routing_json).unwrap();
+
+        let mut paths = vec![fixture_dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let path = std::env::join_paths(paths).unwrap();
+
+        let root = repo.path().join(".dev/pipeline/continuity");
+        fs::create_dir_all(&root).unwrap();
+        let coordinator_path = root.join("coordinator.json");
+        let prompt_hash = hash(&fs::read(&prompt).unwrap());
+
+        let mut state = CoordinatorState::new_legacy("continuity", &prompt_hash, &task_id, "test");
+        state.profile = ContinuationProfile::CodexStopV1;
+        bind_fixture(&mut state, &root);
+        state.revision = 1;
+        state.next_action = NextAction::ResumeTask {
+            task_id: task_id.clone(),
+            phase: "test".into(),
+        };
+        fs::write(
+            &coordinator_path,
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        Self {
+            repo,
+            prompt,
+            user_home,
+            path,
+            coordinator_path,
+            task_id,
+            state,
+        }
     }
-    let new_path = std::env::join_paths(paths).unwrap();
 
-    let home_str = user_home.path().as_os_str();
-    let key_str = std::ffi::OsStr::new("mock-gemini-key");
+    // Reset the coordinator to the test phase with the given revision and retry attempt.
+    fn restart_test(&mut self, revision: u64, attempt: u32) {
+        self.state.phase = "test".into();
+        self.state.revision = revision;
+        self.state.retry.attempt = attempt;
+        self.state.retry.max_attempts = 3;
+        self.state.active_attempt = None;
+        self.state.next_action = NextAction::ResumeTask {
+            task_id: self.task_id.clone(),
+            phase: "test".into(),
+        };
+        fs::write(
+            &self.coordinator_path,
+            serde_json::to_vec_pretty(&self.state).unwrap(),
+        )
+        .unwrap();
+    }
 
-    let base_envs: [(&str, &std::ffi::OsStr); 4] = [
-        ("USERPROFILE", home_str),
-        ("HOME", home_str),
-        ("PATH", &new_path),
-        ("GEMINI_API_KEY", key_str),
-    ];
+    fn resume(&self, extra: &[(&str, &std::ffi::OsStr)]) -> std::process::Output {
+        let mut envs: Vec<(&str, &std::ffi::OsStr)> = vec![
+            ("USERPROFILE", self.user_home.path().as_os_str()),
+            ("HOME", self.user_home.path().as_os_str()),
+            ("PATH", &self.path),
+            ("GEMINI_API_KEY", std::ffi::OsStr::new("mock-gemini-key")),
+        ];
+        envs.extend_from_slice(extra);
+        run_with_env(
+            self.repo.path(),
+            &self.prompt,
+            &["--resume", "--task", &self.task_id, "--phase", "test"],
+            &envs,
+        )
+    }
 
-    let root = repo.path().join(".dev/pipeline/continuity");
-    fs::create_dir_all(&root).unwrap();
-    let coordinator_path = root.join("coordinator.json");
-    let prompt_hash = hash(&fs::read(&prompt).unwrap());
-
-    let task_log_dir = root.join(&task_id);
-    let count_attempt_logs = || -> usize {
-        if !task_log_dir.exists() {
+    fn count_attempt_logs(&self) -> usize {
+        let dir = self
+            .repo
+            .path()
+            .join(".dev/pipeline/continuity")
+            .join(&self.task_id);
+        if !dir.exists() {
             return 0;
         }
-        fs::read_dir(&task_log_dir)
+        fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".log"))
             .count()
-    };
+    }
 
-    let mut state = CoordinatorState::new_legacy("continuity", &prompt_hash, &task_id, "test");
-    state.profile = ContinuationProfile::CodexStopV1;
-    bind_fixture(&mut state, &root);
-    state.revision = 1;
-    state.next_action = NextAction::ResumeTask {
-        task_id: task_id.clone(),
-        phase: "test".into(),
-    };
-    fs::write(
-        &coordinator_path,
-        serde_json::to_vec_pretty(&state).unwrap(),
-    )
-    .unwrap();
+    fn logs(&self) -> Vec<String> {
+        let dir = self
+            .repo
+            .path()
+            .join(".dev/pipeline/continuity")
+            .join(&self.task_id);
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".log"))
+            .map(|e| fs::read_to_string(e.path()).unwrap())
+            .collect()
+    }
 
-    let out_happy = run_with_env(
-        repo.path(),
-        &prompt,
-        &["--resume", "--task", &task_id, "--phase", "test"],
-        &base_envs,
-    );
+    fn read_state(&self) -> CoordinatorState {
+        serde_json::from_slice(&fs::read(&self.coordinator_path).unwrap()).unwrap()
+    }
+
+    // The phase records of the run, one per provider launch.
+    fn phase_records(&self) -> Vec<pipeline::report::EvidenceRecord> {
+        let store = pipeline::report::EvidenceStore::open(&self.repo.path().join(".git")).unwrap();
+        let mut phases = Vec::new();
+        for run in fs::read_dir(self.repo.path().join(".git/gal/evidence/v1")).unwrap() {
+            let run = run.unwrap();
+            if !run.file_type().unwrap().is_dir() {
+                continue;
+            }
+            let run = run.file_name().to_string_lossy().into_owned();
+            for entry in store.list_page(&run, None, 256).unwrap().entries {
+                let record = store.read(&run, &entry.record_id).unwrap();
+                if record.source_kind == "phase" {
+                    phases.push(record);
+                }
+            }
+        }
+        phases
+    }
+}
+
+#[test]
+fn guarded_happy_path_runs_test_then_audit_and_converges() {
+    let fixture = GuardedFixture::new();
+    let out_happy = fixture.resume(&[]);
     assert_eq!(
         out_happy.status.code(),
         Some(0),
@@ -3058,18 +3137,12 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
     );
 
     assert_eq!(
-        count_attempt_logs(),
+        fixture.count_attempt_logs(),
         2,
         "test and audit must be separate dispatches (2 starts)"
     );
 
-    let logs: Vec<String> = fs::read_dir(&task_log_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".log"))
-        .map(|e| fs::read_to_string(e.path()).unwrap())
-        .collect();
-
+    let logs = fixture.logs();
     assert!(
         logs.iter().any(
             |l| l.contains("phase:           test") && l.contains("terminal_state:  completed")
@@ -3083,23 +3156,20 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
         "audit phase log must show completed"
     );
 
-    let happy_state: CoordinatorState =
-        serde_json::from_slice(&fs::read(&coordinator_path).unwrap()).unwrap();
-    let completed_prompt = fs::read_to_string(&prompt).unwrap();
+    let happy_state = fixture.read_state();
+    let completed_prompt = fs::read_to_string(&fixture.prompt).unwrap();
     assert!(
         completed_prompt.contains("\"security_gate\":\"pass\""),
         "the driver must accept and append explicit structured security-pass evidence"
     );
     assert_eq!(
-        happy_state.phase,
-        "converge",
-        "passing audit sets phase to converge; state={happy_state:?}; prompt={}",
-        fs::read_to_string(&prompt).unwrap()
+        happy_state.phase, "converge",
+        "passing audit sets phase to converge; state={happy_state:?}; prompt={completed_prompt}"
     );
     assert_eq!(
         happy_state.next_action,
         NextAction::StartTask {
-            task_id: task_id.clone(),
+            task_id: fixture.task_id.clone(),
             phase: "converge".into(),
         },
         "passing audit sets next action to convergence"
@@ -3113,35 +3183,28 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
         happy_state.last_verified_evidence
     );
 
+    let phases = fixture.phase_records();
+    assert_eq!(phases.len(), fixture.count_attempt_logs());
+    assert!(phases
+        .iter()
+        .any(|record| record.phase == "test" && record.content["test_verdict"] == "PASS"));
+    assert!(phases.iter().any(|record| record.phase == "audit"
+        && record.content["pipeline_evidence"]["gates"][0]["findings"] == serde_json::json!([])));
+}
+
+#[test]
+fn guarded_failing_test_records_one_retry_and_skips_audit() {
+    let mut fixture = GuardedFixture::new();
+    let task_id = fixture.task_id.clone();
     let test_fail_receipt =
         format!("### [{task_id}] 2026-09-29\n\nVerdict: FAIL\nEvidence: test assertion failed\n");
-    let test_fail_str = std::ffi::OsStr::new(&test_fail_receipt);
-    let mut test_fail_envs = base_envs.to_vec();
-    test_fail_envs.push(("MOCK_TEST_RECEIPT", test_fail_str));
+    fixture.restart_test(10, 0);
+    let logs_before = fixture.count_attempt_logs();
 
-    state.phase = "test".into();
-    state.revision = 10;
-    state.retry.attempt = 0;
-    state.retry.max_attempts = 3;
-    state.active_attempt = None;
-    state.next_action = NextAction::ResumeTask {
-        task_id: task_id.clone(),
-        phase: "test".into(),
-    };
-    fs::write(
-        &coordinator_path,
-        serde_json::to_vec_pretty(&state).unwrap(),
-    )
-    .unwrap();
-
-    let logs_before_test_fail = count_attempt_logs();
-
-    let out_test_fail = run_with_env(
-        repo.path(),
-        &prompt,
-        &["--resume", "--task", &task_id, "--phase", "test"],
-        &test_fail_envs,
-    );
+    let out_test_fail = fixture.resume(&[(
+        "MOCK_TEST_RECEIPT",
+        std::ffi::OsStr::new(&test_fail_receipt),
+    )]);
     assert_eq!(
         out_test_fail.status.code(),
         Some(0),
@@ -3150,13 +3213,12 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
 
     // Only test ran, audit was skipped -> exactly 1 new provider start
     assert_eq!(
-        count_attempt_logs(),
-        logs_before_test_fail + 1,
+        fixture.count_attempt_logs(),
+        logs_before + 1,
         "failing test must not run audit (exactly 1 provider start)"
     );
 
-    let test_fail_state: CoordinatorState =
-        serde_json::from_slice(&fs::read(&coordinator_path).unwrap()).unwrap();
+    let test_fail_state = fixture.read_state();
     assert_eq!(
         test_fail_state.retry.attempt, 1,
         "one retry recorded for failing test"
@@ -3164,47 +3226,42 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
     assert_eq!(
         test_fail_state.next_action,
         NextAction::RetryTask {
-            task_id: task_id.clone(),
+            task_id,
             phase: "fix".into(),
             attempt: 1,
         },
         "failing test returns implement fix action"
     );
 
+    let phases = fixture.phase_records();
+    assert_eq!(phases.len(), fixture.count_attempt_logs());
+    assert!(phases
+        .iter()
+        .any(|record| record.phase == "test" && record.content["test_verdict"] == "FAIL"));
+}
+
+#[test]
+fn guarded_blocking_audit_records_a_retry_and_a_fix_action() {
+    let mut fixture = GuardedFixture::new();
+    let task_id = fixture.task_id.clone();
     let test_pass_receipt =
         format!("### [{task_id}] 2026-09-29\n\nVerdict: PASS\nEvidence: test passed\n");
-    let test_pass_str = std::ffi::OsStr::new(&test_pass_receipt);
     let audit_block_receipt = format!(
         "### [{task_id}] 2026-09-29\n\nVerdict: REJECT\n<!-- AUDIT_REVIEW: FINDINGS-OPEN -->\nEvidence: blocking audit finding\n"
     );
-    let audit_block_str = std::ffi::OsStr::new(&audit_block_receipt);
-    let mut audit_block_envs = base_envs.to_vec();
-    audit_block_envs.push(("MOCK_TEST_RECEIPT", test_pass_str));
-    audit_block_envs.push(("MOCK_AUDIT_RECEIPT", audit_block_str));
+    fixture.restart_test(20, 1);
+    let logs_before = fixture.count_attempt_logs();
 
-    state.phase = "test".into();
-    state.revision = 20;
-    state.retry.attempt = 1;
-    state.retry.max_attempts = 3;
-    state.active_attempt = None;
-    state.next_action = NextAction::ResumeTask {
-        task_id: task_id.clone(),
-        phase: "test".into(),
-    };
-    fs::write(
-        &coordinator_path,
-        serde_json::to_vec_pretty(&state).unwrap(),
-    )
-    .unwrap();
-
-    let logs_before_audit_block = count_attempt_logs();
-
-    let out_audit_block = run_with_env(
-        repo.path(),
-        &prompt,
-        &["--resume", "--task", &task_id, "--phase", "test"],
-        &audit_block_envs,
-    );
+    let out_audit_block = fixture.resume(&[
+        (
+            "MOCK_TEST_RECEIPT",
+            std::ffi::OsStr::new(&test_pass_receipt),
+        ),
+        (
+            "MOCK_AUDIT_RECEIPT",
+            std::ffi::OsStr::new(&audit_block_receipt),
+        ),
+    ]);
     assert_eq!(
         out_audit_block.status.code(),
         Some(0),
@@ -3212,13 +3269,12 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
     );
 
     assert_eq!(
-        count_attempt_logs(),
-        logs_before_audit_block + 2,
+        fixture.count_attempt_logs(),
+        logs_before + 2,
         "test and audit both ran before blocking audit stopped (2 provider starts)"
     );
 
-    let audit_block_state: CoordinatorState =
-        serde_json::from_slice(&fs::read(&coordinator_path).unwrap()).unwrap();
+    let audit_block_state = fixture.read_state();
     assert_eq!(
         audit_block_state.retry.attempt, 2,
         "one retry recorded for blocking audit"
@@ -3226,50 +3282,45 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
     assert_eq!(
         audit_block_state.next_action,
         NextAction::RetryTask {
-            task_id: task_id.clone(),
+            task_id,
             phase: "fix".into(),
             attempt: 2,
         },
         "blocking audit returns implement fix action"
     );
 
+    let phases = fixture.phase_records();
+    assert_eq!(phases.len(), fixture.count_attempt_logs());
+}
+
+#[test]
+fn guarded_protected_path_finding_blocks_at_once_and_keeps_the_high_finding() {
+    let mut fixture = GuardedFixture::new();
+    let task_id = fixture.task_id.clone();
+    let test_pass_receipt =
+        format!("### [{task_id}] 2026-09-29\n\nVerdict: PASS\nEvidence: test passed\n");
     let audit_prot_receipt = format!(
         "### [{task_id}] 2026-09-29\n\nVerdict: REJECT\n<!-- AUDIT_REVIEW: FINDINGS-OPEN -->\nEvidence: Protected Path finding in plugins/gal-core/conventions/\n"
     );
-    let audit_prot_str = std::ffi::OsStr::new(&audit_prot_receipt);
-    let mut audit_prot_envs = base_envs.to_vec();
-    audit_prot_envs.push(("MOCK_TEST_RECEIPT", test_pass_str));
-    audit_prot_envs.push(("MOCK_AUDIT_RECEIPT", audit_prot_str));
+    fixture.restart_test(30, 0);
 
-    state.phase = "test".into();
-    state.revision = 30;
-    state.retry.attempt = 0;
-    state.retry.max_attempts = 3;
-    state.active_attempt = None;
-    state.next_action = NextAction::ResumeTask {
-        task_id: task_id.clone(),
-        phase: "test".into(),
-    };
-    fs::write(
-        &coordinator_path,
-        serde_json::to_vec_pretty(&state).unwrap(),
-    )
-    .unwrap();
-
-    let out_audit_prot = run_with_env(
-        repo.path(),
-        &prompt,
-        &["--resume", "--task", &task_id, "--phase", "test"],
-        &audit_prot_envs,
-    );
+    let out_audit_prot = fixture.resume(&[
+        (
+            "MOCK_TEST_RECEIPT",
+            std::ffi::OsStr::new(&test_pass_receipt),
+        ),
+        (
+            "MOCK_AUDIT_RECEIPT",
+            std::ffi::OsStr::new(&audit_prot_receipt),
+        ),
+    ]);
     assert_eq!(
         out_audit_prot.status.code(),
         Some(0),
         "protected path finding stops at once and exits 0"
     );
 
-    let audit_prot_state: CoordinatorState =
-        serde_json::from_slice(&fs::read(&coordinator_path).unwrap()).unwrap();
+    let audit_prot_state = fixture.read_state();
     assert_eq!(
         audit_prot_state.next_action,
         NextAction::Blocked {
@@ -3282,35 +3333,30 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
         "security/protected-path finding does not consume retry attempt"
     );
 
-    state.phase = "test".into();
-    state.revision = 40;
-    state.retry.attempt = 2; // Next failure hits max_attempts = 3
-    state.retry.max_attempts = 3;
-    state.active_attempt = None;
-    state.next_action = NextAction::ResumeTask {
-        task_id: task_id.clone(),
-        phase: "test".into(),
-    };
-    fs::write(
-        &coordinator_path,
-        serde_json::to_vec_pretty(&state).unwrap(),
-    )
-    .unwrap();
+    let phases = fixture.phase_records();
+    assert_eq!(phases.len(), fixture.count_attempt_logs());
+    assert!(phases.iter().any(|record| record.phase == "audit"
+        && record.content["pipeline_evidence"]["gates"][0]["findings"][0]["severity"] == "high"));
+}
 
-    let logs_before_ceiling = count_attempt_logs();
+#[test]
+fn guarded_retry_ceiling_blocks_and_starts_no_further_provider() {
+    let mut fixture = GuardedFixture::new();
+    let task_id = fixture.task_id.clone();
+    let test_fail_receipt =
+        format!("### [{task_id}] 2026-09-29\n\nVerdict: FAIL\nEvidence: test assertion failed\n");
+    let test_fail = [(
+        "MOCK_TEST_RECEIPT",
+        std::ffi::OsStr::new(&test_fail_receipt),
+    )];
+    fixture.restart_test(40, 2); // Next failure hits max_attempts = 3
+    let logs_before = fixture.count_attempt_logs();
 
-    let out_reach_ceiling = run_with_env(
-        repo.path(),
-        &prompt,
-        &["--resume", "--task", &task_id, "--phase", "test"],
-        &test_fail_envs,
-    );
+    let out_reach_ceiling = fixture.resume(&test_fail);
     assert_eq!(out_reach_ceiling.status.code(), Some(0));
+    assert_eq!(fixture.count_attempt_logs(), logs_before + 1);
 
-    assert_eq!(count_attempt_logs(), logs_before_ceiling + 1);
-
-    let ceiling_state: CoordinatorState =
-        serde_json::from_slice(&fs::read(&coordinator_path).unwrap()).unwrap();
+    let ceiling_state = fixture.read_state();
     assert_eq!(
         ceiling_state.retry.attempt, 3,
         "attempt count reaches ceiling (3)"
@@ -3324,13 +3370,8 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
     );
 
     // Attempting further resume at the ceiling must start zero providers
-    let logs_at_ceiling = count_attempt_logs();
-    let out_blocked_ceiling = run_with_env(
-        repo.path(),
-        &prompt,
-        &["--resume", "--task", &task_id, "--phase", "test"],
-        &test_fail_envs,
-    );
+    let logs_at_ceiling = fixture.count_attempt_logs();
+    let out_blocked_ceiling = fixture.resume(&test_fail);
     assert_ne!(
         out_blocked_ceiling.status.code(),
         Some(0),
@@ -3342,65 +3383,30 @@ fn guarded_test_and_audit_segments_drive_retry_ceiling_and_convergence() {
         String::from_utf8_lossy(&out_blocked_ceiling.stderr)
     );
     assert_eq!(
-        count_attempt_logs(),
+        fixture.count_attempt_logs(),
         logs_at_ceiling,
         "zero further provider starts at retry ceiling"
     );
+}
 
-    state.revision = 50;
-    state.retry.attempt = 0;
-    state.next_action = NextAction::ResumeTask {
-        task_id: task_id.clone(),
-        phase: "test".into(),
-    };
-    fs::write(
-        &coordinator_path,
-        serde_json::to_vec_pretty(&state).unwrap(),
-    )
-    .unwrap();
+#[test]
+fn guarded_receipt_without_a_schema_version_keeps_its_raw_content() {
+    let mut fixture = GuardedFixture::new();
+    let task_id = fixture.task_id.clone();
+    fixture.restart_test(50, 0);
     let old_receipt = format!(
         "### [{task_id}] 2026-09-29\nVerdict: FAIL\nEvidence: old receipt\nPipeline Evidence: {{\"schema_version\":\"unparseable\"}}\n"
     );
-    let mut old_envs = base_envs.to_vec();
-    old_envs.push(("MOCK_TEST_RECEIPT", std::ffi::OsStr::new(&old_receipt)));
-    let old_output = run_with_env(
-        repo.path(),
-        &prompt,
-        &["--resume", "--task", &task_id, "--phase", "test"],
-        &old_envs,
-    );
+    let old_output = fixture.resume(&[("MOCK_TEST_RECEIPT", std::ffi::OsStr::new(&old_receipt))]);
     assert_eq!(
         old_output.status.code(),
         Some(0),
         "{}",
         String::from_utf8_lossy(&old_output.stderr)
     );
-    let store = pipeline::report::EvidenceStore::open(&repo.path().join(".git")).unwrap();
-    let mut phases = Vec::new();
-    for run in fs::read_dir(repo.path().join(".git/gal/evidence/v1")).unwrap() {
-        let run = run.unwrap();
-        if !run.file_type().unwrap().is_dir() {
-            continue;
-        }
-        let run = run.file_name().to_string_lossy().into_owned();
-        for entry in store.list_page(&run, None, 256).unwrap().entries {
-            let record = store.read(&run, &entry.record_id).unwrap();
-            if record.source_kind == "phase" {
-                phases.push(record);
-            }
-        }
-    }
-    assert_eq!(phases.len(), count_attempt_logs());
-    assert!(phases
-        .iter()
-        .any(|record| record.phase == "test" && record.content["test_verdict"] == "FAIL"));
-    assert!(phases
-        .iter()
-        .any(|record| record.phase == "test" && record.content["test_verdict"] == "PASS"));
-    assert!(phases.iter().any(|record| record.phase == "audit"
-        && record.content["pipeline_evidence"]["gates"][0]["findings"][0]["severity"] == "high"));
-    assert!(phases.iter().any(|record| record.phase == "audit"
-        && record.content["pipeline_evidence"]["gates"][0]["findings"] == serde_json::json!([])));
+
+    let phases = fixture.phase_records();
+    assert_eq!(phases.len(), fixture.count_attempt_logs());
     let old = phases
         .iter()
         .find(|record| record.source_version == "missing")
@@ -3959,6 +3965,17 @@ impl HostDriverFixture {
     /// Like `open_phase_with_receipt`. `history` adds earlier evidence lines to the review
     /// results and binds the coordinator to the run of the preflight receipt.
     fn open_phase_seeded(phase: &str, receipt: Option<String>, history: Option<&str>) -> Self {
+        Self::build(phase, receipt, history, false)
+    }
+
+    /// Open an implement attempt on a task that is already ticked and committed, with an
+    /// earlier completed host implement attempt on file. The host result is a receipt
+    /// only, and it changes nothing in the worktree.
+    fn open_committed_implement() -> Self {
+        Self::build("implement", None, None, true)
+    }
+
+    fn build(phase: &str, receipt: Option<String>, history: Option<&str>, committed: bool) -> Self {
         let repo = TempDir::new().unwrap();
         let root = fs::canonicalize(repo.path()).unwrap();
         let prompt = root.join(".dev/plans/host-driver.prompt.md");
@@ -3997,6 +4014,32 @@ impl HostDriverFixture {
                 .unwrap()
                 .status
                 .success());
+        }
+        if committed {
+            fs::write(root.join("implementation.txt"), "after\n").unwrap();
+            for args in [vec!["add", "."], vec!["commit", "-q", "-m", "task work"]] {
+                assert!(Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            }
+            let head = git_head(&root);
+            let text = fs::read_to_string(&prompt).unwrap();
+            fs::write(
+                &prompt,
+                format!(
+                    "{}\n## Status\nTask Base Commit: {head}\nTask Final Commit: {head}\n",
+                    text.replacen(
+                        &format!("- [ ] {} — Update implementation.", task(1)),
+                        &format!("- [x] {} — Update implementation. *({head})*", task(1)),
+                        1
+                    )
+                ),
+            )
+            .unwrap();
         }
         if matches!(phase, "test" | "audit") {
             // The task-level engine run needs the evidence fixture package.
@@ -4082,12 +4125,11 @@ impl HostDriverFixture {
                     "GAL-DISPATCH-LOG v1\ntimestamp_start: 2026-01-01T00:00:01.000Z\nphase: test\ntask_id: {}\nterminal_state: completed\nexecutor: host-subagent\ntier: standard\n", task(1))).unwrap();
             }
         }
-        let output = Command::new(test_gal_exe())
+        let output = common::gal_command!("pipeline")
             .current_dir(&root)
             .env("HOME", root.join("home"))
             .env("USERPROFILE", root.join("home"))
             .args([
-                "pipeline",
                 prompt.to_str().unwrap(),
                 "--phase",
                 phase,
@@ -4166,8 +4208,20 @@ impl HostDriverFixture {
             receipt
         };
         fs::write(manifest.receipt_path.as_ref().unwrap(), receipt).unwrap();
-        if phase == "implement" {
+        if phase == "implement" && !committed {
             fs::write(root.join("implementation.txt"), "after\n").unwrap();
+        }
+        if committed {
+            let prior = manifest
+                .log_path
+                .parent()
+                .unwrap()
+                .join(format!("host_prior-{}-implement.log.md", task(1)));
+            fs::write(
+                prior,
+                format!("GAL-DISPATCH-LOG v1\nexecutor: host-subagent\nhost: codex\ntask_id: {}\nphase: implement\ntimestamp_start: 2026-10-14T00:00:00.000Z\nterminal_state: completed\nattempt_id: host_prior\nsession_id: s1\nactual_model: gpt-6.1-sol\nactual_effort: high\ntier: standard\ntier_source: standard\nmodel_tier_applied: yes\n---STDOUT---\n", task(1)),
+            )
+            .unwrap();
         }
         Self {
             repo,
@@ -4183,13 +4237,12 @@ impl HostDriverFixture {
     }
 
     fn resume_action(&self, action: &serde_json::Value) -> std::process::Output {
-        Command::new(test_gal_exe())
+        common::gal_command!("pipeline")
             .current_dir(self.repo.path())
             .env("HOME", self.repo.path().join("home"))
             .env("USERPROFILE", self.repo.path().join("home"))
             .env("CODEX_HOME", self.repo.path().join("home/.codex"))
             .args([
-                "pipeline",
                 self.prompt.to_str().unwrap(),
                 "--require-codex-stop-v1",
                 &action.to_string(),
@@ -4247,6 +4300,59 @@ fn driver_host_subagent_cli_round_trip_uses_manifest_paths_and_rejects_replay() 
     let before = fs::read(&f.coordinator).unwrap();
     assert_refused_for(&f.resume(), "ReceiptReplay");
     assert_eq!(before, fs::read(&f.coordinator).unwrap());
+}
+
+/// D-44: a guarded implement close on a committed task, where the host changed nothing,
+/// publishes the no-writeback log and passes on the committed-task witness, as the legacy
+/// close does.
+#[test]
+fn driver_host_subagent_implement_close_passes_on_the_committed_task_witness() {
+    let f = HostDriverFixture::open_committed_implement();
+    let output = f.resume();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let log = fs::read_to_string(&f.manifest.log_path).unwrap();
+    assert!(
+        output.status.success(),
+        "status {:?}: {}\n{log}",
+        output.status.code(),
+        stderr
+    );
+    assert!(log.contains("terminal_state:  no-writeback"), "{log}");
+    assert!(f.state().active_attempt.is_none());
+    assert!(f.state().checkpoint.unwrap().consumed_receipt_id.is_some());
+    // The close released the receipt lease and the prompt lease, as a passing close does.
+    let locks = f.repo.path().join(".dev/pipeline/.locks");
+    let held: Vec<_> = fs::read_dir(&locks)
+        .map(|entries| {
+            entries
+                .map(Result::unwrap)
+                .flat_map(|entry| {
+                    if entry.path().is_dir() {
+                        fs::read_dir(entry.path())
+                            .unwrap()
+                            .map(|file| file.unwrap().path())
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec![entry.path()]
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(held.is_empty(), "leases left behind: {held:?}");
+}
+
+/// D-44: without the committed-task witness the no-writeback close still fails, and the
+/// no-writeback log is published.
+#[test]
+fn driver_host_subagent_implement_close_without_the_witness_still_fails() {
+    let f = HostDriverFixture::open();
+    fs::write(f.repo.path().join("implementation.txt"), "before\n").unwrap();
+    let output = f.resume();
+    assert!(!output.status.success());
+    let log = fs::read_to_string(&f.manifest.log_path).unwrap();
+    assert!(log.contains("terminal_state:  no-writeback"), "{log}");
+    assert!(f.state().checkpoint.unwrap().consumed_receipt_id.is_none());
 }
 
 #[test]
@@ -5532,10 +5638,9 @@ fn legacy_host_close_with_fix_does_not_consume_the_fingerprint() {
         .join(&run.task_id)
         .join(format!("{}-implement.sha256", run.task_id));
     assert!(!fingerprint.exists());
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("pipeline")
         .current_dir(run.repo.path())
         .args([
-            "pipeline",
             run.prompt.to_str().unwrap(),
             "--phase",
             "implement",
@@ -6659,13 +6764,12 @@ fn executor_redispatch_fix_replay_is_still_refused() {
         .join("executor-redispatch/fix/attempt-1");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("1.record.json"), "{\"attempt_id\":\"planted\"}").unwrap();
-    let direct = Command::new(test_gal_exe())
+    let direct = common::gal_command!("pipeline")
         .current_dir(fix.repo.path())
         .env("HOME", fix.home.path())
         .env("USERPROFILE", fix.home.path())
         .env("PATH", &fix.path_value)
         .env("GEMINI_API_KEY", "mock-gemini-key")
-        .arg("pipeline")
         .arg(&fix.prompt)
         .args(["--phase", "implement", "--fix", "--task", fix.task.as_str()])
         .output()
@@ -7066,9 +7170,9 @@ fn guarded_goal_ends_operation_once() {
     seed_guarded_operation(repo.path(), operation);
 
     let gal = |args: &[&str]| {
-        Command::new(test_gal_exe())
+        common::gal_command!(args[0])
             .current_dir(repo.path())
-            .args(args)
+            .args(&args[1..])
             .output()
             .unwrap()
     };
@@ -7179,12 +7283,11 @@ fn report_terminal_retired_run_keeps_documentation_state_and_preflight_starts_an
         .exists());
 
     let path = root.join("preflight.receipt.md");
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("pipeline-preflight")
         .current_dir(repo.path())
         .env("HOME", repo.path().join("home"))
         .env("USERPROFILE", repo.path().join("home"))
         .args([
-            "pipeline-preflight",
             prompt.to_str().unwrap(),
             "--receipt",
             path.to_str().unwrap(),
@@ -7231,11 +7334,11 @@ fn report_entry_repair_links_the_refusal_chain_to_the_run() {
     };
     let existing = evidence_entries();
     let preflight = |target: &Path, extra: &[&str]| {
-        let output = Command::new(test_gal_exe())
+        let output = common::gal_command!("pipeline-preflight")
             .current_dir(repo.path())
             .env("HOME", repo.path().join("home"))
             .env("USERPROFILE", repo.path().join("home"))
-            .args(["pipeline-preflight", target.to_str().unwrap()])
+            .args([target.to_str().unwrap()])
             .args(extra)
             .output()
             .unwrap();
@@ -7478,10 +7581,9 @@ fn lifecycle_handback(
     extra: &[&str],
 ) -> (std::process::Output, PathBuf) {
     let receipt = repo.join(".dev/pipeline/goal/pipeline-handback-check.receipt.md");
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("pipeline-handback-check")
         .current_dir(repo)
         .args([
-            "pipeline-handback-check",
             prompt.to_str().unwrap(),
             "--receipt",
             receipt.to_str().unwrap(),
@@ -7781,11 +7883,11 @@ fn report_lifecycle_driver_design_stop_defers_the_terminal_to_the_handback() {
         .unwrap()
         .success());
     let receipt = scope.join("pipeline-handback-check.receipt.md");
-    let output = Command::new(test_gal_exe())
+    let output = common::gal_command!("pipeline-handback-check")
         .current_dir(&root)
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
-        .args(["pipeline-handback-check", f.prompt.to_str().unwrap()])
+        .args([f.prompt.to_str().unwrap()])
         .args(["--receipt", receipt.to_str().unwrap()])
         .output()
         .unwrap();
@@ -7822,38 +7924,61 @@ fn report_lifecycle_driver_design_stop_defers_the_terminal_to_the_handback() {
     assert_eq!(lifecycle_zip_count(&root), 1);
 }
 
-#[test]
-fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
-    let main_dir = TempDir::new().unwrap();
-    let outside = TempDir::new().unwrap();
-    lifecycle_base_commit(main_dir.path());
-    let main = fs::canonicalize(main_dir.path()).unwrap();
-    let feature = outside.path().join("feature");
-    lifecycle_git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feature",
-            feature.to_str().unwrap(),
-        ],
-    );
-    let feature = fs::canonicalize(&feature).unwrap();
-    let prompt = lifecycle_goal_scope(&feature, &main.join(".git"), true);
-    let scope = feature.join(".dev/pipeline/goal");
+// The finalize boundary tests share one fixture: a goal run in a feature worktree whose handback
+// check archives the run, and a main worktree that receives the plan.
+struct FinalizeFixture {
+    _main_dir: TempDir,
+    outside: TempDir,
+    main: PathBuf,
+    feature: PathBuf,
+    prompt: PathBuf,
+    scope: PathBuf,
+}
 
-    let gal = |root: &Path, args: &[&str]| {
-        Command::new(test_gal_exe())
+const FINALIZE_PROMPT: &str = ".dev/plans/goal.prompt.md";
+
+impl FinalizeFixture {
+    fn new() -> Self {
+        let main_dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        lifecycle_base_commit(main_dir.path());
+        let main = fs::canonicalize(main_dir.path()).unwrap();
+        let feature = outside.path().join("feature");
+        lifecycle_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                feature.to_str().unwrap(),
+            ],
+        );
+        let feature = fs::canonicalize(&feature).unwrap();
+        let prompt = lifecycle_goal_scope(&feature, &main.join(".git"), true);
+        let scope = feature.join(".dev/pipeline/goal");
+        Self {
+            _main_dir: main_dir,
+            outside,
+            main,
+            feature,
+            prompt,
+            scope,
+        }
+    }
+
+    fn gal(&self, root: &Path, args: &[&str]) -> std::process::Output {
+        common::gal_command!(args[0])
             .current_dir(root)
-            .env("HOME", outside.path())
-            .env("USERPROFILE", outside.path())
-            .args(args)
+            .env("HOME", self.outside.path())
+            .env("USERPROFILE", self.outside.path())
+            .args(&args[1..])
             .output()
             .unwrap()
-    };
-    let value = |output: &std::process::Output, key: &str| -> String {
+    }
+
+    fn value(output: &std::process::Output, key: &str) -> String {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success(),
@@ -7865,30 +7990,32 @@ fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
             .find_map(|line| line.strip_prefix(&format!("{key}: ")))
             .unwrap_or_else(|| panic!("{key}: {stdout}"))
             .to_owned()
-    };
-    let prompt_name = ".dev/plans/goal.prompt.md";
-    let retired = |root: &Path| gal(root, &["finalize-check", prompt_name, "--retired-run"]);
-    assert_eq!(value(&retired(&feature), "retired_run"), "none");
+    }
+
+    fn retired(&self, root: &Path) -> std::process::Output {
+        self.gal(root, &["finalize-check", FINALIZE_PROMPT, "--retired-run"])
+    }
 
     // The real handback check archives the run and removes its receipts.
-    let (output, _) = lifecycle_handback(&feature, &prompt, &[]);
-    assert!(
-        value(&output, "evidence_zip").ends_with("__goal__guarded-run.zip"),
-        "{output:?}"
-    );
-    assert!(!scope.join("preflight.receipt.md").exists());
-    assert_eq!(value(&retired(&feature), "run_id"), "guarded-run");
+    fn archive_by_handback(&self) {
+        let (output, _) = lifecycle_handback(&self.feature, &self.prompt, &[]);
+        assert!(
+            Self::value(&output, "evidence_zip").ends_with("__goal__guarded-run.zip"),
+            "{output:?}"
+        );
+        assert!(!self.scope.join("preflight.receipt.md").exists());
+    }
 
     // Finalize merges the plan into main before it archives the worktree.
-    lifecycle_git(
-        &feature,
-        &["add", "-f", ".dev/plans", ".dev/mistake-register.md"],
-    );
-    lifecycle_git(&feature, &["commit", "-q", "-m", "plan"]);
-    lifecycle_git(&main, &["merge", "-q", "feature"]);
-
-    let finalize = |root: &Path| {
-        let begun = gal(
+    fn merge_plan_and_record_usage(&self) {
+        lifecycle_git(
+            &self.feature,
+            &["add", "-f", ".dev/plans", ".dev/mistake-register.md"],
+        );
+        lifecycle_git(&self.feature, &["commit", "-q", "-m", "plan"]);
+        lifecycle_git(&self.main, &["merge", "-q", "feature"]);
+        let root = &self.feature;
+        let begun = self.gal(
             root,
             &[
                 "usage",
@@ -7903,8 +8030,8 @@ fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
                 "unknown",
             ],
         );
-        let operation = value(&begun, "operation_id");
-        let ended = gal(
+        let operation = Self::value(&begun, "operation_id");
+        let ended = self.gal(
             root,
             &[
                 "usage",
@@ -7916,12 +8043,13 @@ fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
             ],
         );
         assert!(ended.status.success(), "{ended:?}");
-    };
-    let boundary = |root: &Path, name: &str, prior: Option<&str>| -> String {
+    }
+
+    fn boundary(&self, root: &Path, name: &str, prior: Option<&str>) -> String {
         let source = root.to_str().unwrap();
         let mut args = vec![
             "finalize-check",
-            prompt_name,
+            FINALIZE_PROMPT,
             "--archive",
             "--run",
             "guarded-run",
@@ -7933,10 +8061,10 @@ fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
         if let Some(prior) = prior {
             args.extend(["--prior-proof", prior]);
         }
-        let archived = gal(root, &args);
-        let proof = value(&archived, "archive_proof_id");
-        let set = value(&archived, "source_set_id");
-        let verified = gal(
+        let archived = self.gal(root, &args);
+        let proof = Self::value(&archived, "archive_proof_id");
+        let set = Self::value(&archived, "source_set_id");
+        let verified = self.gal(
             root,
             &[
                 "finalize-check",
@@ -7953,10 +8081,26 @@ fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
                 name,
             ],
         );
-        value(&verified, "terminal_operation_id");
+        Self::value(&verified, "terminal_operation_id");
         proof
-    };
-    finalize(&feature);
+    }
+}
+
+#[test]
+fn report_lifecycle_finalize_archive_refuses_a_source_record_with_another_digest() {
+    let fixture = FinalizeFixture::new();
+    let (main, feature, scope) = (&fixture.main, &fixture.feature, &fixture.scope);
+    assert_eq!(
+        FinalizeFixture::value(&fixture.retired(feature), "retired_run"),
+        "none"
+    );
+    fixture.archive_by_handback();
+    assert_eq!(
+        FinalizeFixture::value(&fixture.retired(feature), "run_id"),
+        "guarded-run"
+    );
+    fixture.merge_plan_and_record_usage();
+
     // A record that names an archived file with another digest is still an uncovered source.
     let content = serde_json::json!({"receipt_path":scope.join("preflight.receipt.md"),
         "receipt_sha256":"0".repeat(64)});
@@ -7979,11 +8123,11 @@ fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
             content,
         })
         .unwrap();
-    let refused = gal(
-        &feature,
+    let refused = fixture.gal(
+        feature,
         &[
             "finalize-check",
-            prompt_name,
+            FINALIZE_PROMPT,
             "--archive",
             "--run",
             "guarded-run",
@@ -8018,14 +8162,23 @@ fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
         }
     }
     assert_eq!(added, 2);
-    let removal = boundary(&feature, "worktree-remove", None);
+}
+
+#[test]
+fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
+    let fixture = FinalizeFixture::new();
+    let (main, feature) = (&fixture.main, &fixture.feature);
+    fixture.archive_by_handback();
+    fixture.merge_plan_and_record_usage();
+
+    let removal = fixture.boundary(feature, "worktree-remove", None);
     lifecycle_git(
-        &main,
+        main,
         &["worktree", "remove", "--force", feature.to_str().unwrap()],
     );
-    let landing = boundary(&main, "pipeline-clean", Some(&removal));
+    let landing = fixture.boundary(main, "pipeline-clean", Some(&removal));
     lifecycle_git(
-        &main,
+        main,
         &[
             "rm",
             "-q",
@@ -8033,19 +8186,19 @@ fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
             ".dev/plans/goal.prompt.md",
         ],
     );
-    lifecycle_git(&main, &["commit", "-q", "-m", "close the plan"]);
-    let cleaned = gal(
-        &main,
+    lifecycle_git(main, &["commit", "-q", "-m", "close the plan"]);
+    let cleaned = fixture.gal(
+        main,
         &[
             "pipeline-clean",
-            prompt_name,
+            FINALIZE_PROMPT,
             "--run",
             "guarded-run",
             "--archive-proof",
             &landing,
         ],
     );
-    value(&cleaned, "terminal_operation_id");
+    FinalizeFixture::value(&cleaned, "terminal_operation_id");
 
     // The later records of both boundaries are saved in the evidence store.
     let mut pending = vec![main.join(".git/gal/evidence/v1")];
@@ -8066,7 +8219,7 @@ fn report_lifecycle_finalize_boundaries_follow_the_real_terminal_archive() {
     for kind in ["boundary-archive", "boundary-verified", "boundary-cleanup"] {
         assert!(saved.contains(kind), "{kind}");
     }
-    assert_eq!(lifecycle_zip_count(&main), 1);
+    assert_eq!(lifecycle_zip_count(main), 1);
 }
 
 #[test]

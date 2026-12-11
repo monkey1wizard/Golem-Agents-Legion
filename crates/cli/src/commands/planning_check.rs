@@ -1,9 +1,10 @@
 //! `gal planning-check` - planning-stage structure receipt.
 
-use super::dispatch::resolve_receipt_path;
-use super::finalize_check::{CheckOutcome, CheckState, Receipt};
+use super::finalize_check::ReceiptExitCode;
 use super::markdown_fence::{fence_run_length, MarkdownFence};
 use gal_engine::ExitCode;
+use pipeline::receipt::{CheckOutcome, CheckState, Receipt};
+use pipeline::support::receipt_path::resolve_receipt_path;
 use std::path::{Path, PathBuf};
 
 struct Args {
@@ -24,7 +25,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         match arg.as_str() {
             "--receipt" => {
                 let value = it.next().ok_or("--receipt requires a path")?;
-                super::dispatch::reject_tracked_receipt_path(
+                pipeline::support::receipt_path::reject_tracked_receipt_path(
                     value,
                     &std::env::current_dir().map_err(|e| e.to_string())?,
                 )?;
@@ -958,18 +959,19 @@ pub(crate) fn cmd_planning_check(args: &[String]) -> ExitCode {
         checks: run_checks(&plan_text, &repo_root),
     };
 
-    let body = match super::finalize_check::receipt_envelope(None, Some(&parsed.target)) {
+    let body = match super::report_capture::receipt_envelope(None, Some(&parsed.target)) {
         Ok(envelope) => {
             let rendered = format!(
                 "{}{}",
                 render_receipt(&receipt),
-                super::finalize_check::render_repair_dispositions_for_target(
+                super::finalize_check::render_repair_dispositions_for_target_with(
                     &receipt.checks,
                     "planning",
                     "default",
                     &parsed.target,
                     &raw,
-                    None
+                    None,
+                    Some(&|check, bytes, _target| repair_check_passes(check, bytes))
                 )
             );
             match super::finalize_check::bind_receipt(rendered, &envelope) {
@@ -990,7 +992,7 @@ pub(crate) fn cmd_planning_check(args: &[String]) -> ExitCode {
         "default",
         &parsed.receipt,
         &body,
-        super::dispatch::resolve_scope(&parsed.target)
+        crate::commands::run_state::plan_input::resolve_scope(&parsed.target)
             .ok()
             .as_deref(),
         || {
@@ -1019,6 +1021,15 @@ pub(crate) fn cmd_planning_check(args: &[String]) -> ExitCode {
         parsed.receipt.display()
     );
     receipt.exit_code()
+}
+
+/// Rerun the planning gate's own check on candidate bytes for the format repair. `false` when the bytes are
+/// not UTF-8 or the check is not one this gate repairs.
+pub(crate) fn repair_check_passes(check: &str, bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    check == "required-sections" && required_sections_outcome(text).state == CheckState::Pass
 }
 
 #[cfg(test)]

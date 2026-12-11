@@ -12,8 +12,8 @@
 //! `NotRun` never passes), so GAL's own contract hygiene never blocks a
 //! downstream repo's finalize.
 
-use super::finalize_check::{split_md_row, CheckOutcome, CheckState};
 use crate::gal::render::project_md_size_warning;
+use pipeline::receipt::{split_md_row, CheckOutcome, CheckState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

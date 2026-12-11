@@ -1,6 +1,8 @@
 use std::path::Path;
-use std::process::Command;
 use tempfile::TempDir;
+
+#[path = "common/mod.rs"]
+mod common;
 
 const REFINING_TEMPLATE: &str =
     include_str!("../../../plugins/gal-core/commands/refining-plan/SKILL.template.md");
@@ -43,11 +45,11 @@ fn rendered_workflow_receipt_scopes_are_explicit() {
 
 fn run_gal(repo: &Path, args: &[&str]) -> (i32, String, String) {
     let test_home = repo.join(".test-home");
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command!(args[0])
         .current_dir(repo)
         .env("USERPROFILE", &test_home)
         .env("HOME", &test_home)
-        .args(args)
+        .args(&args[1..])
         .output()
         .expect("failed to spawn gal binary");
     (

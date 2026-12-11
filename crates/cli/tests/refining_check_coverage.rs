@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::{tempdir, TempDir};
 
+#[path = "common/mod.rs"]
+mod common;
+
 // Compose plan-task IDs at runtime — never hardcode `T-NN`/`TP-NN` literals
 // in source (naming-gate provenance rule: plan-task IDs belong only in
 // `.dev`), matching the convention already used in
@@ -61,9 +64,8 @@ fn run(repo: &Path, target: &Path, receipt: &Path) -> (i32, String) {
     if receipt.exists() {
         std::fs::remove_file(receipt).unwrap();
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_gal"))
+    let output = common::gal_command!("refining-check")
         .current_dir(repo)
-        .arg("refining-check")
         .arg(target)
         .arg("--receipt")
         .arg(receipt)
